@@ -4,15 +4,22 @@ This document summarizes the Windows audio session backend implemented in `crate
 
 ## What It Does
 
-- **Device enumeration (`AudioBackend::list_devices`)**
-  - Uses `IMMDeviceEnumerator::EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)` to list active playback endpoints.
-  - Marks the default multimedia render endpoint (`GetDefaultAudioEndpoint(eRender, eMultimedia)`).
+- **Device enumeration (`AudioBackend::list_devices`, `AudioBackend::list_capture_devices`)**
+  - Uses `IMMDeviceEnumerator::EnumAudioEndpoints(eRender / eCapture, DEVICE_STATE_ACTIVE)` to list active playback and capture (microphone) endpoints.
+  - Marks the default render (`eMultimedia`) and default capture (`eConsole`) endpoints.
   - Reads friendly names via `IPropertyStore::GetValue(&PKEY_DEVICE_FRIENDLY_NAME)`.
-- **Session enumeration (`AudioBackend::list_sessions`)**
-  - Activates `IAudioSessionManager2` on the default multimedia render endpoint and enumerates sessions via `IAudioSessionEnumerator`.
-  - Skips expired sessions (`AudioSessionStateExpired`).
-  - Resolves process identity using `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW` (falling back to the display name or session identifier when unavailable, and `"System Sounds"` for PID `0`).
+- **Session enumeration across ALL active render endpoints (`AudioBackend::list_sessions`)**
+  - Activates `IAudioSessionManager2` and registers `IAudioSessionNotification` on **every active render endpoint**, not only the default endpoint.
+  - Deduplicates sessions by `session_id` across endpoints, skips expired sessions (`AudioSessionStateExpired`).
+  - Resolves process identity using `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW` (falling back to the display name when unavailable, and `"System Sounds"` for PID `0`).
   - Reads linear master volume and mute state from `ISimpleAudioVolume`.
+- **P0 Bridge PCM Stream APIs (`AudioCaptureStream`, `AudioRenderStream`, `PcmFormat`)**
+  - `WasapiThread::open_capture_stream(device_id: Option<&str>) -> Result<AudioCaptureStream, AudioError>`
+    - Dedicated MTA shared-mode `IAudioCaptureClient` thread yielding interleaved `f32` PCM via `drain_samples(&mut Vec<f32>)`.
+  - `WasapiThread::open_render_stream(device_id: Option<&str>) -> Result<AudioRenderStream, AudioError>`
+    - Dedicated MTA shared-mode `IAudioRenderClient` thread accepting interleaved `f32` PCM via non-blocking `push_samples(&[f32])`.
+  - Both streams use `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` so callers work exclusively in interleaved `f32` PCM at the endpoint's `PcmFormat { sample_rate, channels }`.
+  - Each stream owns its own COM MTA apartment and stops/releases cleanly on `Drop`.
 - **Per-session volume & mute control**
   - `set_session_volume` clamps volume to `0.0..=1.0` and applies `ISimpleAudioVolume::SetMasterVolume`.
   - `set_session_mute` applies `ISimpleAudioVolume::SetMute`.
@@ -46,11 +53,14 @@ This document summarizes the Windows audio session backend implemented in `crate
     - `WasapiThread::spawn() -> Result<Self, AudioError>`
     - `snapshot(&self) -> Result<AudioSnapshot, AudioError>` (combined devices + sessions snapshot in one round-trip)
     - `list_devices(&self) -> Result<Vec<AudioDevice>, AudioError>`
-    - `list_sessions(&self) -> Result<Vec<AudioSession>, AudioError>`
+    - `list_capture_devices(&self) -> Result<Vec<AudioDevice>, AudioError>`
+    - `list_sessions(&self) -> Result<Vec<AudioSession>, AudioError>` (all active render endpoints)
     - `set_session_volume(&self, session_id: &str, volume: f32) -> Result<(), AudioError>`
     - `set_session_mute(&self, session_id: &str, muted: bool) -> Result<(), AudioError>`
     - `drain_events(&self) -> Vec<SessionEvent>`
     - `sync_session_notifications(&self) -> Result<(), AudioError>` (call after receiving `SessionEvent::Created`)
+    - `open_capture_stream(&self, device_id: Option<&str>) -> Result<AudioCaptureStream, AudioError>`
+    - `open_render_stream(&self, device_id: Option<&str>) -> Result<AudioRenderStream, AudioError>`
   - All fallible operations surface `Result<_, AudioError>` directly to the caller so the UI can display accurate error states.
 - **Double-init guard:** `ComGuard` tracks active MTA acquisitions per thread via a `thread_local!` counter. `S_OK` and `S_FALSE` both increment the COM apartment refcount and are balanced by a matching `CoUninitialize()` on `Drop`, after every callback handle and COM interface has been released. If multiple `WasapiBackend` instances coexist on the same MTA thread, a warning is logged.
 

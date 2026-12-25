@@ -12,12 +12,14 @@ use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
 use crate::{
-    AudioBackend, AudioDevice, AudioError, AudioSession, AudioSnapshot, SessionEvent, WasapiBackend,
+    AudioBackend, AudioCaptureStream, AudioDevice, AudioError, AudioRenderStream, AudioSession,
+    AudioSnapshot, SessionEvent, WasapiBackend,
 };
 
 enum WorkerCommand {
     Snapshot(Sender<Result<AudioSnapshot, AudioError>>),
     ListDevices(Sender<Result<Vec<AudioDevice>, AudioError>>),
+    ListCaptureDevices(Sender<Result<Vec<AudioDevice>, AudioError>>),
     ListSessions(Sender<Result<Vec<AudioSession>, AudioError>>),
     SetSessionVolume {
         session_id: String,
@@ -79,6 +81,9 @@ impl WasapiThread {
                         WorkerCommand::ListDevices(reply) => {
                             let _ = reply.send(backend.list_devices());
                         }
+                        WorkerCommand::ListCaptureDevices(reply) => {
+                            let _ = reply.send(backend.list_capture_devices());
+                        }
                         WorkerCommand::ListSessions(reply) => {
                             let _ = reply.send(backend.list_sessions());
                         }
@@ -136,6 +141,24 @@ impl WasapiThread {
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 
+    /// Opens a dedicated MTA shared-mode microphone capture stream yielding
+    /// interleaved `f32` PCM (`None` selects the default capture endpoint).
+    pub fn open_capture_stream(
+        &self,
+        device_id: Option<&str>,
+    ) -> Result<AudioCaptureStream, AudioError> {
+        AudioCaptureStream::open(device_id)
+    }
+
+    /// Opens a dedicated MTA shared-mode render stream writing interleaved `f32`
+    /// PCM to a physical playback endpoint (`None` selects the default render endpoint).
+    pub fn open_render_stream(
+        &self,
+        device_id: Option<&str>,
+    ) -> Result<AudioRenderStream, AudioError> {
+        AudioRenderStream::open(device_id)
+    }
+
     /// Refreshes and registers per-session notifications on the MTA thread.
     /// Call after receiving [`SessionEvent::Created`] from [`AudioBackend::drain_events`].
     pub fn sync_session_notifications(&self) -> Result<(), AudioError> {
@@ -153,6 +176,12 @@ impl AudioBackend for WasapiThread {
     fn list_devices(&self) -> Result<Vec<AudioDevice>, AudioError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(WorkerCommand::ListDevices(reply_tx))?;
+        reply_rx.recv().map_err(|_| worker_stopped())?
+    }
+
+    fn list_capture_devices(&self) -> Result<Vec<AudioDevice>, AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::ListCaptureDevices(reply_tx))?;
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 

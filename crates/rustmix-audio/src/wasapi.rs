@@ -15,10 +15,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Media::Audio::{
     AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateExpired, DEVICE_STATE_ACTIVE,
-    IAudioSessionControl, IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionEvents,
-    IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
-    IAudioSessionNotification_Impl, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
-    eMultimedia, eRender,
+    EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEnumerator,
+    IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
+    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDeviceEnumerator,
+    ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -63,12 +63,12 @@ thread_local! {
 ///   with an incompatible apartment (typically STA, e.g. an `egui`/`winit` UI
 ///   thread). It is rejected with an explicit error — callers must run
 ///   `WasapiBackend` on a dedicated MTA thread (or use [`crate::WasapiThread`]).
-struct ComGuard {
+pub struct ComGuard {
     initialized: bool,
 }
 
 impl ComGuard {
-    fn init_mta() -> Result<Self, AudioError> {
+    pub fn init_mta() -> Result<Self, AudioError> {
         // RPC_E_CHANGED_MODE (0x80010106) means COM is already initialized on this
         // thread with a different apartment model (typically STA), which is invalid
         // for our MTA Core Audio usage.
@@ -154,8 +154,8 @@ impl Drop for SessionEventsHandle {
 pub struct WasapiBackend {
     session_events: Vec<SessionEventsHandle>,
     registered_ids: HashSet<String>,
-    session_notification: SessionNotificationHandle,
-    manager: IAudioSessionManager2,
+    session_notifications: Vec<SessionNotificationHandle>,
+    managers: Vec<IAudioSessionManager2>,
     enumerator: IMMDeviceEnumerator,
     event_tx: SyncSender<SessionEvent>,
     event_rx: Receiver<SessionEvent>,
@@ -172,29 +172,14 @@ impl WasapiBackend {
         }
         .map_err(|e| AudioError::Backend(format!("CoCreateInstance(MMDeviceEnumerator): {e}")))?;
 
-        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }
-            .map_err(|e| AudioError::Backend(format!("GetDefaultAudioEndpoint: {e}")))?;
-
-        let manager: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None) }
-            .map_err(|e| AudioError::Backend(format!("Activate(IAudioSessionManager2): {e}")))?;
-
         let (tx, rx) = mpsc::sync_channel::<SessionEvent>(EVENT_QUEUE_CAPACITY);
-        let callback: IAudioSessionNotification =
-            SessionNotificationCallback { tx: tx.clone() }.into();
-
-        unsafe { manager.RegisterSessionNotification(&callback) }
-            .map_err(|e| AudioError::Backend(format!("RegisterSessionNotification: {e}")))?;
-
-        let session_notification = SessionNotificationHandle {
-            manager: manager.clone(),
-            callback,
-        };
+        let (managers, session_notifications) = activate_all_render_managers(&enumerator, &tx)?;
 
         let mut backend = Self {
             session_events: Vec::new(),
             registered_ids: HashSet::new(),
-            session_notification,
-            manager,
+            session_notifications,
+            managers,
             enumerator,
             event_tx: tx,
             event_rx: rx,
@@ -202,63 +187,71 @@ impl WasapiBackend {
             _com: com,
         };
 
-        // Initial scan registers notifications for already-active sessions.
+        // Initial scan registers notifications for already-active sessions across all endpoints.
         backend.sync_session_notifications()?;
         Ok(backend)
     }
 
-    /// Scans active sessions and registers deduplicated per-session callbacks
-    /// for any session not yet tracked. Call this outside COM callbacks (e.g.
-    /// after draining [`SessionEvent::Created`]).
+    /// Scans active sessions across all active render endpoints and registers
+    /// deduplicated per-session callbacks for any session not yet tracked. Call
+    /// this outside COM callbacks (e.g. after draining [`SessionEvent::Created`]).
     pub fn sync_session_notifications(&mut self) -> Result<(), AudioError> {
-        let enumerator = self.session_enumerator()?;
-        let count = unsafe { enumerator.GetCount() }
-            .map_err(|e| AudioError::Backend(format!("GetCount: {e}")))?;
-
-        for i in 0..count {
-            let Ok(control) = (unsafe { enumerator.GetSession(i) }) else {
-                continue;
+        for manager in &self.managers {
+            let enumerator = match unsafe { manager.GetSessionEnumerator() } {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!(error = %e, "GetSessionEnumerator failed for endpoint");
+                    continue;
+                }
             };
-            let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
-                continue;
-            };
-            if unsafe { control2.GetState() }.ok() == Some(AudioSessionStateExpired) {
-                continue;
-            }
-            let Ok(id_raw) = (unsafe { control2.GetSessionIdentifier() }) else {
-                continue;
-            };
-            let session_id = pwstr_to_string_and_free(id_raw);
-            if session_id.is_empty() || self.registered_ids.contains(&session_id) {
-                continue;
-            }
-            let Ok(pid) = (unsafe { control2.GetProcessId() }) else {
-                continue;
+            let count = match unsafe { enumerator.GetCount() } {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(error = %e, "GetCount failed for endpoint");
+                    continue;
+                }
             };
 
-            let events: IAudioSessionEvents = SessionEventsCallback {
-                tx: self.event_tx.clone(),
-                session_id: session_id.clone(),
-                pid,
-                removed_emitted: Arc::new(AtomicBool::new(false)),
-            }
-            .into();
+            for i in 0..count {
+                let Ok(control) = (unsafe { enumerator.GetSession(i) }) else {
+                    continue;
+                };
+                let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                if unsafe { control2.GetState() }.ok() == Some(AudioSessionStateExpired) {
+                    continue;
+                }
+                let Ok(id_raw) = (unsafe { control2.GetSessionIdentifier() }) else {
+                    continue;
+                };
+                let session_id = pwstr_to_string_and_free(id_raw);
+                if session_id.is_empty() || self.registered_ids.contains(&session_id) {
+                    continue;
+                }
+                let Ok(pid) = (unsafe { control2.GetProcessId() }) else {
+                    continue;
+                };
 
-            if let Err(e) = unsafe { control.RegisterAudioSessionNotification(&events) } {
-                warn!(error = %e, session_id = %session_id, "failed to register session events");
-                continue;
-            }
+                let events: IAudioSessionEvents = SessionEventsCallback {
+                    tx: self.event_tx.clone(),
+                    session_id: session_id.clone(),
+                    pid,
+                    removed_emitted: Arc::new(AtomicBool::new(false)),
+                }
+                .into();
 
-            self.registered_ids.insert(session_id);
-            self.session_events
-                .push(SessionEventsHandle { control, events });
+                if let Err(e) = unsafe { control.RegisterAudioSessionNotification(&events) } {
+                    warn!(error = %e, session_id = %session_id, "failed to register session events");
+                    continue;
+                }
+
+                self.registered_ids.insert(session_id);
+                self.session_events
+                    .push(SessionEventsHandle { control, events });
+            }
         }
         Ok(())
-    }
-
-    fn session_enumerator(&self) -> Result<IAudioSessionEnumerator, AudioError> {
-        unsafe { self.manager.GetSessionEnumerator() }
-            .map_err(|e| AudioError::Backend(format!("GetSessionEnumerator: {e}")))
     }
 
     fn with_session<T>(
@@ -266,22 +259,28 @@ impl WasapiBackend {
         session_id: &str,
         f: impl FnOnce(&IAudioSessionControl2, &ISimpleAudioVolume) -> Result<T, AudioError>,
     ) -> Result<T, AudioError> {
-        let enumerator = self.session_enumerator()?;
-        let count = unsafe { enumerator.GetCount() }
-            .map_err(|e| AudioError::Backend(format!("GetCount: {e}")))?;
+        for manager in &self.managers {
+            let Ok(enumerator) = (unsafe { manager.GetSessionEnumerator() }) else {
+                continue;
+            };
+            let Ok(count) = (unsafe { enumerator.GetCount() }) else {
+                continue;
+            };
 
-        for i in 0..count {
-            let control: IAudioSessionControl = unsafe { enumerator.GetSession(i) }
-                .map_err(|e| AudioError::Backend(format!("GetSession({i}): {e}")))?;
-            let control2: IAudioSessionControl2 = control
-                .cast()
-                .map_err(|e| AudioError::Backend(format!("cast IAudioSessionControl2: {e}")))?;
-            let id = pwstr_to_string_lossy(unsafe { control2.GetSessionIdentifier() });
-            if id == session_id {
-                let volume: ISimpleAudioVolume = control
-                    .cast()
-                    .map_err(|e| AudioError::Backend(format!("cast ISimpleAudioVolume: {e}")))?;
-                return f(&control2, &volume);
+            for i in 0..count {
+                let Ok(control) = (unsafe { enumerator.GetSession(i) }) else {
+                    continue;
+                };
+                let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                let id = pwstr_to_string_lossy(unsafe { control2.GetSessionIdentifier() });
+                if id == session_id {
+                    let volume: ISimpleAudioVolume = control.cast().map_err(|e| {
+                        AudioError::Backend(format!("cast ISimpleAudioVolume: {e}"))
+                    })?;
+                    return f(&control2, &volume);
+                }
             }
         }
         Err(AudioError::NotFound(session_id.to_owned()))
@@ -293,72 +292,47 @@ impl Drop for WasapiBackend {
         // Explicit early clear keeps unregistration order obvious even before field drops.
         self.session_events.clear();
         self.registered_ids.clear();
-        let _ = &self.session_notification;
+        self.session_notifications.clear();
     }
 }
 
 impl AudioBackend for WasapiBackend {
     fn list_devices(&self) -> Result<Vec<AudioDevice>, AudioError> {
-        let default_device = unsafe {
-            self.enumerator
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)
-        }
-        .map_err(|e| AudioError::Backend(format!("GetDefaultAudioEndpoint: {e}")))?;
-        let default_id = pwstr_to_string_and_free(
-            unsafe { default_device.GetId() }
-                .map_err(|e| AudioError::Backend(format!("GetId(default device): {e}")))?,
-        );
+        list_endpoints(&self.enumerator, eRender, eMultimedia)
+    }
 
-        let collection = unsafe {
-            self.enumerator
-                .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-        }
-        .map_err(|e| AudioError::Backend(format!("EnumAudioEndpoints: {e}")))?;
-
-        let count = unsafe { collection.GetCount() }
-            .map_err(|e| AudioError::Backend(format!("GetCount(devices): {e}")))?;
-
-        let mut devices = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
-        for i in 0..count {
-            let Ok(device) = (unsafe { collection.Item(i) }) else {
-                continue;
-            };
-            let Ok(id_raw) = (unsafe { device.GetId() }) else {
-                continue;
-            };
-            let id = pwstr_to_string_and_free(id_raw);
-            let name = unsafe { device.OpenPropertyStore(STGM_READ) }
-                .ok()
-                .and_then(|store| unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }.ok())
-                .map(|prop| {
-                    let s = unsafe { prop.Anonymous.Anonymous.Anonymous.pwszVal.to_string() }
-                        .unwrap_or_default();
-                    drop(prop);
-                    s
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| id.clone());
-            let is_default = id == default_id;
-            devices.push(AudioDevice {
-                id,
-                name,
-                is_default,
-            });
-        }
-        Ok(devices)
+    fn list_capture_devices(&self) -> Result<Vec<AudioDevice>, AudioError> {
+        list_endpoints(&self.enumerator, eCapture, eConsole)
     }
 
     fn list_sessions(&self) -> Result<Vec<AudioSession>, AudioError> {
-        let enumerator = self.session_enumerator()?;
-        let count = unsafe { enumerator.GetCount() }
-            .map_err(|e| AudioError::Backend(format!("GetCount: {e}")))?;
-        let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
-        for i in 0..count {
-            let Ok(control) = (unsafe { enumerator.GetSession(i) }) else {
-                continue;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for manager in &self.managers {
+            let enumerator: IAudioSessionEnumerator =
+                match unsafe { manager.GetSessionEnumerator() } {
+                    Ok(e) => e,
+                    Err(e) => {
+                        warn!(error = %e, "GetSessionEnumerator failed for endpoint");
+                        continue;
+                    }
+                };
+            let count = match unsafe { enumerator.GetCount() } {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(error = %e, "GetCount failed for endpoint");
+                    continue;
+                }
             };
-            if let Some(session) = read_session(&control) {
-                out.push(session);
+            for i in 0..count {
+                let Ok(control) = (unsafe { enumerator.GetSession(i) }) else {
+                    continue;
+                };
+                if let Some(session) = read_session(&control)
+                    && seen.insert(session.id.clone())
+                {
+                    out.push(session);
+                }
             }
         }
         Ok(out)
@@ -480,7 +454,98 @@ fn process_path(pid: u32) -> Option<PathBuf> {
     found
 }
 
-fn pwstr_to_string_and_free(ptr: PWSTR) -> String {
+fn activate_all_render_managers(
+    enumerator: &IMMDeviceEnumerator,
+    tx: &SyncSender<SessionEvent>,
+) -> Result<(Vec<IAudioSessionManager2>, Vec<SessionNotificationHandle>), AudioError> {
+    let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+        .map_err(|e| AudioError::Backend(format!("EnumAudioEndpoints(eRender): {e}")))?;
+    let count = unsafe { collection.GetCount() }
+        .map_err(|e| AudioError::Backend(format!("GetCount(render endpoints): {e}")))?;
+
+    let mut managers = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    let mut notifications = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for i in 0..count {
+        let Ok(device) = (unsafe { collection.Item(i) }) else {
+            continue;
+        };
+        let manager: IAudioSessionManager2 = match unsafe { device.Activate(CLSCTX_ALL, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, index = i, "failed to activate IAudioSessionManager2");
+                continue;
+            }
+        };
+        let callback: IAudioSessionNotification =
+            SessionNotificationCallback { tx: tx.clone() }.into();
+        if let Err(e) = unsafe { manager.RegisterSessionNotification(&callback) } {
+            warn!(error = %e, index = i, "failed to register session notification on endpoint");
+            continue;
+        }
+        notifications.push(SessionNotificationHandle {
+            manager: manager.clone(),
+            callback,
+        });
+        managers.push(manager);
+    }
+
+    if managers.is_empty() {
+        return Err(AudioError::Backend(
+            "no active render endpoints available for WASAPI session management".to_owned(),
+        ));
+    }
+    Ok((managers, notifications))
+}
+
+fn list_endpoints(
+    enumerator: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    default_role: ERole,
+) -> Result<Vec<AudioDevice>, AudioError> {
+    let default_device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, default_role) }
+        .map_err(|e| AudioError::Backend(format!("GetDefaultAudioEndpoint: {e}")))?;
+    let default_id = pwstr_to_string_and_free(
+        unsafe { default_device.GetId() }
+            .map_err(|e| AudioError::Backend(format!("GetId(default device): {e}")))?,
+    );
+
+    let collection = unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }
+        .map_err(|e| AudioError::Backend(format!("EnumAudioEndpoints: {e}")))?;
+
+    let count = unsafe { collection.GetCount() }
+        .map_err(|e| AudioError::Backend(format!("GetCount(devices): {e}")))?;
+
+    let mut devices = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for i in 0..count {
+        let Ok(device) = (unsafe { collection.Item(i) }) else {
+            continue;
+        };
+        let Ok(id_raw) = (unsafe { device.GetId() }) else {
+            continue;
+        };
+        let id = pwstr_to_string_and_free(id_raw);
+        let name = unsafe { device.OpenPropertyStore(STGM_READ) }
+            .ok()
+            .and_then(|store| unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }.ok())
+            .map(|prop| {
+                let s = unsafe { prop.Anonymous.Anonymous.Anonymous.pwszVal.to_string() }
+                    .unwrap_or_default();
+                drop(prop);
+                s
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id.clone());
+        let is_default = id == default_id;
+        devices.push(AudioDevice {
+            id,
+            name,
+            is_default,
+        });
+    }
+    Ok(devices)
+}
+
+pub fn pwstr_to_string_and_free(ptr: PWSTR) -> String {
     if ptr.0.is_null() {
         return String::new();
     }
