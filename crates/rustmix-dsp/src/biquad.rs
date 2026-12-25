@@ -75,9 +75,9 @@ impl BiquadCoeffs {
         let alpha = w0.sin() / (2.0 * q);
 
         Self::normalize(
-            1.0 + alpha * a,
+            alpha.mul_add(a, 1.0),
             -2.0 * cos_w0,
-            1.0 - alpha * a,
+            alpha.mul_add(-a, 1.0),
             1.0 + alpha / a,
             -2.0 * cos_w0,
             1.0 - alpha / a,
@@ -95,9 +95,9 @@ impl BiquadCoeffs {
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         Self::normalize(
-            a * (a - 1.0).mul_add(-cos_w0, a + 1.0) + a * two_sqrt_a_alpha,
+            a.mul_add(two_sqrt_a_alpha, a * (a - 1.0).mul_add(-cos_w0, a + 1.0)),
             2.0 * a * (a + 1.0).mul_add(-cos_w0, a - 1.0),
-            a * (a - 1.0).mul_add(-cos_w0, a + 1.0) - a * two_sqrt_a_alpha,
+            a.mul_add(-two_sqrt_a_alpha, a * (a - 1.0).mul_add(-cos_w0, a + 1.0)),
             (a - 1.0).mul_add(cos_w0, a + 1.0) + two_sqrt_a_alpha,
             -2.0 * (a + 1.0).mul_add(cos_w0, a - 1.0),
             (a - 1.0).mul_add(cos_w0, a + 1.0) - two_sqrt_a_alpha,
@@ -115,9 +115,9 @@ impl BiquadCoeffs {
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         Self::normalize(
-            a * (a - 1.0).mul_add(cos_w0, a + 1.0) + a * two_sqrt_a_alpha,
+            a.mul_add(two_sqrt_a_alpha, a * (a - 1.0).mul_add(cos_w0, a + 1.0)),
             -2.0 * a * (a + 1.0).mul_add(cos_w0, a - 1.0),
-            a * (a - 1.0).mul_add(cos_w0, a + 1.0) - a * two_sqrt_a_alpha,
+            a.mul_add(-two_sqrt_a_alpha, a * (a - 1.0).mul_add(cos_w0, a + 1.0)),
             (a - 1.0).mul_add(-cos_w0, a + 1.0) + two_sqrt_a_alpha,
             2.0 * (a + 1.0).mul_add(-cos_w0, a - 1.0),
             (a - 1.0).mul_add(-cos_w0, a + 1.0) - two_sqrt_a_alpha,
@@ -130,9 +130,9 @@ impl BiquadCoeffs {
         let alpha = w0.sin() / (2.0 * q);
 
         Self::normalize(
-            (1.0 + cos_w0) * 0.5,
+            f64::midpoint(1.0, cos_w0),
             -(1.0 + cos_w0),
-            (1.0 + cos_w0) * 0.5,
+            f64::midpoint(1.0, cos_w0),
             1.0 + alpha,
             -2.0 * cos_w0,
             1.0 - alpha,

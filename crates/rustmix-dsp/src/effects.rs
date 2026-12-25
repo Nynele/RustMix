@@ -112,19 +112,19 @@ impl SpatialProcessor {
         let lp_mix = (params.distance * 0.35).clamp(0.0, 0.35);
         let dist_gain = params.distance.mul_add(-0.2, 1.0).clamp(0.7, 1.0);
 
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             let l_in = frame[0];
             let r_in = frame[1];
 
-            let mid = 0.5 * (l_in + r_in);
+            let mid = f32::midpoint(l_in, r_in);
             let side = 0.5 * (l_in - r_in) * width;
 
             let mut l = mid + side;
             let mut r = mid - side;
 
             if crossfeed > 0.0 {
-                let l_cf = l + r * crossfeed;
-                let r_cf = r + l * crossfeed;
+                let l_cf = r.mul_add(crossfeed, l);
+                let r_cf = l.mul_add(crossfeed, r);
                 let norm = 1.0 / (1.0 + crossfeed);
                 l = l_cf * norm;
                 r = r_cf * norm;

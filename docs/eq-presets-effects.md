@@ -4,15 +4,15 @@
 
 ## Honest Capability Status (v0.1 / Phase 1)
 
-`ISimpleAudioVolume` can only adjust per-session volume and mute. It **cannot** insert EQ, spatial processing, volume boost, or smart volume into another process's shared-mode audio stream without either:
-
-1. A **signed virtual audio driver** exposing per-channel endpoints (`Game`, `Chat`, `Media`, `Aux`) routed through RustMix's user-mode DSP pipeline (Phase 2), or
-2. A signed **APO (Audio Processing Object)** attached to an endpoint.
+- **What is real today:** the DSP code in `rustmix-dsp` genuinely processes `f32` audio buffers that RustMix itself captures or owns (biquad EQ, volume boost, smart volume, basic stereo width/crossfeed/distance) and computes exact `±12 dB` magnitude response curves for the UI.
+- **What waits for Phase 2:** `ISimpleAudioVolume` can only adjust per-session volume and mute. It **cannot** insert EQ, spatial processing, volume boost, or smart volume into another app's shared-mode Windows audio stream. Per-channel processing for arbitrary apps requires either:
+  1. A **signed virtual audio driver** exposing per-channel endpoints (`Game`, `Chat`, `Media`, `Aux`) routed through RustMix's user-mode DSP pipeline (Phase 2), or
+  2. A signed **APO (Audio Processing Object)** attached to an endpoint.
 
 Because of this, the domain model exposes `DspCapability`:
 
 - `DspCapability::phase1_unavailable()` returns `Unavailable { reason }` explaining the virtual-driver requirement.
-- **UI rule:** Any screen rendering EQ, presets, or effects while `DspCapability` is `Unavailable` must disable live toggles or clearly mark them as *"Unavailable in v0.1 — requires virtual audio driver (Phase 2)"*. No decorative controls pretending to process audio.
+- **UI rule:** Any screen rendering EQ, presets, or effects while `DspCapability` is `Unavailable` must disable live toggles or clearly mark them as *"Unavailable in v0.1 — requires virtual audio driver (Phase 2)"*. No decorative controls pretending to insert EQ into other apps.
 
 ## What Is Implemented
 
