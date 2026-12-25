@@ -1708,6 +1708,8 @@ dependencies = [
  "rustmix-audio",
  "rustmix-core",
  "rustmix-dsp",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
 ]
