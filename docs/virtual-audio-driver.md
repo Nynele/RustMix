@@ -102,14 +102,21 @@ Because of the confirmed signing economics above, here are the three honest **$0
   - **Not viable for public end-user distribution** — never ask normal users to disable signature enforcement.
 
 ### 2. Integrate Existing Free Virtual Audio Cables — Detect & Guide ($0 — best public route)
-Instead of shipping a custom kernel driver, RustMix can act as the **mixer, router, and DSP engine** sitting between virtual cables the user already installed and the physical headset/speakers:
-- **Compatible tools:** **VB-CABLE** (and VB-CABLE A+B/C+D), **Voicemeeter** (Standard/Banana/Potato), or any third-party virtual audio cable exposed to Windows.
-- **Licensing & redistribution limits:** VB-CABLE and Voicemeeter are **proprietary donationware**—free for personal use, but **cannot be bundled or redistributed** inside RustMix's installer without a separate commercial/distribution agreement with VB-Audio.
-- **How RustMix handles it cleanly (detect-and-guide, never bundle):**
-  1. Detect installed virtual cables automatically via Core Audio enumeration.
-  2. In settings, show a simple guided setup linking to the official download page (no bundled binaries, no silent installs).
-  3. Let the user map any installed cable endpoint to `Game`, `Chat`, `Media`, `Aux`, or `Mic`, and run `rustmix-dsp` between those endpoints and the chosen physical device.
-- **Endpoint-count caveat:** The free standard **VB-CABLE** provides **1** virtual cable (extra cables A+B / C+D require donations/licenses). **Voicemeeter Banana/Potato** expose more virtual I/O strips, though users may dislike installing a second full mixer app just for its cables.
+Instead of shipping a custom kernel driver, RustMix can act as the **mixer, router, and DSP engine** sitting between virtual cables/VAIO endpoints the user already installed and the physical headset/speakers:
+- **Compatible tools:** **VB-CABLE** (and VB-CABLE A+B / C+D), **Voicemeeter** (Standard / Banana / Potato), or any third-party virtual audio cable exposed to Windows.
+- **Licensing & redistribution nuances (VB-Audio):**
+  | Product | Bundling / Redistribution | Notes |
+  | --- | --- | --- |
+  | **Voicemeeter Standard / Banana** | Explicit bundle permission exists (*AS IS*, embedded/silent installer) | Requires donationware attribution (`voicemeeter.com` origin + donationware mention); professional-environment licenses apply |
+  | **Voicemeeter Potato** | **Cannot be bundled** | Users must download/install directly from VB-Audio |
+  | **VB-CABLE (standard)** | **No automatic bundle permission** | Do not assume Voicemeeter Standard/Banana's bundling terms apply to VB-CABLE |
+  | **VB-CABLE A+B / C+D** | **Integration/distribution (>10 units) requires VB-Audio agreement** | Shop pages require contacting VB-Audio for a quotation/agreement |
+  - **Rule before bundling:** Confirm the exact distribution plan directly with **VB-Audio** before publishing any installer that embeds or silently installs any of their drivers.
+- **MVP plan (detect-and-guide, no bundling):**
+  1. Detect installed virtual audio devices (cables / VAIO endpoints) automatically via Core Audio enumeration.
+  2. Let the user assign detected endpoints to `Game`, `Chat`, `Media`, `Aux`, or `Mic`, and run `rustmix-dsp` between those endpoints and the chosen physical device.
+  3. Show a button linking to the official VB-Audio website if no compatible virtual devices are detected.
+- **Endpoint-count caveat:** Standard free **VB-CABLE** is **ONE cable**—do **not** promise multiple independent channel outputs from it. Multiple independent virtual endpoints require additional cables (e.g., A+B / C+D), VAIO endpoints from Voicemeeter, or a custom signed driver.
 
 ### 3. User-Mode Loopback Without Virtual Devices ($0)
 - `IAudioClient` loopback and **`AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS`** (Windows 10 2004+) capture per-process or per-endpoint audio purely in user mode—zero driver, zero test mode, zero watermark.
