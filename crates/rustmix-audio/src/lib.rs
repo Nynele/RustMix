@@ -99,6 +99,9 @@ mod wasapi;
 #[cfg(windows)]
 pub use wasapi::WasapiBackend;
 
+mod worker;
+pub use worker::WasapiThread;
+
 #[cfg(not(windows))]
 mod stub {
     use super::*;

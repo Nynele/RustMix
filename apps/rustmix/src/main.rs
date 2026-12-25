@@ -1,12 +1,10 @@
-mod audio_worker;
 mod theme;
 
 use std::collections::HashMap;
 use std::time::Duration;
 
-use audio_worker::{AudioCommand, AudioUpdate, AudioWorker};
 use eframe::egui;
-use rustmix_audio::{AudioDevice, AudioSession};
+use rustmix_audio::{AudioBackend, AudioDevice, AudioSession, SessionEvent, WasapiThread};
 use rustmix_core::{Channel, ChannelId, ChannelKind, ChannelState, ChatMix};
 use theme::{
     ACCENT_PRESETS, DEFAULT_ACCENT, Palette, UiConfig, accent_color, accent_dim, apply_theme,
@@ -44,7 +42,7 @@ fn main() -> eframe::Result<()> {
 }
 
 struct RustMixApp {
-    audio: AudioWorker,
+    audio: Option<WasapiThread>,
     audio_status: String,
     audio_live: bool,
     channels: Vec<Channel>,
@@ -64,10 +62,15 @@ impl RustMixApp {
         let channels = Channel::defaults();
         let states = channels.iter().map(|c| ChannelState::new(c.id)).collect();
 
-        Self {
-            audio: AudioWorker::spawn(),
-            audio_status: "Starting WASAPI…".to_string(),
-            audio_live: false,
+        let (audio, audio_status, audio_live) = match WasapiThread::spawn() {
+            Ok(thread) => (Some(thread), "WASAPI live".to_string(), true),
+            Err(err) => (None, format!("Audio unavailable: {err}"), false),
+        };
+
+        let mut app = Self {
+            audio,
+            audio_status,
+            audio_live,
             channels,
             states,
             selected_devices: HashMap::new(),
@@ -78,60 +81,70 @@ impl RustMixApp {
             config,
             show_settings: false,
             last_error: None,
-        }
+        };
+        app.refresh_audio();
+        app
     }
 
-    fn refresh_audio(&self) {
-        self.audio.send(AudioCommand::Refresh);
+    fn refresh_audio(&mut self) {
+        let Some(audio) = self.audio.as_ref() else {
+            return;
+        };
+
+        match audio.list_devices() {
+            Ok(devices) => {
+                if let Some(default_dev) = devices.iter().find(|d| d.is_default) {
+                    for ch in &self.channels {
+                        self.selected_devices
+                            .entry(ch.id)
+                            .or_insert_with(|| default_dev.id.clone());
+                    }
+                }
+                self.devices = devices;
+            }
+            Err(err) => {
+                self.last_error = Some(format!("Device scan failed: {err}"));
+            }
+        }
+
+        match audio.list_sessions() {
+            Ok(sessions) => {
+                for session in &sessions {
+                    self.assignments
+                        .entry(session.id.clone())
+                        .or_insert_with(|| classify_session(session));
+                }
+                let count = sessions.len();
+                self.sessions = sessions;
+                self.audio_status = format!(
+                    "WASAPI live · {count} session{}",
+                    if count == 1 { "" } else { "s" }
+                );
+            }
+            Err(err) => {
+                self.last_error = Some(format!("Session scan failed: {err}"));
+            }
+        }
     }
 
     fn poll_events(&mut self) {
-        let updates = self.audio.drain_updates();
-        if updates.is_empty() {
+        let events = self
+            .audio
+            .as_ref()
+            .map_or_else(Vec::new, AudioBackend::drain_events);
+        if events.is_empty() {
             return;
         }
 
-        for update in updates {
-            match update {
-                AudioUpdate::Snapshot {
-                    devices,
-                    sessions,
-                    status,
-                } => {
-                    if let Some(default_dev) = devices.iter().find(|d| d.is_default) {
-                        for ch in &self.channels {
-                            self.selected_devices
-                                .entry(ch.id)
-                                .or_insert_with(|| default_dev.id.clone());
-                        }
-                    }
-                    for session in &sessions {
-                        self.assignments
-                            .entry(session.id.clone())
-                            .or_insert_with(|| classify_session(session));
-                    }
-                    self.devices = devices;
-                    self.sessions = sessions;
-                    self.audio_status = status;
-                    self.audio_live = true;
-                }
-                AudioUpdate::Unavailable { reason } => {
-                    self.audio_status = reason;
-                    self.audio_live = false;
-                }
-                AudioUpdate::Error(err) => {
-                    self.last_error = Some(err);
-                }
-                AudioUpdate::SessionRemoved { session_id } => {
+        let mut needs_refresh = false;
+        for event in events {
+            match event {
+                SessionEvent::Created => needs_refresh = true,
+                SessionEvent::Removed { session_id, .. } => {
                     self.sessions.retain(|s| s.id != session_id);
                     self.assignments.remove(&session_id);
-                    let count = self.sessions.len();
-                    self.audio_status = format!(
-                        "WASAPI live · {count} session{}",
-                        if count == 1 { "" } else { "s" }
-                    );
                 }
-                AudioUpdate::SessionVolumeChanged {
+                SessionEvent::VolumeChanged {
                     session_id,
                     volume,
                     muted,
@@ -143,9 +156,27 @@ impl RustMixApp {
                 }
             }
         }
+
+        if needs_refresh {
+            if let Some(audio) = self.audio.as_ref()
+                && let Err(err) = audio.sync_session_notifications()
+            {
+                self.last_error = Some(format!("Notification sync failed: {err}"));
+            }
+            self.refresh_audio();
+        } else {
+            let count = self.sessions.len();
+            self.audio_status = format!(
+                "WASAPI live · {count} session{}",
+                if count == 1 { "" } else { "s" }
+            );
+        }
     }
 
     fn apply_channel_audio(&mut self, channel_id: ChannelId) {
+        let Some(audio) = self.audio.as_ref() else {
+            return;
+        };
         let Some(state) = self.states.iter().find(|s| s.id == channel_id) else {
             return;
         };
@@ -163,16 +194,16 @@ impl RustMixApp {
             if self.assignments.get(&session.id).copied() != Some(channel_id) {
                 continue;
             }
-            session.volume = effective_vol;
-            session.muted = effective_muted;
-            self.audio.send(AudioCommand::SetSessionVolume {
-                session_id: session.id.clone(),
-                volume: effective_vol,
-            });
-            self.audio.send(AudioCommand::SetSessionMute {
-                session_id: session.id.clone(),
-                muted: effective_muted,
-            });
+            if let Err(err) = audio.set_session_volume(&session.id, effective_vol) {
+                self.last_error = Some(format!("Volume update failed: {err}"));
+            } else {
+                session.volume = effective_vol;
+            }
+            if let Err(err) = audio.set_session_mute(&session.id, effective_muted) {
+                self.last_error = Some(format!("Mute update failed: {err}"));
+            } else {
+                session.muted = effective_muted;
+            }
         }
     }
 
