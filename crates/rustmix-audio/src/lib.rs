@@ -121,7 +121,7 @@ mod wasapi;
 pub use wasapi::WasapiBackend;
 
 mod worker;
-pub use worker::{AudioSnapshot, WasapiThread};
+pub use worker::WasapiThread;
 
 #[cfg(not(windows))]
 mod stub {
