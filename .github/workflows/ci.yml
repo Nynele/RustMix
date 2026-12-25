@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main, beta, development]
+  pull_request:
+    branches: [main, beta, development]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Build, test, fmt, clippy (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for Cargo workspace
+        id: workspace
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.toml") {
+            "exists=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "exists=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "No Cargo.toml on this branch yet; skipping Rust checks until RMX-2 merges."
+          }
+
+      - name: Install Rust toolchain
+        if: steps.workspace.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        if: steps.workspace.outputs.exists == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo test --workspace
+
+      - name: Build workspace
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo build --workspace
