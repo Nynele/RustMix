@@ -37,6 +37,13 @@ This document summarizes the Windows audio session backend implemented in `crate
 - `Win32_System_Variant` feature on `windows` (required for `IMMDevice::Activate` and `IPropertyStore::GetValue`).
 - `PKEY_DEVICE_FRIENDLY_NAME` is defined locally as a `PROPERTYKEY` constant to avoid pulling in `Win32_Devices_FunctionDiscovery`.
 
+## Threading & COM Apartment Requirement (Important)
+
+- `WasapiBackend` is **strictly MTA and thread-affine (`!Send + !Sync`)**.
+- UI frameworks such as `egui`/`winit` commonly initialize COM on the main thread as **STA** (`COINIT_APARTMENTTHREADED`). Calling `WasapiBackend::new()` on an STA thread returns `AudioError::Backend` (`RPC_E_CHANGED_MODE`) instead of silently failing inside Core Audio.
+- **Recommended usage from UI threads:** spawn **`WasapiThread::spawn()`**, which creates a dedicated `"rustmix-audio"` thread that initializes COM as `COINIT_MULTITHREADED` itself, never touches COM on the UI thread, implements `AudioBackend`, and shuts down cleanly on `Drop`.
+- **Double-init guard:** `ComGuard` tracks active MTA acquisitions per thread via a `thread_local!` counter. `S_OK` and `S_FALSE` both increment the COM apartment refcount and are balanced by a matching `CoUninitialize()` on `Drop`, after every callback handle and COM interface has been released. If multiple `WasapiBackend` instances coexist on the same MTA thread, a warning is logged.
+
 ## Honest Scope & Limitations
 
 - Targets the **default multimedia playback endpoint** (`eRender`, `eMultimedia`). Multi-endpoint session watching and per-app device routing belong to separate follow-up work.

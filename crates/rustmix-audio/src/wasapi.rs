@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::marker::PhantomData;
@@ -40,11 +41,28 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     pid: 14,
 };
 
-/// Owns the COM MTA apartment on the constructing thread.
+thread_local! {
+    /// Tracks active [`ComGuard`] MTA acquisitions on the current thread so
+    /// multiple backends or recreate sequences balance `CoInitializeEx` /
+    /// `CoUninitialize` safely and emit a diagnostic if double-initialized.
+    static ACTIVE_MTA_GUARDS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Owns a balanced COM MTA initialization on the constructing thread.
 ///
 /// Must be stored as the **last** field of [`WasapiBackend`] so all COM
 /// callbacks are unregistered and all COM interfaces are released before
 /// `CoUninitialize` executes.
+///
+/// Contract:
+/// - `S_OK` initializes the current thread as MTA.
+/// - `S_FALSE` indicates the current thread is already initialized as MTA
+///   (double-init); Windows still increments the per-thread refcount, so
+///   `Drop` balances it with a matching `CoUninitialize`.
+/// - `RPC_E_CHANGED_MODE` indicates the current thread is already initialized
+///   with an incompatible apartment (typically STA, e.g. an `egui`/`winit` UI
+///   thread). It is rejected with an explicit error — callers must run
+///   `WasapiBackend` on a dedicated MTA thread (or use [`crate::WasapiThread`]).
 struct ComGuard {
     initialized: bool,
 }
@@ -55,13 +73,25 @@ impl ComGuard {
         // thread with a different apartment model (typically STA), which is invalid
         // for our MTA Core Audio usage.
         const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32.cast_signed();
+        const S_FALSE_CODE: i32 = 1;
 
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_ok() {
+            let previous = ACTIVE_MTA_GUARDS.with(|c| {
+                let prev = c.get();
+                c.set(prev.saturating_add(1));
+                prev
+            });
+            if hr.0 == S_FALSE_CODE && previous > 0 {
+                warn!(
+                    active_guards = previous + 1,
+                    "WasapiBackend initialized more than once on the same MTA thread; COM refcount will be balanced on drop"
+                );
+            }
             Ok(Self { initialized: true })
         } else if hr.0 == RPC_E_CHANGED_MODE {
             Err(AudioError::Backend(
-                "COM is already initialized on this thread with a non-MTA apartment; MTA is required"
+                "COM is already initialized on this thread with a non-MTA apartment (typically STA from the UI thread); run WasapiBackend on a dedicated MTA thread or use WasapiThread::spawn()"
                     .to_owned(),
             ))
         } else {
@@ -75,6 +105,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.initialized {
+            ACTIVE_MTA_GUARDS.with(|c| c.set(c.get().saturating_sub(1)));
             unsafe { CoUninitialize() };
         }
     }
@@ -573,5 +604,50 @@ impl IAudioSessionEvents_Impl for SessionEventsCallback_Impl {
     ) -> windows::core::Result<()> {
         self.emit_removed_once();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WasapiThread;
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+    #[test]
+    fn wasapi_thread_works_from_sta_thread() {
+        let handle = std::thread::spawn(|| {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            assert!(hr.is_ok(), "failed to init STA on test thread: {hr:?}");
+
+            // Direct construction on an STA thread must fail with a clear MTA error.
+            let Err(direct_err) = WasapiBackend::new() else {
+                panic!("WasapiBackend::new() must reject STA threads");
+            };
+            assert!(
+                direct_err.to_string().contains("non-MTA"),
+                "unexpected direct error: {direct_err}"
+            );
+
+            // Dedicated MTA worker thread must bypass the caller's STA apartment.
+            match WasapiThread::spawn() {
+                Ok(worker) => {
+                    let _ = worker.list_devices();
+                    let _ = worker.list_sessions();
+                }
+                Err(err) => {
+                    // Headless CI runners may have no active default audio endpoint,
+                    // which is acceptable as long as it is not a COM apartment error.
+                    assert!(
+                        !err.to_string().contains("non-MTA")
+                            && !err.to_string().contains("CoInitializeEx"),
+                        "unexpected COM apartment error on worker thread: {err}"
+                    );
+                }
+            }
+
+            unsafe { CoUninitialize() };
+        });
+
+        handle.join().expect("STA test thread panicked");
     }
 }
