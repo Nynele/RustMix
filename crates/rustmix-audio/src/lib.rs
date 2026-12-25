@@ -6,6 +6,13 @@
 //! - RMX-3: WASAPI per-application session enumeration, volume/mute control,
 //!   and live session/volume notifications.
 //! - RMX-4: Per-app routing adapter (follow-up).
+//! - RMX-6: Microphone capture, level metering, and mute.
+
+pub mod capture;
+
+pub use capture::{CaptureBackend, CaptureDevice, CaptureFormat, CaptureLevel, StubCaptureBackend};
+#[cfg(windows)]
+pub use capture::{WasapiCaptureBackend, play_mono_test_buffer};
 
 use rustmix_core::ChannelId;
 use thiserror::Error;
@@ -19,6 +26,13 @@ pub enum AudioError {
     NotFound(String),
     #[error("audio operation failed: {0}")]
     Backend(String),
+}
+
+/// Direction/role of a physical audio endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioDeviceKind {
+    Playback,
+    Capture,
 }
 
 /// Snapshot of a physical playback or capture endpoint.

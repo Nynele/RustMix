@@ -10,11 +10,14 @@ description = "RustMix desktop app - per-app audio mixer for Windows."
 rustmix-core.workspace = true
 rustmix-audio.workspace = true
 rustmix-dsp.workspace = true
+<<<<<<< HEAD
 eframe.workspace = true
 egui.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+=======
+>>>>>>> origin/nynele/rmx-6-microphone-dsp
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
