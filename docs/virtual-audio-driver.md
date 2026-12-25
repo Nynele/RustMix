@@ -1,6 +1,6 @@
-# RustMix Phase 2: Virtual Audio Driver Decision Document
+# RustMix Phase 2: Virtual Audio Device Decision Document
 
-> Status: decision document. Defines the architecture, driver options, Windows 11 signing reality, development workflow, installer implications, and phased implementation plan for RustMix's **real virtual audio devices**.
+> Status: **DECIDED**. Approved route: **`usbip-win2` (BSD-2, unmodified WHLK-signed driver) + user-mode Rust USB/IP UAC1 server on loopback** (**$0**, implemented in [PR #12](https://github.com/Nynele/RustMix/pull/12), live enumeration confirmed). Custom **SYSVAD + EV signing is rejected due to cost**. Alternatives below are documented for reference only.
 
 ## Confirmed Requirement
 
@@ -22,18 +22,20 @@ Each RustMix channel must appear as its **own real, system-wide virtual audio en
 
 | Option | Can Create System-Wide Virtual Endpoints? | Per-Channel Output EQ & Virtual Mic? | Signing & Cost | Verdict |
 | --- | --- | --- | --- | --- |
-| **`usbip-win2` (BSD-2) + user-mode USB/IP Audio Class server** | **Yes** — Windows binds built-in `usbaudio.sys` / `usbaudio2.sys` to emulated USB Audio devices | **Yes** — audio flows into our user-mode Rust DSP/mixing engine | **$0** — bundles unmodified Microsoft-signed / WHLK `usbip-win2` installer (+ BSD-2 notices); **no EV cert, no test signing** | **Primary Phase 2 Candidate (validate via 1-endpoint spike first)** |
-| **SYSVAD-based virtual audio driver** (`PortCls` / `WaveRT`, optional KMDF control/IPC) | **Yes** — exposes exact named render & capture endpoints | **Yes** — shared-memory WaveRT buffer into user-mode Rust | **~$349+/yr org EV cert + token** + ~$99 Partner Center (attestation); high C/C++ WDK burden | **Deferred Plan B** (if `usbip-win2` spike fails hard requirements) |
-| **Open-source virtual audio driver base** (e.g., audited community fork of SYSVAD) | **Yes** | **Yes** | Same **org EV cert + signing** burden as SYSVAD | Same as Plan B |
+| **`usbip-win2` (BSD-2) + user-mode USB/IP Audio Class server** | **Yes** — Windows binds built-in `usbaudio.sys` / `usbaudio2.sys` to emulated USB Audio devices | **Yes** — audio flows into our user-mode Rust DSP/mixing engine | **$0** — bundles unmodified Microsoft-signed / WHLK `usbip-win2` installer (+ BSD-2 notices); **no EV cert, no test signing** | **Recommended & Chosen Route** ([PR #12](https://github.com/Nynele/RustMix/pull/12), live enumeration confirmed) |
+| **SYSVAD-based virtual audio driver** (`PortCls` / `WaveRT`, optional KMDF control/IPC) | **Yes** — exposes exact named render & capture endpoints | **Yes** — shared-memory WaveRT buffer into user-mode Rust | **~$349+/yr org EV cert + token** + ~$99 Partner Center (attestation); high C/C++ WDK burden | **Rejected (cost)** — documented for reference only |
+| **Open-source virtual audio driver base** (e.g., audited community fork of SYSVAD) | **Yes** | **Yes** | Same **org EV cert + signing** burden as SYSVAD | **Rejected (cost)** — documented for reference only |
 | **Existing third-party cables** (`VB-CABLE`, `Voicemeeter`, `VAC Lite`) | Partial (depends on tool; standard free `VB-CABLE` and `VAC Lite` = **1 cable**) | **Yes** (if mapped as user-provided endpoints) | **$0** with detect-and-guide (see licensing matrix below) | **Complementary BYO option** |
 | **Audio Processing Object (APO)** | **No** — attaches only to an existing endpoint | Partial — in-system DSP only, runs in **user mode** inside `audiodg.exe` | Medium: COM registration & signing | **Not sufficient** for the confirmed requirement |
 | **User-mode loopback** (`IAudioClient` loopback / `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS`) | **No** | No output-path EQ interception; no virtual mic | **$0** (pure user-mode Rust) | **Not sufficient** (meters/recording only) |
 
 ---
 
-## Primary Phase 2 Architecture: `usbip-win2` + User-Mode USB Audio Emulation
+## Chosen Phase 2 Architecture: `usbip-win2` + User-Mode USB Audio Emulation
 
-Instead of writing and signing a custom kernel audio driver, RustMix can reuse **`usbip-win2`** (BSD-2-Clause), which ships **Microsoft-signed / WHLK drivers** (signed via the Open Source Codesigning Initiative), and run a **user-mode Rust USB/IP server bound strictly to loopback (`127.0.0.1`)**:
+**Status: Selected & live enumeration confirmed in [PR #12](https://github.com/Nynele/RustMix/pull/12) (`nynele/rmx-phase2-usbip-virtual-devices`).**
+
+Instead of writing and signing a custom kernel audio driver, RustMix reuses **`usbip-win2`** (BSD-2-Clause), which ships **Microsoft-signed / WHLK drivers** (signed via the Open Source Codesigning Initiative), and runs a **user-mode Rust USB/IP server bound strictly to loopback (`127.0.0.1`)**:
 
 ```text
 Apps (Game / Discord / Spotify / Browser)
@@ -80,9 +82,11 @@ Do not assume every edge case works until measured in a real 1-endpoint prototyp
 
 ---
 
-## Fallback Architecture (Plan B): SYSVAD Virtual Audio Driver
+## Rejected Alternative (Documented Only): SYSVAD Virtual Audio Driver
 
-Keep a minimal **SYSVAD-based WaveRT/PortCls** driver as a **deferred Plan B** only if the `usbip-win2` spike fails hard requirements (latency, stability, naming, or anti-cheat compatibility) AND an organization/funding path exists for signing:
+**Status: REJECTED for cost.** Documented for historical/reference context only.
+
+A minimal **SYSVAD-based WaveRT/PortCls** driver would require:
 
 - Single `.inf` / `.sys` / `.cat` package exposing `RustMix - Game`, `Chat`, `Media`, `Aux`, and `Mic`.
 - Minimal kernel surface (strip unused sample topologies); ring-buffer/IOCTL IPC to user-mode Rust (`rustmix-dsp` + `IAudioClient3`).
@@ -206,8 +210,8 @@ Create these under the **RMX** team when ready to kick off Phase 2 (no fake devi
 
 ## Decision Summary
 
-1. **Primary Phase 2 candidate:** **`usbip-win2` (BSD-2, unmodified WHLK-signed installer) + user-mode Rust USB/IP Audio Class server on `127.0.0.1`** — **$0 signing cost, no custom kernel driver, no test signing, Secure Boot ON**.
-2. **Validate with a 1-endpoint spike first** (latency, CPU, naming, multi-device, install/uninstall, anti-cheat, ARM64) before building all 5 channels.
+1. **Recommended & chosen route (free):** **`usbip-win2` (BSD-2, unmodified WHLK-signed installer) + user-mode Rust USB/IP UAC1 server on `127.0.0.1`** — **$0 signing cost, no custom kernel driver, no test signing, Secure Boot ON**. Implemented in **[PR #12](https://github.com/Nynele/RustMix/pull/12)** with **live enumeration confirmed**.
+2. **SYSVAD + EV attestation signing: REJECTED for cost** (~$349+/yr org EV cert + token + Partner Center); documented as a reference alternative only.
 3. **OSSign free signing is NOT viable for RustMix today** (requires OSI license + 6 months activity; applications currently suspended; PolyForm Noncommercial 1.0.0 does not qualify).
 4. **BYO virtual cables** remain an optional **$0 detect-and-guide** integration (VB-Audio licensing matrix respected; `VAC Lite` is 1 cable home/non-commercial only, freely distributable unmodified).
-5. **Custom SYSVAD WaveRT driver** is deferred as **Plan B**; **no fake devices**.
+5. **No fake devices.** Continue validating remaining spike items (sustained latency/CPU, 5-device naming persistence, anti-cheat, ARM64, clean install/uninstall) on top of PR #12.
