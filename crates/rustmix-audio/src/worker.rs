@@ -11,9 +11,12 @@
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
-use crate::{AudioBackend, AudioDevice, AudioError, AudioSession, SessionEvent, WasapiBackend};
+use crate::{
+    AudioBackend, AudioDevice, AudioError, AudioSession, AudioSnapshot, SessionEvent, WasapiBackend,
+};
 
 enum WorkerCommand {
+    Snapshot(Sender<Result<AudioSnapshot, AudioError>>),
     ListDevices(Sender<Result<Vec<AudioDevice>, AudioError>>),
     ListSessions(Sender<Result<Vec<AudioSession>, AudioError>>),
     SetSessionVolume {
@@ -64,6 +67,15 @@ impl WasapiThread {
 
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
+                        WorkerCommand::Snapshot(reply) => {
+                            let snapshot = (|| {
+                                Ok(AudioSnapshot {
+                                    devices: backend.list_devices()?,
+                                    sessions: backend.list_sessions()?,
+                                })
+                            })();
+                            let _ = reply.send(snapshot);
+                        }
                         WorkerCommand::ListDevices(reply) => {
                             let _ = reply.send(backend.list_devices());
                         }
@@ -114,6 +126,14 @@ impl WasapiThread {
                 ))
             }
         }
+    }
+
+    /// Captures a combined snapshot of active devices and sessions in a single
+    /// round-trip on the MTA worker thread.
+    pub fn snapshot(&self) -> Result<AudioSnapshot, AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::Snapshot(reply_tx))?;
+        reply_rx.recv().map_err(|_| worker_stopped())?
     }
 
     /// Refreshes and registers per-session notifications on the MTA thread.
