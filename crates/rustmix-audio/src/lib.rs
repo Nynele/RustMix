@@ -80,7 +80,13 @@ mod tests {
     #[test]
     fn stub_backend_returns_empty_lists() {
         let backend = StubAudioBackend;
-        assert!(backend.list_devices().expect("devices").is_empty());
-        assert!(backend.list_sessions().expect("sessions").is_empty());
+        assert_eq!(
+            backend.list_devices().expect("devices"),
+            [] as [AudioDevice; 0]
+        );
+        assert_eq!(
+            backend.list_sessions().expect("sessions"),
+            [] as [AudioSession; 0]
+        );
     }
 }
