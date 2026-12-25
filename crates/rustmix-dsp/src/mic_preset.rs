@@ -518,7 +518,7 @@ mod tests {
         assert_eq!(saved.description, "Updated description");
 
         store.delete_custom(&id).expect("delete");
-        assert!(store.custom().is_empty());
+        assert_eq!(store.custom(), []);
     }
 
     #[test]
