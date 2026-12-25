@@ -860,7 +860,7 @@ fn draw_chatmix_slider(
         egui::Stroke::new(1.0_f32, Palette::BORDER),
     );
 
-    let thumb_x = span.mul_add((*balance + 1.0) * 0.5, left);
+    let thumb_x = span.mul_add(f32::midpoint(*balance, 1.0), left);
     let (fill_l, fill_r) = if thumb_x >= mid_x {
         (mid_x, thumb_x)
     } else {
