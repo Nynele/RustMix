@@ -19,6 +19,20 @@ const SP_LG: f32 = 12.0;
 const SP_XL: f32 = 16.0;
 
 const DEFAULT_PRESET: &str = "Flat";
+const TARGET_PLAYBACK_DEVICE: &str = "RustMix - Game";
+const TARGET_CAPTURE_DEVICE: &str = "RustMix - Mic";
+const BANNER_BADGE_RED: egui::Color32 = egui::Color32::from_rgb(236, 83, 86);
+const BANNER_BG: egui::Color32 = egui::Color32::from_rgb(35, 39, 46);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultDeviceStatus {
+    /// `RustMix - Game` is the active default playback endpoint.
+    DefaultsCorrect,
+    /// `RustMix` virtual devices exist, but Windows defaults point elsewhere.
+    DevicesNotDefault,
+    /// `RustMix` virtual devices are not installed/enumerated yet.
+    DevicesNotInstalled,
+}
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
@@ -71,6 +85,8 @@ struct RustMixApp {
     chat_mix: ChatMix,
     config: UiConfig,
     show_settings: bool,
+    default_status: DefaultDeviceStatus,
+    banner_message: Option<String>,
     last_error: Option<String>,
 }
 
@@ -97,6 +113,8 @@ impl RustMixApp {
             chat_mix: ChatMix::default(),
             config,
             show_settings: false,
+            default_status: DefaultDeviceStatus::DevicesNotInstalled,
+            banner_message: None,
             last_error: None,
         };
         app.refresh_audio();
@@ -116,6 +134,10 @@ impl RustMixApp {
                             .entry(ch.id)
                             .or_insert_with(|| default_dev.id.clone());
                     }
+                }
+                self.default_status = check_default_devices(&devices);
+                if self.default_status == DefaultDeviceStatus::DefaultsCorrect {
+                    self.banner_message = None;
                 }
                 self.devices = devices;
             }
@@ -324,6 +346,122 @@ impl RustMixApp {
             self.last_error = None;
             self.refresh_audio();
         }
+    }
+
+    fn draw_default_device_banner(&mut self, ctx: &egui::Context) {
+        if self.default_status == DefaultDeviceStatus::DefaultsCorrect {
+            return;
+        }
+
+        let mut clicked_auto_set = false;
+        let banner_h = 40.0_f32;
+
+        egui::TopBottomPanel::top("default_device_banner")
+            .exact_height(banner_h)
+            .frame(
+                egui::Frame::none()
+                    .fill(Palette::BG)
+                    .inner_margin(egui::Margin::symmetric(SP_LG, SP_SM)),
+            )
+            .show(ctx, |ui| {
+                let row_h = 32.0_f32;
+                let (bar_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), row_h),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter_at(bar_rect);
+
+                // Dark banner body
+                painter.rect_filled(bar_rect, 4.0, BANNER_BG);
+
+                // Left coral/red square icon badge with white muted-speaker glyph
+                let badge_rect = egui::Rect::from_min_size(bar_rect.min, egui::vec2(row_h, row_h));
+                painter.rect_filled(
+                    badge_rect,
+                    egui::Rounding {
+                        nw: 4.0,
+                        sw: 4.0,
+                        ne: 0.0,
+                        se: 0.0,
+                    },
+                    BANNER_BADGE_RED,
+                );
+                draw_muted_speaker_icon(&painter, badge_rect.center(), 16.0, Palette::TEXT);
+
+                // Banner message + underlined clickable link
+                let text_rect = egui::Rect::from_min_max(
+                    egui::pos2(badge_rect.right() + SP_LG, bar_rect.top()),
+                    egui::pos2(bar_rect.right() - SP_MD, bar_rect.bottom()),
+                );
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(text_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new(
+                                "Set RustMix devices as your default audio devices in your Windows sound settings.",
+                            )
+                            .size(12.5)
+                            .color(Palette::TEXT),
+                        );
+
+                        let link = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Click to auto set defaults")
+                                    .size(12.5)
+                                    .underline()
+                                    .color(Palette::TEXT),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if link.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if link.clicked() {
+                            clicked_auto_set = true;
+                        }
+                    },
+                );
+            });
+
+        if let Some(msg) = self.banner_message.as_deref() {
+            egui::TopBottomPanel::top("default_device_banner_note")
+                .frame(
+                    egui::Frame::none()
+                        .fill(Palette::BG)
+                        .inner_margin(egui::Margin::symmetric(SP_LG, 2.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(msg).size(11.0).color(Palette::TEXT_DIM));
+                });
+        }
+
+        if clicked_auto_set {
+            self.try_auto_set_defaults();
+        }
+    }
+
+    fn try_auto_set_defaults(&mut self) {
+        // Re-check live endpoints first so the banner clears immediately if user changed them.
+        self.refresh_audio();
+        if self.default_status == DefaultDeviceStatus::DefaultsCorrect {
+            self.banner_message = None;
+            return;
+        }
+
+        // Honest reporting: do not simulate success or hide the banner until defaults actually change.
+        self.banner_message = match self.default_status {
+            DefaultDeviceStatus::DefaultsCorrect => None,
+            DefaultDeviceStatus::DevicesNotInstalled => Some(format!(
+                "Could not find {TARGET_PLAYBACK_DEVICE} / {TARGET_CAPTURE_DEVICE} in Windows sound devices."
+            )),
+            DefaultDeviceStatus::DevicesNotDefault => Some(
+                "Unable to switch Windows defaults automatically (policy-config endpoint setter is not yet implemented in rustmix-audio)."
+                    .to_string(),
+            ),
+        };
     }
 
     fn draw_settings_window(&mut self, ctx: &egui::Context) {
@@ -553,6 +691,7 @@ impl eframe::App for RustMixApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
         self.draw_top_bar(ctx);
+        self.draw_default_device_banner(ctx);
         self.draw_chatmix_bar(ctx);
         self.draw_mixer_columns(ctx);
         self.draw_settings_window(ctx);
@@ -1122,6 +1261,48 @@ fn group_count(sessions: &[AudioSession]) -> usize {
     group_sessions(&refs).len()
 }
 
+fn check_default_devices(devices: &[AudioDevice]) -> DefaultDeviceStatus {
+    let target = devices
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(TARGET_PLAYBACK_DEVICE));
+    match target {
+        Some(dev) if dev.is_default => DefaultDeviceStatus::DefaultsCorrect,
+        Some(_) => DefaultDeviceStatus::DevicesNotDefault,
+        None => DefaultDeviceStatus::DevicesNotInstalled,
+    }
+}
+
+/// Vector-drawn white muted-speaker icon for the default-device banner badge.
+fn draw_muted_speaker_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    color: egui::Color32,
+) {
+    let half = size * 0.5;
+    let body = [
+        egui::pos2(size.mul_add(-0.42, center.x), size.mul_add(-0.18, center.y)),
+        egui::pos2(size.mul_add(-0.14, center.x), size.mul_add(-0.18, center.y)),
+        egui::pos2(size.mul_add(0.14, center.x), size.mul_add(-0.42, center.y)),
+        egui::pos2(size.mul_add(0.14, center.x), size.mul_add(0.42, center.y)),
+        egui::pos2(size.mul_add(-0.14, center.x), size.mul_add(0.18, center.y)),
+        egui::pos2(size.mul_add(-0.42, center.x), size.mul_add(0.18, center.y)),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        body.to_vec(),
+        color,
+        egui::Stroke::NONE,
+    ));
+    // Diagonal slash across speaker
+    painter.line_segment(
+        [
+            egui::pos2(center.x - half * 0.85, center.y - half * 0.85),
+            egui::pos2(center.x + half * 0.85, center.y + half * 0.85),
+        ],
+        egui::Stroke::new(2.0_f32, color),
+    );
+}
+
 /// Simple heuristic to place newly discovered WASAPI sessions into a useful default channel.
 fn classify_session(session: &AudioSession) -> ChannelId {
     if let Some(ch) = session.channel {
@@ -1198,6 +1379,33 @@ mod tests {
         assert_eq!(groups.len(), 2);
         let discord = groups.iter().find(|g| g.label == "Discord.exe").unwrap();
         assert_eq!(discord.session_ids.len(), 2);
+    }
+
+    #[test]
+    fn check_default_devices_handles_all_states() {
+        let mk_dev = |name: &str, is_default: bool| AudioDevice {
+            id: name.to_string(),
+            name: name.to_string(),
+            is_default,
+        };
+        assert_eq!(
+            check_default_devices(&[mk_dev("Speakers", true)]),
+            DefaultDeviceStatus::DevicesNotInstalled
+        );
+        assert_eq!(
+            check_default_devices(&[
+                mk_dev("Speakers", true),
+                mk_dev(TARGET_PLAYBACK_DEVICE, false),
+            ]),
+            DefaultDeviceStatus::DevicesNotDefault
+        );
+        assert_eq!(
+            check_default_devices(&[
+                mk_dev("Speakers", false),
+                mk_dev(TARGET_PLAYBACK_DEVICE, true),
+            ]),
+            DefaultDeviceStatus::DefaultsCorrect
+        );
     }
 
     #[test]
