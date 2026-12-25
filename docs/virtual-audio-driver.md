@@ -57,6 +57,7 @@ Apps (Game / Discord / Spotify / Browser)
 ```
 
 ### Real-World Precedents
+- **`tarekwasfy01/Virtual-Cables`** — user-mode USB/IP server exporting up to **32 UAC1 devices** (48 kHz / 16-bit / stereo), currently **experimental**, bundles `usbip-win2` (a paid Microsoft Store edition also exists). **Must audit its license, stability, maintenance, and packaging before reusing anything**—default stance is that **RustMix implements its own Rust UAC server**, reusing code only if the license clearly permits it.
 - **Faderust** (Rust) — virtual USB audio cable using `usbip-win2`
 - **Muxella**
 - **PadSense**
