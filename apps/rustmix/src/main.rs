@@ -1,6 +1,7 @@
 mod theme;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::time::Duration;
 
 use eframe::egui;
@@ -11,7 +12,13 @@ use theme::{
     channel_accent, draw_logo_mark, load_app_icon, session_chip_color,
 };
 
-const PRESET_PLACEHOLDER: &str = "Flat (DSP pending)";
+// Single spacing scale used across the whole UI.
+const SP_SM: f32 = 4.0;
+const SP_MD: f32 = 8.0;
+const SP_LG: f32 = 12.0;
+const SP_XL: f32 = 16.0;
+
+const DEFAULT_PRESET: &str = "Flat";
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
@@ -39,6 +46,16 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(RustMixApp::new(config)))
         }),
     )
+}
+
+#[derive(Debug, Clone)]
+struct AppGroup {
+    key: String,
+    label: String,
+    session_ids: Vec<String>,
+    pids: Vec<u32>,
+    volume: f32,
+    muted: bool,
 }
 
 struct RustMixApp {
@@ -117,10 +134,10 @@ impl RustMixApp {
                         newly_assigned.push(ch);
                     }
                 }
-                let count = sessions.len();
+                let count = group_count(&sessions);
                 self.sessions = sessions;
                 self.audio_status = format!(
-                    "WASAPI live · {count} session{}",
+                    "WASAPI live · {count} app{}",
                     if count == 1 { "" } else { "s" }
                 );
             }
@@ -174,9 +191,9 @@ impl RustMixApp {
             }
             self.refresh_audio();
         } else {
-            let count = self.sessions.len();
+            let count = group_count(&self.sessions);
             self.audio_status = format!(
-                "WASAPI live · {count} session{}",
+                "WASAPI live · {count} app{}",
                 if count == 1 { "" } else { "s" }
             );
         }
@@ -225,20 +242,20 @@ impl RustMixApp {
             .frame(
                 egui::Frame::none()
                     .fill(Palette::BG_BAR)
-                    .inner_margin(egui::Margin::symmetric(18.0, 11.0))
+                    .inner_margin(egui::Margin::symmetric(SP_XL, SP_LG))
                     .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     draw_logo_mark(ui, accent, 24.0);
-                    ui.add_space(6.0);
+                    ui.add_space(SP_SM);
                     ui.label(
                         egui::RichText::new("RUSTMIX")
                             .size(20.0)
                             .strong()
                             .color(accent),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(SP_MD);
                     ui.label(
                         egui::RichText::new("Every app. Its own channel.")
                             .size(12.5)
@@ -269,7 +286,7 @@ impl RustMixApp {
                         {
                             self.show_settings = !self.show_settings;
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(SP_SM);
                         if ui
                             .add(
                                 egui::Button::new(
@@ -284,7 +301,7 @@ impl RustMixApp {
                         {
                             do_refresh = true;
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(SP_MD);
                         let status_color = if self.audio_live {
                             accent
                         } else {
@@ -298,7 +315,7 @@ impl RustMixApp {
                     });
                 });
                 if let Some(err) = self.last_error.as_deref() {
-                    ui.add_space(2.0);
+                    ui.add_space(SP_SM);
                     ui.label(egui::RichText::new(err).size(11.0).color(Palette::DANGER));
                 }
             });
@@ -323,7 +340,7 @@ impl RustMixApp {
             .collapsible(false)
             .resizable(false)
             .default_width(300.0)
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-18.0, 58.0))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-SP_XL, 58.0))
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new("THEME ACCENT")
@@ -331,10 +348,10 @@ impl RustMixApp {
                         .strong()
                         .color(Palette::TEXT_DIM),
                 );
-                ui.add_space(6.0);
+                ui.add_space(SP_SM);
 
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(SP_MD, SP_MD);
                     for preset in ACCENT_PRESETS {
                         let is_selected = new_accent == preset.rgb;
                         let color = accent_color(preset.rgb);
@@ -358,7 +375,7 @@ impl RustMixApp {
                     }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SP_LG);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Custom color:")
@@ -370,10 +387,10 @@ impl RustMixApp {
                     }
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(SP_MD);
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Preview:")
+                        egui::RichText::new("Logo preview:")
                             .size(11.5)
                             .color(Palette::TEXT_DIM),
                     );
@@ -407,7 +424,7 @@ impl RustMixApp {
             .frame(
                 egui::Frame::none()
                     .fill(Palette::BG_BAR)
-                    .inner_margin(egui::Margin::symmetric(18.0, 12.0))
+                    .inner_margin(egui::Margin::symmetric(SP_XL, SP_LG))
                     .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER)),
             )
             .show(ctx, |ui| {
@@ -418,30 +435,26 @@ impl RustMixApp {
                             .strong()
                             .color(accent),
                     );
-                    ui.add_space(16.0);
+                    ui.add_space(SP_XL);
                     ui.label(
                         egui::RichText::new("GAME")
                             .size(12.0)
                             .strong()
                             .color(Palette::GAME),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(SP_MD);
 
-                    let slider_width = (ui.available_width() - 250.0).clamp(180.0, 560.0);
-                    ui.spacing_mut().slider_width = slider_width;
-                    let slider = egui::Slider::new(&mut balance, -1.0..=1.0)
-                        .show_value(false)
-                        .trailing_fill(true);
-                    ui.add_sized([slider_width, 22.0], slider);
+                    let slider_width = (ui.available_width() - 250.0).max(160.0);
+                    let _ = draw_chatmix_slider(ui, &mut balance, accent, slider_width);
 
-                    ui.add_space(6.0);
+                    ui.add_space(SP_MD);
                     ui.label(
                         egui::RichText::new("CHAT")
                             .size(12.0)
                             .strong()
                             .color(Palette::CHAT),
                     );
-                    ui.add_space(16.0);
+                    ui.add_space(SP_XL);
 
                     // Compute gains after the slider updates balance so percentages stay in sync.
                     self.chat_mix = ChatMix::new(balance);
@@ -464,66 +477,67 @@ impl RustMixApp {
 
     fn draw_mixer_columns(&mut self, ctx: &egui::Context) {
         let mut dirty_channels: Vec<ChannelId> = Vec::new();
-        let mut reassignments: Vec<(String, ChannelId)> = Vec::new();
+        let mut reassignments: Vec<(Vec<String>, ChannelId)> = Vec::new();
+        let theme_accent = accent_color(self.config.accent_rgb);
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(Palette::BG)
-                    .inner_margin(egui::Margin::same(14.0)),
+                    .inner_margin(egui::Margin::same(SP_LG)),
             )
             .show(ctx, |ui| {
                 let count = self.channels.len().max(1);
-                let gap = 10.0_f32;
+                let gap = SP_MD;
                 #[allow(clippy::cast_precision_loss)]
                 let total_gaps = gap * (count - 1) as f32;
                 let avail_w = ui.available_width();
                 let avail_h = ui.available_height();
                 #[allow(clippy::cast_precision_loss)]
-                let col_width = ((avail_w - total_gaps) / count as f32).max(176.0);
+                let col_width = (avail_w - total_gaps) / count as f32;
 
-                egui::ScrollArea::horizontal()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
+                // Equal-width columns with no horizontal scrollbar: all channels fit 980px..∞.
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
 
-                            for idx in 0..self.channels.len() {
-                                let channel = &self.channels[idx];
-                                let state = &mut self.states[idx];
-                                let selected_device = self.selected_devices.get_mut(&channel.id);
-                                let assigned: Vec<&AudioSession> = self
-                                    .sessions
-                                    .iter()
-                                    .filter(|s| self.assignments.get(&s.id) == Some(&channel.id))
-                                    .collect();
+                    for idx in 0..self.channels.len() {
+                        let channel = &self.channels[idx];
+                        let state = &mut self.states[idx];
+                        let selected_device = self.selected_devices.get_mut(&channel.id);
+                        let assigned_sessions: Vec<&AudioSession> = self
+                            .sessions
+                            .iter()
+                            .filter(|s| self.assignments.get(&s.id) == Some(&channel.id))
+                            .collect();
+                        let groups = group_sessions(&assigned_sessions);
 
-                                let change = draw_channel_strip(
-                                    ui,
-                                    channel,
-                                    state,
-                                    &self.devices,
-                                    selected_device,
-                                    &assigned,
-                                    &self.channels,
-                                    accent_color(self.config.accent_rgb),
-                                    col_width,
-                                    avail_h,
-                                );
+                        let change = draw_channel_strip(
+                            ui,
+                            channel,
+                            state,
+                            &self.devices,
+                            selected_device,
+                            &groups,
+                            &self.channels,
+                            theme_accent,
+                            col_width,
+                            avail_h,
+                        );
 
-                                if change.audio_dirty {
-                                    dirty_channels.push(channel.id);
-                                }
-                                if let Some(move_req) = change.reassign {
-                                    reassignments.push(move_req);
-                                }
-                            }
-                        });
-                    });
+                        if change.audio_dirty {
+                            dirty_channels.push(channel.id);
+                        }
+                        if let Some(move_req) = change.reassign {
+                            reassignments.push(move_req);
+                        }
+                    }
+                });
             });
 
-        for (session_id, target_channel) in reassignments {
-            self.assignments.insert(session_id, target_channel);
+        for (session_ids, target_channel) in reassignments {
+            for session_id in session_ids {
+                self.assignments.insert(session_id, target_channel);
+            }
             dirty_channels.push(target_channel);
         }
 
@@ -543,7 +557,6 @@ impl eframe::App for RustMixApp {
         self.draw_mixer_columns(ctx);
         self.draw_settings_window(ctx);
 
-        // Always schedule periodic repaints so the initial worker snapshot arrives promptly.
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
@@ -551,7 +564,7 @@ impl eframe::App for RustMixApp {
 #[derive(Default)]
 struct StripChange {
     audio_dirty: bool,
-    reassign: Option<(String, ChannelId)>,
+    reassign: Option<(Vec<String>, ChannelId)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -561,7 +574,7 @@ fn draw_channel_strip(
     state: &mut ChannelState,
     devices: &[AudioDevice],
     selected_device: Option<&mut String>,
-    assigned: &[&AudioSession],
+    groups: &[AppGroup],
     all_channels: &[Channel],
     theme_accent: egui::Color32,
     col_width: f32,
@@ -569,9 +582,14 @@ fn draw_channel_strip(
 ) -> StripChange {
     let mut change = StripChange::default();
     let accent = channel_accent(channel.id);
-    let inner_pad = 12.0_f32;
+    let inner_pad = SP_LG;
     let inner_width = inner_pad.mul_add(-2.0, col_width).max(120.0);
-    let card_height = (avail_height - 4.0).max(460.0);
+    // Lock every card to the exact same height; excess apps scroll inside the apps well.
+    let card_height = (avail_height - 2.0).max(460.0);
+    let content_height = inner_pad.mul_add(-2.0, card_height);
+    let apps_height = 136.0_f32.min((content_height * 0.28).max(96.0));
+    let header_and_controls_est = 166.0_f32;
+    let fader_height = (content_height - apps_height - header_and_controls_est).clamp(140.0, 320.0);
 
     let frame = egui::Frame::none()
         .fill(Palette::PANEL)
@@ -580,35 +598,38 @@ fn draw_channel_strip(
         .inner_margin(egui::Margin::same(inner_pad));
 
     frame.show(ui, |ui| {
-        // Explicit top-down vertical layout prevents inheriting horizontal_top direction.
         ui.allocate_ui_with_layout(
-            egui::vec2(inner_width, inner_pad.mul_add(-2.0, card_height)),
+            egui::vec2(inner_width, content_height),
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
                 ui.set_width(inner_width);
+                ui.set_min_height(content_height);
+                ui.set_max_height(content_height);
+
                 draw_strip_header(ui, channel, state.muted, accent);
-                ui.add_space(6.0);
+                ui.add_space(SP_MD);
 
                 draw_device_selector(ui, channel, devices, selected_device, inner_width);
-                ui.add_space(6.0);
+                ui.add_space(SP_MD);
 
                 draw_preset_selector(ui, channel, inner_width);
-                ui.add_space(12.0);
+                ui.add_space(SP_LG);
 
-                let fader_height = (card_height - 320.0).clamp(150.0, 290.0);
-                if draw_meter_and_fader(ui, state, theme_accent, inner_width, fader_height) {
+                if draw_custom_fader(ui, state, theme_accent, inner_width, fader_height) {
                     change.audio_dirty = true;
                 }
-                ui.add_space(10.0);
+                ui.add_space(SP_MD);
 
-                if draw_volume_and_mute(ui, state, inner_width) {
+                if draw_volume_and_mute(ui, state) {
                     change.audio_dirty = true;
                 }
-                ui.add_space(8.0);
+                ui.add_space(SP_MD);
 
                 ui.separator();
-                ui.add_space(4.0);
-                if let Some(req) = draw_assigned_apps(ui, channel, assigned, all_channels) {
+                ui.add_space(SP_SM);
+                if let Some(req) =
+                    draw_assigned_apps(ui, channel, groups, all_channels, apps_height)
+                {
                     change.reassign = Some(req);
                 }
             },
@@ -656,9 +677,12 @@ fn draw_device_selector(
         .and_then(|id| devices.iter().find(|d| d.id == id))
         .map_or("No devices", |d| d.name.as_str());
 
+    // Scale visible text with the column width so names stay readable without hard clipping.
+    let display = compact_device_name(selected_name);
     let combo = egui::ComboBox::from_id_salt(("device", channel.id))
-        .selected_text(truncate(selected_name, 22))
+        .selected_text(display)
         .width(width)
+        .wrap_mode(egui::TextWrapMode::Truncate)
         .show_ui(ui, |ui| {
             if let Some(selected) = selected_device {
                 for device in devices {
@@ -673,9 +697,7 @@ fn draw_device_selector(
                 }
             }
         });
-    combo.response.on_hover_text(
-        "Enumerated from WASAPI. Per-app device routing is pending backend support.",
-    );
+    combo.response.on_hover_text(selected_name);
 }
 
 fn draw_preset_selector(ui: &mut egui::Ui, channel: &Channel, width: f32) {
@@ -684,83 +706,191 @@ fn draw_preset_selector(ui: &mut egui::Ui, channel: &Channel, width: f32) {
             .size(10.0)
             .color(Palette::TEXT_DIM),
     );
-    let combo = egui::ComboBox::from_id_salt(("preset", channel.id))
-        .selected_text(PRESET_PLACEHOLDER)
+    egui::ComboBox::from_id_salt(("preset", channel.id))
+        .selected_text(DEFAULT_PRESET)
         .width(width)
         .show_ui(ui, |ui| {
-            let _ = ui.selectable_label(true, PRESET_PLACEHOLDER);
+            let _ = ui.selectable_label(true, DEFAULT_PRESET);
         });
-    combo
-        .response
-        .on_hover_text("EQ/DSP presets are implemented in rustmix-dsp (PR #7), not yet wired.");
 }
 
-fn draw_meter_and_fader(
+/// Custom-drawn vertical fader with hover/pressed feedback, accent fill, and tick marks.
+fn draw_custom_fader(
     ui: &mut egui::Ui,
     state: &mut ChannelState,
     accent: egui::Color32,
-    inner_width: f32,
+    width: f32,
     height: f32,
 ) -> bool {
     let mut changed = false;
-    let mut vol = state.volume();
-    let cluster_width = 78.0_f32;
-    let left_pad = ((inner_width - cluster_width) * 0.5).max(0.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
 
-    ui.horizontal(|ui| {
-        ui.add_space(left_pad);
-        draw_inactive_meter(ui, accent, height);
-        ui.add_space(16.0);
+    let track_top = rect.top() + 10.0;
+    let track_bottom = rect.bottom() - 10.0;
+    let track_h = (track_bottom - track_top).max(1.0);
+    let cx = rect.center().x;
 
-        ui.allocate_ui_with_layout(
-            egui::vec2(44.0, height),
-            egui::Layout::top_down(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().slider_width = height;
-                ui.spacing_mut().slider_rail_height = 6.0;
-                let slider = egui::Slider::new(&mut vol, 0.0..=1.0)
-                    .vertical()
-                    .show_value(false)
-                    .trailing_fill(true);
-                if ui.add_sized([36.0, height], slider).changed() {
-                    state.set_volume(vol);
-                    changed = true;
-                }
-            },
+    if response.dragged() || response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let norm = 1.0 - ((pos.y - track_top) / track_h).clamp(0.0, 1.0);
+            state.set_volume(norm);
+            changed = true;
+        }
+    } else if response.double_clicked() {
+        state.set_volume(1.0);
+        changed = true;
+    }
+
+    let painter = ui.painter_at(rect);
+    let active_accent = if state.muted { Palette::MUTED } else { accent };
+    let is_hot = response.hovered() || response.dragged();
+
+    // Subtle dB/percentage tick marks on both sides of the track.
+    for i in 0..=4 {
+        #[allow(clippy::cast_precision_loss)]
+        let frac = i as f32 / 4.0;
+        let y = track_h.mul_add(-frac, track_bottom);
+        let tick_len = if i % 2 == 0 { 10.0 } else { 6.0 };
+        let tick_color = Palette::BORDER;
+        painter.line_segment(
+            [
+                egui::pos2(cx - 14.0 - tick_len, y),
+                egui::pos2(cx - 14.0, y),
+            ],
+            egui::Stroke::new(1.0_f32, tick_color),
         );
-    });
+        painter.line_segment(
+            [
+                egui::pos2(cx + 14.0, y),
+                egui::pos2(cx + 14.0 + tick_len, y),
+            ],
+            egui::Stroke::new(1.0_f32, tick_color),
+        );
+    }
+
+    // Track rail
+    let track_w = 8.0_f32;
+    let track_rect = egui::Rect::from_min_max(
+        egui::pos2(track_w.mul_add(-0.5, cx), track_top),
+        egui::pos2(track_w.mul_add(0.5, cx), track_bottom),
+    );
+    painter.rect_filled(track_rect, 4.0, Palette::METER_BG);
+    painter.rect_stroke(track_rect, 4.0, egui::Stroke::new(1.0_f32, Palette::BORDER));
+
+    // Accent fill from bottom up to thumb
+    let vol = state.volume().clamp(0.0, 1.0);
+    let thumb_y = track_h.mul_add(-vol, track_bottom);
+    if vol > 0.0 {
+        let fill_rect = egui::Rect::from_min_max(
+            egui::pos2(track_rect.left() + 1.0, thumb_y),
+            egui::pos2(track_rect.right() - 1.0, track_bottom - 1.0),
+        );
+        painter.rect_filled(fill_rect, 3.0, active_accent);
+    }
+
+    // Hover/drag halo ring + crisp fader cap
+    let cap_size = if is_hot {
+        egui::vec2(26.0, 14.0)
+    } else {
+        egui::vec2(24.0, 12.0)
+    };
+    let cap_rect = egui::Rect::from_center_size(egui::pos2(cx, thumb_y), cap_size);
+    if is_hot {
+        painter.rect_filled(
+            cap_rect.expand(3.0),
+            6.0,
+            active_accent.linear_multiply(0.28),
+        );
+    }
+    painter.rect_filled(cap_rect, 4.0, Palette::TEXT);
+    painter.rect_stroke(cap_rect, 4.0, egui::Stroke::new(1.5_f32, active_accent));
+    // Center grip line on cap
+    painter.line_segment(
+        [
+            egui::pos2(cap_rect.left() + 5.0, thumb_y),
+            egui::pos2(cap_rect.right() - 5.0, thumb_y),
+        ],
+        egui::Stroke::new(1.2_f32, Palette::BG),
+    );
 
     changed
 }
 
-fn draw_inactive_meter(ui: &mut egui::Ui, accent: egui::Color32, height: f32) {
-    let width = 16.0_f32;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, Palette::METER_BG);
-    painter.rect_stroke(
-        rect,
-        3.0,
-        egui::Stroke::new(1.0_f32, accent.linear_multiply(0.55)),
-    );
+/// Custom-drawn horizontal `ChatMix` slider spanning the full distance between GAME and CHAT.
+fn draw_chatmix_slider(
+    ui: &mut egui::Ui,
+    balance: &mut f32,
+    accent: egui::Color32,
+    width: f32,
+) -> bool {
+    let mut changed = false;
+    let height = 22.0_f32;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
 
-    for i in 1..5 {
-        #[allow(clippy::cast_precision_loss)]
-        let t = i as f32 / 5.0;
-        let y = (rect.height() - 8.0).mul_add(-t, rect.bottom() - 4.0);
-        painter.line_segment(
-            [
-                egui::pos2(rect.right() + 2.0, y),
-                egui::pos2(rect.right() + 6.0, y),
-            ],
-            egui::Stroke::new(1.0_f32, Palette::BORDER),
-        );
+    let left = rect.left() + 8.0;
+    let right = rect.right() - 8.0;
+    let span = (right - left).max(1.0);
+    let cy = rect.center().y;
+
+    if response.dragged() || response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let norm = ((pos.x - left) / span).clamp(0.0, 1.0);
+            *balance = norm.mul_add(2.0, -1.0);
+            changed = true;
+        }
+    } else if response.double_clicked() {
+        *balance = 0.0;
+        changed = true;
     }
 
-    response.on_hover_text("Live peak meters are not yet exposed by WasapiBackend (RMX-3).");
+    let painter = ui.painter_at(rect);
+    let is_hot = response.hovered() || response.dragged();
+
+    let track_rect =
+        egui::Rect::from_min_max(egui::pos2(left, cy - 3.0), egui::pos2(right, cy + 3.0));
+    painter.rect_filled(track_rect, 3.0, Palette::METER_BG);
+    painter.rect_stroke(track_rect, 3.0, egui::Stroke::new(1.0_f32, Palette::BORDER));
+
+    // Center detent tick
+    let mid_x = span.mul_add(0.5, left);
+    painter.line_segment(
+        [egui::pos2(mid_x, cy - 8.0), egui::pos2(mid_x, cy + 8.0)],
+        egui::Stroke::new(1.0_f32, Palette::BORDER),
+    );
+
+    let thumb_x = span.mul_add((*balance + 1.0) * 0.5, left);
+    let (fill_l, fill_r) = if thumb_x >= mid_x {
+        (mid_x, thumb_x)
+    } else {
+        (thumb_x, mid_x)
+    };
+    if fill_r - fill_l > 0.5 {
+        let fill_rect =
+            egui::Rect::from_min_max(egui::pos2(fill_l, cy - 2.0), egui::pos2(fill_r, cy + 2.0));
+        painter.rect_filled(fill_rect, 2.0, accent);
+    }
+
+    let radius = if is_hot { 8.0 } else { 7.0 };
+    if is_hot {
+        painter.circle_filled(
+            egui::pos2(thumb_x, cy),
+            radius + 3.0,
+            accent.linear_multiply(0.28),
+        );
+    }
+    painter.circle_filled(egui::pos2(thumb_x, cy), radius, Palette::TEXT);
+    painter.circle_stroke(
+        egui::pos2(thumb_x, cy),
+        radius,
+        egui::Stroke::new(1.5_f32, accent),
+    );
+
+    changed
 }
 
-fn draw_volume_and_mute(ui: &mut egui::Ui, state: &mut ChannelState, _inner_width: f32) -> bool {
+fn draw_volume_and_mute(ui: &mut egui::Ui, state: &mut ChannelState) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         let pct = format!("{}%", percent(state.volume()));
@@ -805,83 +935,191 @@ fn draw_volume_and_mute(ui: &mut egui::Ui, state: &mut ChannelState, _inner_widt
 fn draw_assigned_apps(
     ui: &mut egui::Ui,
     channel: &Channel,
-    assigned: &[&AudioSession],
+    groups: &[AppGroup],
     all_channels: &[Channel],
-) -> Option<(String, ChannelId)> {
-    ui.label(
-        egui::RichText::new("ASSIGNED APPS")
-            .size(10.0)
-            .color(Palette::TEXT_DIM),
-    );
-    ui.add_space(4.0);
-
-    if assigned.is_empty() {
-        let msg = match channel.kind {
-            ChannelKind::Capture => "No capture sessions",
-            ChannelKind::Playback => "No apps assigned",
-        };
+    apps_height: f32,
+) -> Option<(Vec<String>, ChannelId)> {
+    ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new(msg)
-                .size(11.0)
-                .italics()
+            egui::RichText::new("ASSIGNED APPS")
+                .size(10.0)
                 .color(Palette::TEXT_DIM),
         );
-        return None;
-    }
+        if !groups.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(groups.len().to_string())
+                        .size(10.0)
+                        .color(Palette::TEXT_DIM),
+                );
+            });
+        }
+    });
+    ui.add_space(SP_SM);
 
-    let mut reassign: Option<(String, ChannelId)> = None;
-    egui::ScrollArea::vertical()
-        .id_salt(("apps_scroll", channel.id))
-        .max_height(ui.available_height().max(72.0))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 5.0;
-            for session in assigned {
-                ui.horizontal(|ui| {
-                    let chip_color = session_chip_color(&session.id);
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 2.0, chip_color);
+    let mut reassign: Option<(Vec<String>, ChannelId)> = None;
+    let well_frame = egui::Frame::none()
+        .fill(Palette::INPUT_BG)
+        .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER))
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::same(SP_MD));
 
-                    let name = if session.display_name.trim().is_empty() {
-                        format!("PID {}", session.pid)
-                    } else {
-                        session.display_name.clone()
+    well_frame.show(ui, |ui| {
+        let well_h = (SP_MD.mul_add(-2.0, apps_height) - 20.0).max(64.0);
+        egui::ScrollArea::vertical()
+            .id_salt(("apps_scroll", channel.id))
+            .max_height(well_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if groups.is_empty() {
+                    let msg = match channel.kind {
+                        ChannelKind::Capture => "No active capture input",
+                        ChannelKind::Playback => "No apps routed here",
                     };
-
-                    let resp = ui.label(
-                        egui::RichText::new(truncate(&name, 16))
-                            .size(11.5)
-                            .color(Palette::TEXT),
-                    );
-                    resp.on_hover_text(format!(
-                        "{name}\nPID: {}\nVolume: {}%{}\nClick menu to reassign channel",
-                        session.pid,
-                        percent(session.volume),
-                        if session.muted { " (muted)" } else { "" }
-                    ));
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::ComboBox::from_id_salt(("move", &session.id))
-                            .selected_text("")
-                            .width(20.0)
-                            .show_ui(ui, |ui| {
-                                for target in all_channels {
-                                    if target.id == channel.id
-                                        || target.kind != ChannelKind::Playback
-                                    {
-                                        continue;
-                                    }
-                                    if ui.selectable_label(false, &target.label).clicked() {
-                                        reassign = Some((session.id.clone(), target.id));
-                                    }
-                                }
-                            });
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((well_h - 18.0).max(0.0) * 0.5);
+                        ui.label(
+                            egui::RichText::new(msg)
+                                .size(11.0)
+                                .italics()
+                                .color(Palette::TEXT_DIM),
+                        );
                     });
-                });
-            }
-        });
+                    return;
+                }
+
+                ui.spacing_mut().item_spacing.y = SP_SM;
+                for group in groups {
+                    if let Some(target) = draw_app_group_row(ui, channel.id, group, all_channels) {
+                        reassign = Some((group.session_ids.clone(), target));
+                    }
+                }
+            });
+    });
 
     reassign
+}
+
+fn draw_app_group_row(
+    ui: &mut egui::Ui,
+    current_channel: ChannelId,
+    group: &AppGroup,
+    all_channels: &[Channel],
+) -> Option<ChannelId> {
+    let mut target_channel = None;
+    ui.horizontal(|ui| {
+        let chip_color = session_chip_color(&group.key);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 2.0, chip_color);
+
+        let label_text = if group.session_ids.len() > 1 {
+            format!("{} ×{}", group.label, group.session_ids.len())
+        } else {
+            group.label.clone()
+        };
+
+        let resp = ui.add(
+            egui::Label::new(
+                egui::RichText::new(label_text)
+                    .size(11.5)
+                    .color(Palette::TEXT),
+            )
+            .truncate(),
+        );
+        resp.on_hover_text(format!(
+            "{}\nSessions: {}\nPIDs: {}\nVolume: {}%{}",
+            group.label,
+            group.session_ids.len(),
+            group
+                .pids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            percent(group.volume),
+            if group.muted { " (muted)" } else { "" }
+        ));
+
+        // Uniform downward chevron menu button (never flips upward).
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.menu_button(
+                egui::RichText::new("▾").size(11.0).color(Palette::TEXT_DIM),
+                |ui| {
+                    for target in all_channels {
+                        if target.id == current_channel || target.kind != ChannelKind::Playback {
+                            continue;
+                        }
+                        if ui.button(&target.label).clicked() {
+                            target_channel = Some(target.id);
+                            ui.close_menu();
+                        }
+                    }
+                },
+            );
+        });
+    });
+    target_channel
+}
+
+/// Cleans raw Windows resource strings such as `@%SystemRoot%\System32\AudioSrv.Dll,-202`.
+fn friendly_session_name(session: &AudioSession) -> String {
+    let raw = session.display_name.trim();
+    let lower = raw.to_lowercase();
+    let path_lower = session.app_path.to_lowercase();
+
+    if lower.contains("audiosrv.dll,-202")
+        || lower.contains("systemsoundsservice")
+        || lower.starts_with("@%systemroot%")
+        || path_lower.contains("systemsoundsservice")
+    {
+        return "System Sounds".to_string();
+    }
+
+    if !raw.is_empty() && !raw.starts_with('@') {
+        return raw.to_string();
+    }
+
+    if !session.app_path.trim().is_empty()
+        && let Some(file_name) = Path::new(&session.app_path).file_name()
+    {
+        return file_name.to_string_lossy().into_owned();
+    }
+
+    format!("PID {}", session.pid)
+}
+
+/// Strips redundant vendor prefixes when rendering inside narrow mixer columns.
+fn compact_device_name(name: &str) -> &str {
+    name.strip_prefix("SteelSeries Sonar - ")
+        .or_else(|| name.strip_prefix("Speakers ("))
+        .map_or(name, |s| s.strip_suffix(')').unwrap_or(s))
+}
+
+/// Groups multiple WASAPI sessions belonging to the same app (e.g. `Discord.exe ×3`).
+fn group_sessions(sessions: &[&AudioSession]) -> Vec<AppGroup> {
+    let mut map: BTreeMap<String, AppGroup> = BTreeMap::new();
+    for session in sessions {
+        let label = friendly_session_name(session);
+        let key = label.to_lowercase();
+        let entry = map.entry(key.clone()).or_insert_with(|| AppGroup {
+            key,
+            label,
+            session_ids: Vec::new(),
+            pids: Vec::new(),
+            volume: session.volume,
+            muted: session.muted,
+        });
+        entry.session_ids.push(session.id.clone());
+        if !entry.pids.contains(&session.pid) {
+            entry.pids.push(session.pid);
+        }
+    }
+    map.into_values().collect()
+}
+
+fn group_count(sessions: &[AudioSession]) -> usize {
+    let refs: Vec<&AudioSession> = sessions.iter().collect();
+    group_sessions(&refs).len()
 }
 
 /// Simple heuristic to place newly discovered WASAPI sessions into a useful default channel.
@@ -889,7 +1127,7 @@ fn classify_session(session: &AudioSession) -> ChannelId {
     if let Some(ch) = session.channel {
         return ch;
     }
-    let hay = format!("{} {}", session.display_name, session.app_path).to_lowercase();
+    let hay = format!("{} {}", friendly_session_name(session), session.app_path).to_lowercase();
     if [
         "discord",
         "teams",
@@ -921,19 +1159,21 @@ fn percent(val: f32) -> i32 {
     out
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk_session(id: &str, name: &str, pid: u32) -> AudioSession {
+        AudioSession {
+            id: id.to_string(),
+            pid,
+            app_path: String::new(),
+            display_name: name.to_string(),
+            volume: 1.0,
+            muted: false,
+            channel: None,
+        }
+    }
 
     #[test]
     fn percent_clamps_and_rounds() {
@@ -943,18 +1183,36 @@ mod tests {
     }
 
     #[test]
+    fn friendly_name_cleans_system_sounds() {
+        let s = mk_session("sys", r"@%SystemRoot%\System32\AudioSrv.Dll,-202", 0);
+        assert_eq!(friendly_session_name(&s), "System Sounds");
+    }
+
+    #[test]
+    fn group_sessions_merges_duplicates() {
+        let s1 = mk_session("a", "Discord.exe", 10);
+        let s2 = mk_session("b", "Discord.exe", 11);
+        let s3 = mk_session("c", "Spotify.exe", 12);
+        let refs = [&s1, &s2, &s3];
+        let groups = group_sessions(&refs);
+        assert_eq!(groups.len(), 2);
+        let discord = groups.iter().find(|g| g.label == "Discord.exe").unwrap();
+        assert_eq!(discord.session_ids.len(), 2);
+    }
+
+    #[test]
     fn classify_session_assigns_expected_buckets() {
-        let mk = |name: &str| AudioSession {
-            id: name.to_string(),
-            pid: 1,
-            app_path: String::new(),
-            display_name: name.to_string(),
-            volume: 1.0,
-            muted: false,
-            channel: None,
-        };
-        assert_eq!(classify_session(&mk("Discord")), ChannelId::Chat);
-        assert_eq!(classify_session(&mk("Spotify")), ChannelId::Media);
-        assert_eq!(classify_session(&mk("SomeGame.exe")), ChannelId::Game);
+        assert_eq!(
+            classify_session(&mk_session("1", "Discord", 1)),
+            ChannelId::Chat
+        );
+        assert_eq!(
+            classify_session(&mk_session("2", "Spotify", 2)),
+            ChannelId::Media
+        );
+        assert_eq!(
+            classify_session(&mk_session("3", "SomeGame.exe", 3)),
+            ChannelId::Game
+        );
     }
 }
