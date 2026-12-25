@@ -27,7 +27,7 @@ These are available to a normal user-mode desktop app using WASAPI / Core Audio 
 | Session create/remove events | `IAudioSessionNotification`, `IAudioSessionEvents` | Needed to keep the app list live. |
 | Default device changes | `IMMNotificationClient` | Track device hotplug/default changes. |
 | Low-latency shared-mode capture/render | `IAudioClient3` (`InitializeSharedAudioStream`) | Periods down to ~2.5–3 ms depending on endpoint/driver. |
-| Per-app endpoint routing (where supported) | Undocumented `IPolicyConfig` / `AudioPolicyConfigFactory` COM interfaces; mirrors "Settings > System > Sound > Volume mixer" per-app output/input selection | Works on Windows 10 1803+ / Windows 11, but the interface is **undocumented and version-fragile**. EarTrumpet and similar tools rely on it. |
+| Per-app endpoint routing (where supported) | Undocumented `IAudioPolicyConfigFactory` (via `AudioPolicyConfigFactory`, `SetPersistedDefaultAudioEndpoint`); distinct from `IPolicyConfig`, which only changes system-default endpoints | Mirrors "Settings > System > Sound > Volume mixer" per-app output/input selection on Windows 10 1803+ / Windows 11, but the interface is **undocumented and version-fragile**. EarTrumpet and similar tools rely on it. |
 | Loopback capture of an endpoint/process | `IAudioClient` loopback, `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS` (Win10 2004+) | Useful for metering/visualization or capture; process loopback is supported but has caveats (DRM/exclusive-mode apps, some system sounds). |
 
 ### What "no driver" can realistically deliver (Phase 1)
@@ -70,7 +70,7 @@ To match Sonar's core UX, apps must be able to select **RustMix Game / Chat / Me
 | **Custom AVStream/KS virtual audio driver** (like VB-CABLE/Virtual Audio Cable style) | Full control, minimal dependencies, can expose exactly the endpoints we need. | Kernel-mode development; must be **signed** for Windows 11 (Partner Center attestation signing; EV cert required to enroll; HLK/attestation workflow). Distribution/install is the main product risk. Needs a real install/updater story and Secure Boot compatibility. |
 | **SysVAD-based sample-derived driver** | Microsoft sample gives a starting point. | Same signing/distribution burden; sample is not a product. |
 | **Existing open virtual driver** (e.g. community Virtual Audio Driver projects) | Faster prototype. | License/maintenance/signing provenance must be audited; still needs a signed build we can distribute. |
-| **APO (Audio Processing Object)** on an existing endpoint | In-system DSP, lower added latency. | Does not create new virtual endpoints; install/signing still non-trivial; harder to target "per channel" as separate devices. |
+| **APO (Audio Processing Object)** on an existing endpoint | In-system DSP running in user mode inside the Windows audio engine (`audiodg.exe`); lower added latency than a separate user-mode hop. | Does not create new virtual endpoints; install/registration/signing is still non-trivial; harder to target "per channel" as separate devices. |
 | **User-mode only "virtual device"** | No kernel code. | Not possible for a true system-wide endpoint; Windows does not support user-mode-only virtual audio endpoints. |
 
 **Conclusion:** the "real routing + per-channel EQ + virtual mic" feature set requires a **signed virtual audio driver** (or a bundled, signed third-party driver with a compatible license). This is feasible, but it is an explicit packaging/signing/cost milestone, not "just code".
@@ -90,7 +90,7 @@ To match Sonar's core UX, apps must be able to select **RustMix Game / Chat / Me
 | WASAPI shared low-latency (`IAudioClient3`) | ~2.5–10 ms, hardware/driver dependent | Good target for the Phase 2 mixing engine. |
 | WASAPI exclusive mode | ~1–10 ms | Lowest, but locks endpoint and breaks sharing; bad default for a mixer. |
 | User-mode virtual-device mixing (Phase 2) | physical buffer + virtual buffer + processing, typically **10–30 ms** added; can be tuned lower with small buffers | Acceptable for Game/Chat/Media; must be measured. Risk of glitches if buffers too small. |
-| Kernel APO DSP | Lower added latency than user-mode hop | Harder deployment/signing; not required for v1. |
+| User-mode APO DSP | Lower added latency than a separate user-mode hop (runs inside `audiodg.exe`) | Still requires APO registration/signing and does not create virtual endpoints; not required for v1. |
 
 ### Latency budget (Phase 2 target)
 
