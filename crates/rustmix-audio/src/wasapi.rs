@@ -631,8 +631,8 @@ mod tests {
             // Dedicated MTA worker thread must bypass the caller's STA apartment.
             match WasapiThread::spawn() {
                 Ok(worker) => {
-                    let _ = worker.list_devices();
-                    let _ = worker.list_sessions();
+                    let _ = worker.snapshot();
+                    let _ = worker.drain_events();
                 }
                 Err(err) => {
                     // Headless CI runners may have no active default audio endpoint,

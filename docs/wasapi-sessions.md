@@ -42,6 +42,16 @@ This document summarizes the Windows audio session backend implemented in `crate
 - `WasapiBackend` is **strictly MTA and thread-affine (`!Send + !Sync`)**.
 - UI frameworks such as `egui`/`winit` commonly initialize COM on the main thread as **STA** (`COINIT_APARTMENTTHREADED`). Calling `WasapiBackend::new()` on an STA thread returns `AudioError::Backend` (`RPC_E_CHANGED_MODE`) instead of silently failing inside Core Audio.
 - **Recommended usage from UI threads:** spawn **`WasapiThread::spawn()`**, which creates a dedicated `"rustmix-audio"` thread that initializes COM as `COINIT_MULTITHREADED` itself, never touches COM on the UI thread, implements `AudioBackend`, and shuts down cleanly on `Drop`.
+  - Public API on `WasapiThread`:
+    - `WasapiThread::spawn() -> Result<Self, AudioError>`
+    - `snapshot(&self) -> Result<AudioSnapshot, AudioError>` (combined devices + sessions snapshot in one round-trip)
+    - `list_devices(&self) -> Result<Vec<AudioDevice>, AudioError>`
+    - `list_sessions(&self) -> Result<Vec<AudioSession>, AudioError>`
+    - `set_session_volume(&self, session_id: &str, volume: f32) -> Result<(), AudioError>`
+    - `set_session_mute(&self, session_id: &str, muted: bool) -> Result<(), AudioError>`
+    - `drain_events(&self) -> Vec<SessionEvent>`
+    - `sync_session_notifications(&self) -> Result<(), AudioError>` (call after receiving `SessionEvent::Created`)
+  - All fallible operations surface `Result<_, AudioError>` directly to the caller so the UI can display accurate error states.
 - **Double-init guard:** `ComGuard` tracks active MTA acquisitions per thread via a `thread_local!` counter. `S_OK` and `S_FALSE` both increment the COM apartment refcount and are balanced by a matching `CoUninitialize()` on `Drop`, after every callback handle and COM interface has been released. If multiple `WasapiBackend` instances coexist on the same MTA thread, a warning is logged.
 
 ## Honest Scope & Limitations

@@ -59,6 +59,13 @@ pub enum SessionEvent {
     },
 }
 
+/// Combined snapshot of active endpoints and per-app sessions.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AudioSnapshot {
+    pub devices: Vec<AudioDevice>,
+    pub sessions: Vec<AudioSession>,
+}
+
 /// Safe abstraction over the platform audio subsystem.
 pub trait AudioBackend {
     fn list_devices(&self) -> Result<Vec<AudioDevice>, AudioError>;
