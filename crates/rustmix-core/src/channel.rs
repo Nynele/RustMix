@@ -1,4 +1,26 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Normalizes a linear volume to `0.0..=1.0`, mapping `NaN` to `0.0`.
+const fn normalize_volume(volume: f32) -> f32 {
+    if volume.is_nan() {
+        0.0
+    } else {
+        volume.clamp(0.0, 1.0)
+    }
+}
+
+fn deserialize_volume<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = f32::deserialize(deserializer)?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(serde::de::Error::custom(format!(
+            "channel volume {value} is out of range (0.0..=1.0)"
+        )));
+    }
+    Ok(value)
+}
 
 /// Stable identifier for a mixer channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -87,6 +109,7 @@ impl Channel {
 pub struct ChannelState {
     pub id: ChannelId,
     /// Linear volume in the range 0.0..=1.0.
+    #[serde(deserialize_with = "deserialize_volume")]
     pub volume: f32,
     pub muted: bool,
 }
@@ -102,12 +125,12 @@ impl ChannelState {
 
     #[must_use]
     pub const fn with_volume(mut self, volume: f32) -> Self {
-        self.volume = volume.clamp(0.0, 1.0);
+        self.volume = normalize_volume(volume);
         self
     }
 
     pub const fn set_volume(&mut self, volume: f32) {
-        self.volume = volume.clamp(0.0, 1.0);
+        self.volume = normalize_volume(volume);
     }
 
     pub const fn set_muted(&mut self, muted: bool) {
@@ -135,5 +158,18 @@ mod tests {
     fn volume_is_clamped() {
         let state = ChannelState::new(ChannelId::Game).with_volume(2.0);
         assert!((state.volume - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn nan_volume_normalizes_to_zero() {
+        let state = ChannelState::new(ChannelId::Game).with_volume(f32::NAN);
+        assert!(state.volume.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn deserialize_rejects_out_of_range_volume() {
+        let err =
+            serde_json::from_str::<ChannelState>(r#"{"id":"game","volume":1.5,"muted":false}"#);
+        assert!(err.is_err());
     }
 }
