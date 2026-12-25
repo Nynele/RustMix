@@ -2,9 +2,12 @@
 
 **Every app. Its own channel.**
 
-A lightweight, native Windows audio mixer written in Rust. Phase 1 delivers per-app volume/mute control grouped into logical channels (Game, Chat, Media, Aux, Mic), ChatMix, and profiles using WASAPI session APIs without a custom driver. True virtual channel endpoints, per-channel output-path EQ, and a virtual microphone are planned for Phase 2 with a signed virtual audio driver.
+A lightweight, native Windows audio mixer written in Rust. This repository is currently at the workspace scaffold stage: it provides core domain types, a stub audio backend trait, a sample-gain primitive, and Windows CI.
 
-> See [docs/architecture.md](docs/architecture.md) for the honest breakdown of what works on Windows 11 without a custom driver (Phase 1) vs what requires a signed virtual audio driver (Phase 2).
+- **Planned for Phase 1 (no custom driver):** per-app volume/mute control grouped into logical channels (Game, Chat, Media, Aux, Mic), ChatMix, and profiles using WASAPI session APIs.
+- **Planned for Phase 2 (signed virtual audio driver):** virtual channel endpoints, per-channel output-path EQ, and a virtual microphone.
+
+> See `docs/architecture.md` (added in **RMX-1**, PR #2) for the breakdown of what works on Windows 11 without a custom driver vs what requires a signed virtual audio driver.
 
 ## Workspace Layout
 
@@ -12,12 +15,10 @@ A lightweight, native Windows audio mixer written in Rust. Phase 1 delivers per-
 Cargo.toml                  # workspace definition and shared lints
 crates/
   rustmix-core/             # pure domain model: channels, profiles, routing rules, ChatMix math
-  rustmix-audio/            # Windows audio adapter: WASAPI sessions/devices behind safe traits
-  rustmix-dsp/              # DSP building blocks: gain, EQ, mixing graph (no Windows COM)
+  rustmix-audio/            # Windows audio adapter boundary: AudioBackend trait + stub backend
+  rustmix-dsp/              # DSP primitives: currently apply_gain (EQ/mixing graph planned)
 apps/
-  rustmix/                  # main desktop binary
-docs/
-  architecture.md           # RMX-1 architecture spike & decision document
+  rustmix/                  # main desktop binary scaffold
 ```
 
 ### Boundaries

@@ -18,11 +18,19 @@ pub enum AudioError {
     Backend(String),
 }
 
+/// Direction/role of a physical audio endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioDeviceKind {
+    Playback,
+    Capture,
+}
+
 /// Snapshot of a physical playback or capture endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDevice {
     pub id: String,
     pub name: String,
+    pub kind: AudioDeviceKind,
     pub is_default: bool,
 }
 
