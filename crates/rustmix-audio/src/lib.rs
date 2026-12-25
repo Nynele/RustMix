@@ -44,15 +44,18 @@ pub struct AudioSession {
 /// Live events emitted when audio sessions are created, updated, or removed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
-    Added(AudioSession),
-    Removed {
-        session_id: String,
-        pid: u32,
-    },
+    /// Signals that a new session was created by the audio engine.
+    /// Callers should call `list_sessions()` outside the COM callback to inspect it
+    /// without blocking the audio engine or racing stale snapshots.
+    Created,
     VolumeChanged {
         session_id: String,
         volume: f32,
         muted: bool,
+    },
+    Removed {
+        session_id: String,
+        pid: u32,
     },
 }
 
@@ -62,6 +65,10 @@ pub trait AudioBackend {
     fn list_sessions(&self) -> Result<Vec<AudioSession>, AudioError>;
     fn set_session_volume(&self, session_id: &str, volume: f32) -> Result<(), AudioError>;
     fn set_session_mute(&self, session_id: &str, muted: bool) -> Result<(), AudioError>;
+    /// Non-blocking drain of live session events emitted since the last call.
+    fn drain_events(&self) -> Vec<SessionEvent> {
+        Vec::new()
+    }
 }
 
 /// Placeholder backend used in tests and non-Windows environments.
@@ -103,10 +110,6 @@ mod stub {
         pub const fn new() -> Result<Self, AudioError> {
             Err(AudioError::Unimplemented)
         }
-
-        pub const fn drain_events(&self) -> Vec<SessionEvent> {
-            Vec::new()
-        }
     }
 
     impl AudioBackend for WasapiBackend {
@@ -146,5 +149,6 @@ mod tests {
             backend.list_sessions().expect("sessions"),
             [] as [AudioSession; 0]
         );
+        assert_eq!(backend.drain_events(), [] as [SessionEvent; 0]);
     }
 }
