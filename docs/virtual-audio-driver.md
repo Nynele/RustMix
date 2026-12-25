@@ -67,39 +67,69 @@ Apps (Game / Discord / Spotify / Browser)
 
 ---
 
-## Driver Signing Reality on Windows 11
+## Driver Signing Reality & Confirmed Economics (Windows 11)
 
-Modern Windows 11 (x64, Secure Boot enabled) **blocks unsigned kernel-mode drivers** by default. There is no free loophole for public end-user distribution.
+Modern Windows 11 (x64, Secure Boot enabled) **blocks unsigned kernel-mode drivers** by default. There is no free loophole for public end-user distribution of a custom kernel driver.
 
-### Requirements & Approximate Costs
-
-| Item | Requirement | Approximate Cost | Notes |
+| Item | Requirement | Confirmed Reality & Cost | Notes |
 | --- | --- | --- | --- |
-| **EV Code Signing Certificate** | Required to enroll in Microsoft Hardware Dev Center; key must live on FIPS 140-2 L2 / EAL4+ USB token or Cloud HSM | **$250–$600+ / year** | Cloud HSM / API signing (e.g., eSigner, KeyLocker) costs more but enables CI automation |
+| **EV Code Signing Certificate** | Required to enroll in Microsoft Hardware Dev Center for attestation signing | **Organizations-only**; from **~$349/year + hardware token / Cloud HSM** | Cannot be issued to an individual; requires legal entity identity validation |
+| **Azure Artifact Signing** | Cloud signing alternative for apps | **Does NOT cover kernel-mode drivers** | Also **individuals in the EU are ineligible**; useful only for user-mode app binaries where eligible |
 | **Microsoft Partner Center / Hardware Dev Center** | Organization registration + identity verification | **~$99 one-time** | Required to submit driver packages for Microsoft signing |
-| **Attestation Signing** | Submit `.cab` to Hardware Dev Center for automated checks & Microsoft signature | **$0 additional fee** | Valid for Windows 10/11 client; **fastest path** for v1/beta releases |
-| **HLK / WHQL Certification** | Run full Windows Hardware Lab Kit audio suite (using free Microsoft **VHLK** VM on Hyper-V) | **$0 software fee** (engineering time cost) | Needed only if you want full WHQL logo/Windows Update catalog distribution |
-| **User-mode installer / app signing** | Separate signature for `.exe` / `.msi` installer to avoid SmartScreen warnings | Included with code-signing setup | Builds SmartScreen reputation over time |
+| **Attestation Signing** | Submit `.cab` to Hardware Dev Center for automated checks & Microsoft signature | **$0 additional fee** | Valid for Windows 10/11 client; **fastest path** once you have an org EV cert |
+| **HLK / WHQL Certification** | Run full Windows Hardware Lab Kit audio suite (via free Microsoft **VHLK** VM on Hyper-V) | **$0 software fee** (engineering time cost) | Needed only for full WHQL logo / Windows Update catalog distribution |
 
-### Practical Recommendation
-1. **Do not** pursue full HLK/WHQL on day one—use **Attestation Signing** for Windows 11 client distribution once the EV certificate and Partner Center account are in place.
-2. Revisit **HLK/WHQL** only when the driver topology and IPC protocol are stable.
-3. Because RustMix is currently **PolyForm Noncommercial 1.0.0**, evaluate early whether funding comes from the maintainer, sponsorships/donations, or a legal entity (EV certificates require rigorous identity validation).
+### Practical Takeaway
+- Because **EV certificates are organizations-only (~$349+/yr + token)** and **Azure Artifact Signing does not sign kernel drivers** (and EU individuals are ineligible anyway), an individual maintaining a **PolyForm Noncommercial 1.0.0** project cannot self-sign and ship a public kernel driver for $0.
 
 ---
 
-## What Can Ship Unsigned for Development
+## Free Routes to Per-Channel Virtual Devices ($0 Out-of-Pocket)
 
-During development **only** (never for end users):
+Because of the confirmed signing economics above, here are the three honest **$0** routes and their exact trade-offs:
 
-- Enable Windows **Test Signing** mode on a dedicated dev machine or Hyper-V VM:
+### 1. Test Signing on Your Own PC ($0 — personal/dev use only)
+- Enable Windows Test Signing mode and sign local SYSVAD driver builds with a self-signed certificate:
   ```powershell
   bcdedit /set testsigning on
   # reboot required
   ```
-- Sign local driver builds with a self-signed test certificate installed into the dev machine's *Trusted Root* and *Trusted Publishers* stores.
-- **Major caveat — anti-cheat incompatibility:** Kernel-level anti-cheat systems (e.g., Riot Vanguard, EasyAntiCheat, BattlEye) commonly **refuse to launch games** when `testsigning` is enabled. Developers must use a VM or secondary test PC rather than their daily gaming PC.
-- **Do not** document test-signing as a workaround for public releases.
+- **Pros:** Gives you **all 5 real `RustMix - *` endpoints** at **$0 cost** on your own PC or VM.
+- **Trade-offs:**
+  - Displays the permanent **"Test Mode"** watermark on the desktop.
+  - Relaxes Windows kernel-driver signature enforcement (only install drivers you build/trust).
+  - **Incompatible with kernel anti-cheat games** (Riot Vanguard, EasyAntiCheat, BattlEye commonly refuse to launch while `testsigning` is enabled).
+  - **Not viable for public end-user distribution** — never ask normal users to disable signature enforcement.
+
+### 2. Integrate Existing Free Virtual Audio Cables — Detect & Guide ($0 — best public route)
+Instead of shipping a custom kernel driver, RustMix can act as the **mixer, router, and DSP engine** sitting between virtual cables the user already installed and the physical headset/speakers:
+- **Compatible tools:** **VB-CABLE** (and VB-CABLE A+B/C+D), **Voicemeeter** (Standard/Banana/Potato), or any third-party virtual audio cable exposed to Windows.
+- **Licensing & redistribution limits:** VB-CABLE and Voicemeeter are **proprietary donationware**—free for personal use, but **cannot be bundled or redistributed** inside RustMix's installer without a separate commercial/distribution agreement with VB-Audio.
+- **How RustMix handles it cleanly (detect-and-guide, never bundle):**
+  1. Detect installed virtual cables automatically via Core Audio enumeration.
+  2. In settings, show a simple guided setup linking to the official download page (no bundled binaries, no silent installs).
+  3. Let the user map any installed cable endpoint to `Game`, `Chat`, `Media`, `Aux`, or `Mic`, and run `rustmix-dsp` between those endpoints and the chosen physical device.
+- **Endpoint-count caveat:** The free standard **VB-CABLE** provides **1** virtual cable (extra cables A+B / C+D require donations/licenses). **Voicemeeter Banana/Potato** expose more virtual I/O strips, though users may dislike installing a second full mixer app just for its cables.
+
+### 3. User-Mode Loopback Without Virtual Devices ($0)
+- `IAudioClient` loopback and **`AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS`** (Windows 10 2004+) capture per-process or per-endpoint audio purely in user mode—zero driver, zero test mode, zero watermark.
+- **Pros:** Safe for every user, anti-cheat friendly, great for live meters, visualizers, recording, and mic capture/DSP.
+- **Hard limits:**
+  - Cannot create selectable `RustMix - Game / Chat / Media / Aux / Mic` endpoints in Windows, Discord, or games.
+  - Cannot intercept and replace an app's direct output to the speakers/headset (so you cannot insert true per-channel output-path EQ without double audio or muting the original app).
+  - Caveats with DRM-protected content and exclusive-mode apps.
+
+---
+
+## Best Free Path Recommendation (PolyForm Noncommercial 1.0.0)
+
+1. **For public users ($0 budget):**
+   - Ship **Phase 1 (driverless WASAPI session mixer + ChatMix + profiles + Mic capture/DSP)** as the zero-friction default experience.
+   - Add an optional **Bring-Your-Own Virtual Cable** mode (**detect-and-guide**, never bundle) so users who want real selectable channel endpoints can map **VB-CABLE / Voicemeeter / any virtual cable** into RustMix's DSP & mixing engine—100% free, 100% legal, anti-cheat safe, and zero fake devices.
+2. **For personal/development use on your own PC ($0):**
+   - Run the custom **SYSVAD-based 5-endpoint driver** under **test signing** (preferably on a secondary PC or Hyper-V VM if you play anti-cheat games).
+3. **For future public distribution of RustMix's own 5 endpoints:**
+   - Only trigger EV cert + Partner Center **attestation signing** (~$349+/yr + token) if RustMix later sets up or partners with a registered organization funded by sponsorships/donations.
 
 ---
 
@@ -167,8 +197,8 @@ Create the following under the **RMX** team when ready to kick off Phase 2 (no f
 
 ## Decision Summary
 
-1. **Yes to a real SYSVAD-based virtual audio driver** (single package exposing all 5 named endpoints), with **all mixing/EQ/DSP in user-mode Rust**.
-2. **No to APO-only, loopback-only, or fake devices** for the confirmed per-channel endpoint requirement.
-3. **Use Attestation Signing first** (EV cert + Microsoft Hardware Dev Center), deferring full HLK/WHQL until the driver stabilizes.
-4. **Use test signing strictly on a dev VM / secondary PC**, never for end users.
-5. **Keep Phase 1 shipping first** as an honest, zero-driver WASAPI session mixer so users get value while Phase 2 progresses on its own milestone.
+1. **Yes to real virtual devices, zero fake devices.**
+2. **Best free public path today (PolyForm Noncommercial 1.0.0):** Ship **Phase 1 (driverless WASAPI mixer)** plus an optional **detect-and-guide BYO virtual cable mode** (VB-CABLE / Voicemeeter / any installed cable—never bundled).
+3. **Best free personal/dev path:** Custom **SYSVAD-based 5-endpoint driver** under **test signing** on your own PC (watermark, relaxed driver enforcement, anti-cheat caveat) or a Hyper-V VM.
+4. **No to APO-only or loopback-only** as a substitute for selectable per-channel endpoints.
+5. **Custom public driver signing (~$349+/yr org EV cert + token + Partner Center attestation)** is deferred until an organization/funding path exists, since Azure Artifact Signing does not cover kernel drivers and EU individuals are ineligible.
