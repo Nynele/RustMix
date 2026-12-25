@@ -615,6 +615,7 @@ fn draw_channel_strip(
 fn draw_strip_header(ui: &mut egui::Ui, channel: &Channel, muted: bool, accent: egui::Color32) {
     ui.horizontal(|ui| {
         let role = match channel.kind {
+            ChannelKind::Master => "MASTER",
             ChannelKind::Playback => "PLAYBACK",
             ChannelKind::Capture => "CAPTURE",
         };
@@ -810,6 +811,7 @@ fn draw_assigned_apps(
 
     if assigned.is_empty() {
         let msg = match channel.kind {
+            ChannelKind::Master => "Master output bus",
             ChannelKind::Capture => "No capture sessions",
             ChannelKind::Playback => "No apps assigned",
         };

@@ -122,7 +122,7 @@ pub const fn accent_dim(rgb: [u8; 3]) -> egui::Color32 {
 
 pub const fn channel_accent(id: ChannelId) -> egui::Color32 {
     match id {
-        ChannelId::Game => Palette::GAME,
+        ChannelId::Master | ChannelId::Game => Palette::GAME,
         ChannelId::Chat => Palette::CHAT,
         ChannelId::Media => Palette::MEDIA,
         ChannelId::Aux => Palette::AUX,
