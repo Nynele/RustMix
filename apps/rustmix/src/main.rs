@@ -6,7 +6,10 @@ use std::time::Duration;
 use eframe::egui;
 use rustmix_audio::{AudioBackend, AudioDevice, AudioSession, SessionEvent, WasapiBackend};
 use rustmix_core::{Channel, ChannelId, ChannelKind, ChannelState, ChatMix};
-use theme::{Palette, accent_for, apply_theme, load_app_icon, session_chip_color};
+use theme::{
+    ACCENT_PRESETS, DEFAULT_ACCENT, Palette, UiConfig, accent_color, accent_dim, apply_theme,
+    channel_accent, draw_logo_mark, load_app_icon, session_chip_color,
+};
 
 const PRESET_PLACEHOLDER: &str = "Flat (DSP pending)";
 
@@ -25,12 +28,15 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let config = UiConfig::load();
+    let initial_accent = config.accent_rgb;
+
     eframe::run_native(
         "RustMix",
         options,
-        Box::new(|cc| {
-            apply_theme(&cc.egui_ctx);
-            Ok(Box::new(RustMixApp::new()))
+        Box::new(move |cc| {
+            apply_theme(&cc.egui_ctx, initial_accent);
+            Ok(Box::new(RustMixApp::new(config)))
         }),
     )
 }
@@ -50,11 +56,13 @@ struct RustMixApp {
     devices: Vec<AudioDevice>,
     sessions: Vec<AudioSession>,
     chat_mix: ChatMix,
+    config: UiConfig,
+    show_settings: bool,
     last_error: Option<String>,
 }
 
 impl RustMixApp {
-    fn new() -> Self {
+    fn new(config: UiConfig) -> Self {
         let channels = Channel::defaults();
         let states = channels.iter().map(|c| ChannelState::new(c.id)).collect();
 
@@ -76,6 +84,8 @@ impl RustMixApp {
             devices: Vec::new(),
             sessions: Vec::new(),
             chat_mix: ChatMix::default(),
+            config,
+            show_settings: false,
             last_error: None,
         };
         app.refresh_audio();
@@ -202,6 +212,9 @@ impl RustMixApp {
 
     fn draw_top_bar(&mut self, ctx: &egui::Context) {
         let mut do_refresh = false;
+        let accent = accent_color(self.config.accent_rgb);
+        let dim = accent_dim(self.config.accent_rgb);
+
         egui::TopBottomPanel::top("top_bar")
             .frame(
                 egui::Frame::none()
@@ -211,11 +224,13 @@ impl RustMixApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    draw_logo_mark(ui, accent, 24.0);
+                    ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new("RUSTMIX")
                             .size(20.0)
                             .strong()
-                            .color(Palette::ACCENT),
+                            .color(accent),
                     );
                     ui.add_space(10.0);
                     ui.label(
@@ -224,6 +239,31 @@ impl RustMixApp {
                             .color(Palette::TEXT_DIM),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let settings_stroke = if self.show_settings {
+                            accent
+                        } else {
+                            Palette::BORDER
+                        };
+                        let settings_fill = if self.show_settings {
+                            dim
+                        } else {
+                            Palette::PANEL_ALT
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Settings")
+                                        .size(12.0)
+                                        .color(Palette::TEXT),
+                                )
+                                .fill(settings_fill)
+                                .stroke(egui::Stroke::new(1.0_f32, settings_stroke)),
+                            )
+                            .clicked()
+                        {
+                            self.show_settings = !self.show_settings;
+                        }
+                        ui.add_space(6.0);
                         if ui
                             .add(
                                 egui::Button::new(
@@ -240,7 +280,7 @@ impl RustMixApp {
                         }
                         ui.add_space(10.0);
                         let status_color = if self.audio.is_live {
-                            Palette::MEDIA
+                            accent
                         } else {
                             Palette::DANGER
                         };
@@ -263,9 +303,99 @@ impl RustMixApp {
         }
     }
 
+    fn draw_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+
+        let mut open = self.show_settings;
+        let mut new_accent = self.config.accent_rgb;
+        let mut changed = false;
+
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(300.0)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-18.0, 58.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("THEME ACCENT")
+                        .size(10.5)
+                        .strong()
+                        .color(Palette::TEXT_DIM),
+                );
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    for preset in ACCENT_PRESETS {
+                        let is_selected = new_accent == preset.rgb;
+                        let color = accent_color(preset.rgb);
+                        let stroke = if is_selected {
+                            egui::Stroke::new(2.0_f32, Palette::TEXT)
+                        } else {
+                            egui::Stroke::new(1.0_f32, Palette::BORDER)
+                        };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(preset.name)
+                                .size(11.5)
+                                .color(Palette::BG)
+                                .strong(),
+                        )
+                        .fill(color)
+                        .stroke(stroke);
+                        if ui.add(btn).clicked() {
+                            new_accent = preset.rgb;
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Custom color:")
+                            .size(12.0)
+                            .color(Palette::TEXT),
+                    );
+                    if egui::color_picker::color_edit_button_srgb(ui, &mut new_accent).changed() {
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Preview:")
+                            .size(11.5)
+                            .color(Palette::TEXT_DIM),
+                    );
+                    draw_logo_mark(ui, accent_color(new_accent), 28.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Reset default").clicked() {
+                            new_accent = DEFAULT_ACCENT;
+                            changed = true;
+                        }
+                    });
+                });
+            });
+
+        self.show_settings = open;
+
+        if changed {
+            self.config.accent_rgb = new_accent;
+            apply_theme(ctx, new_accent);
+            if let Err(err) = self.config.save() {
+                self.last_error = Some(err);
+            }
+        }
+    }
+
     fn draw_chatmix_bar(&mut self, ctx: &egui::Context) {
         let mut balance = self.chat_mix.balance();
         let prev_balance = balance;
+        let accent = accent_color(self.config.accent_rgb);
 
         egui::TopBottomPanel::bottom("chatmix_bar")
             .frame(
@@ -280,7 +410,7 @@ impl RustMixApp {
                         egui::RichText::new("CHATMIX")
                             .size(13.0)
                             .strong()
-                            .color(Palette::ACCENT),
+                            .color(accent),
                     );
                     ui.add_space(16.0);
                     ui.label(
@@ -294,7 +424,7 @@ impl RustMixApp {
                     let slider_width = (ui.available_width() - 250.0).clamp(180.0, 560.0);
                     let slider = egui::Slider::new(&mut balance, -1.0..=1.0)
                         .show_value(false)
-                        .trailing_fill(false);
+                        .trailing_fill(true);
                     ui.add_sized([slider_width, 22.0], slider);
 
                     ui.add_space(6.0);
@@ -369,6 +499,7 @@ impl RustMixApp {
                                     selected_device,
                                     &assigned,
                                     &self.channels,
+                                    accent_color(self.config.accent_rgb),
                                     col_width,
                                     avail_h,
                                 );
@@ -403,6 +534,7 @@ impl eframe::App for RustMixApp {
         self.draw_top_bar(ctx);
         self.draw_chatmix_bar(ctx);
         self.draw_mixer_columns(ctx);
+        self.draw_settings_window(ctx);
 
         if self.audio.is_live {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -425,11 +557,12 @@ fn draw_channel_strip(
     selected_device: Option<&mut String>,
     assigned: &[&AudioSession],
     all_channels: &[Channel],
+    theme_accent: egui::Color32,
     col_width: f32,
     avail_height: f32,
 ) -> StripChange {
     let mut change = StripChange::default();
-    let accent = accent_for(channel.id);
+    let accent = channel_accent(channel.id);
     let inner_pad = 12.0_f32;
     let inner_width = inner_pad.mul_add(-2.0, col_width).max(120.0);
     let card_height = (avail_height - 4.0).max(460.0);
@@ -457,7 +590,7 @@ fn draw_channel_strip(
                 ui.add_space(12.0);
 
                 let fader_height = (card_height - 320.0).clamp(150.0, 290.0);
-                if draw_meter_and_fader(ui, state, inner_width, fader_height) {
+                if draw_meter_and_fader(ui, state, theme_accent, inner_width, fader_height) {
                     change.audio_dirty = true;
                 }
                 ui.add_space(10.0);
@@ -559,6 +692,7 @@ fn draw_preset_selector(ui: &mut egui::Ui, channel: &Channel, width: f32) {
 fn draw_meter_and_fader(
     ui: &mut egui::Ui,
     state: &mut ChannelState,
+    accent: egui::Color32,
     inner_width: f32,
     height: f32,
 ) -> bool {
@@ -569,7 +703,7 @@ fn draw_meter_and_fader(
 
     ui.horizontal(|ui| {
         ui.add_space(left_pad);
-        draw_inactive_meter(ui, height);
+        draw_inactive_meter(ui, accent, height);
         ui.add_space(16.0);
 
         ui.allocate_ui_with_layout(
@@ -592,12 +726,16 @@ fn draw_meter_and_fader(
     changed
 }
 
-fn draw_inactive_meter(ui: &mut egui::Ui, height: f32) {
+fn draw_inactive_meter(ui: &mut egui::Ui, accent: egui::Color32, height: f32) {
     let width = 16.0_f32;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, Palette::METER_BG);
-    painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, Palette::BORDER));
+    painter.rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0_f32, accent.linear_multiply(0.55)),
+    );
 
     for i in 1..5 {
         #[allow(clippy::cast_precision_loss)]
