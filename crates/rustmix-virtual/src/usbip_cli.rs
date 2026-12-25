@@ -26,7 +26,7 @@ pub fn is_usbip_installed() -> bool {
 
 /// Attach a virtual device exported by our loopback USB/IP server.
 ///
-/// Runs: `usbip.exe --tcp-port <port> attach --remote 127.0.0.1 --busid <busid>`
+/// Runs: `usbip.exe --tcp-port <port> attach --remote 127.0.0.1 --bus-id <busid> --terse --once --receive-mode low-latency`
 pub fn attach_local(exe: &Path, port: u16, busid: &str) -> Result<String, VirtualAudioError> {
     let output = Command::new(exe)
         .arg("--tcp-port")
@@ -34,8 +34,12 @@ pub fn attach_local(exe: &Path, port: u16, busid: &str) -> Result<String, Virtua
         .arg("attach")
         .arg("--remote")
         .arg("127.0.0.1")
-        .arg("--busid")
+        .arg("--bus-id")
         .arg(busid)
+        .arg("--terse")
+        .arg("--once")
+        .arg("--receive-mode")
+        .arg("low-latency")
         .output()
         .map_err(|e| VirtualAudioError::Cli(format!("failed to launch usbip.exe: {e}")))?;
 
@@ -95,9 +99,13 @@ pub fn list_ports(exe: &Path) -> Result<String, VirtualAudioError> {
 
 /// Extract the attached virtual port number from `usbip attach` output, if present.
 ///
-/// Matches patterns like `"port 00"` or `"port 1"`.
+/// Matches terse output (`"1"`) as well as verbose patterns (`"port 00"`, `"Port 12"`).
 pub fn parse_attached_port(stdout: &str) -> Option<u32> {
-    let lower = stdout.to_ascii_lowercase();
+    let trimmed = stdout.trim();
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return trimmed.parse::<u32>().ok();
+    }
+    let lower = trimmed.to_ascii_lowercase();
     let idx = lower.find("port")?;
     let rest = lower[idx + 4..].trim_start();
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -114,6 +122,8 @@ mod tests {
 
     #[test]
     fn parses_port_from_attach_output() {
+        assert_eq!(parse_attached_port("1"), Some(1));
+        assert_eq!(parse_attached_port(" 12 \r\n"), Some(12));
         assert_eq!(
             parse_attached_port("succesfully attached to port 00"),
             Some(0)

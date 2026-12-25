@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Run manually (with usbip-win2 installed):");
         for (_, busid, _) in &rings {
             println!(
-                "  \"$env:ProgramFiles\\USBip\\usbip.exe\" --tcp-port {bound_port} attach --remote 127.0.0.1 --busid {busid}"
+                "  \"$env:ProgramFiles\\USBip\\usbip.exe\" --tcp-port {bound_port} attach --remote 127.0.0.1 --bus-id {busid} --terse --once"
             );
         }
     }

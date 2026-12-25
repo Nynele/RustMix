@@ -75,11 +75,20 @@ cargo run -p rustmix-virtual --example single_endpoint -- --all --attach --secon
   - `cargo fmt --all -- --check`
   - `cargo clippy --all-targets -- -D warnings` (with `unsafe_code = "forbid"`)
   - `cargo test --all-targets` (7 unit tests + 2 loopback TCP protocol integration tests)
-- **Downloaded & verified locally (not installed yet — non-elevated session):**
-  - `USBip-0.9.8.1-x64.exe` SHA-256: `38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a` (matches upstream)
-  - Authenticode status: **`Valid` (`Signature verified.`)**, signed by `Cloudyne Systems (Scheibling Consulting AB)` via `GlobalSign GCC R45 EV CodeSigning CA 2020` (valid 2026-03-10 to 2027-05-03).
-  - `usbip-win2` is **not currently installed** on this PC, and this agent session is non-elevated (`IsAdmin: False`).
-  - Live `usbaudio.sys` enumeration, Windows Sound/Discord/OBS device name rendering, end-to-end WASAPI render/capture latency (target `< 20 ms`), CPU usage, sleep/resume, and anti-cheat behavior must be measured once the user runs the verified installer.
+- **Tested and passing (live hardware on this PC with `usbip-win2` v0.9.8.1):**
+  - Driver registered cleanly: `usbip2_ude.inf` (`oem90.inf`, provider `USBIP-WIN2`, version `12.1.30.403`, `USBip 3.X Emulated Host Controller` status `OK` after reboot).
+  - **CLI bug caught and fixed during live test:** `usbip-win2` v0.9.8.1 requires `--bus-id` (not `--busid`). Updated `usbip_cli.rs` to pass `--bus-id`, `--terse`, `--once`, and `--receive-mode low-latency`.
+  - **1-endpoint live test (`RustMix - Game`):** attached cleanly on `port 1`; Windows enumerated `MEDIA / RustMix - Game`, `USB Composite Device (USB\VID_1209&PID_524D\RMX-GAME-0001)`, and `AudioEndpoint / Speakers (RustMix - Game)` with status `OK`; detached cleanly (`usbip port` empty).
+  - **5-endpoint simultaneous live test (`--all --attach`):** all 5 devices enumerated simultaneously with status `OK`:
+    - `Speakers (RustMix - Game)` — kept exact same `MMDEVAPI` GUID across detach/reattach (`{DB45E3C6-F540-4C23-A318-AA6B7DD3AD66}`)
+    - `Speakers (RustMix - Chat)` (`{BB03EB36-D447-4851-884E-76EA3F79472A}`)
+    - `Speakers (RustMix - Media)` (`{8910F9FE-C862-405D-BCE4-0C96E3838A5A}`)
+    - `Speakers (RustMix - Aux)` (`{3A45F8D4-755B-47A7-AB71-F3995B4C46C6}`)
+    - `Microphone (RustMix - Mic)` (`{DEABFCDD-A0A0-4AFF-9CBB-C8C274099E73}`)
+  - **Real `usbaudio.sys` isochronous streaming observed:** `1,990` iso packets / `382,080` bytes received (`~193.9 KB/s` peak second, matching exact 48 kHz / 16-bit / stereo rate of `192,000 B/s`), **zero stderr errors**, and clean detach of all 5 ports (`1..5`).
+  - **Observed process footprint (all 5 devices attached):** `5.08 MB` WorkingSet RAM, `0.0625 s` cumulative CPU time at the 5s snapshot.
+- **Not yet measured (next step):**
+  - End-to-end physical speaker render latency (audio played into `Speakers (RustMix - Game)` → `PcmRingBuffer` → `IAudioClient3` physical output), jitter under load, sustained CPU % during continuous playback/capture, sleep/resume, and kernel anti-cheat compatibility.
 
 ## Ready-to-File Linear Issues (`RMX`)
 
