@@ -107,12 +107,15 @@ impl RustMixApp {
             }
         }
 
+        let mut newly_assigned: Vec<ChannelId> = Vec::new();
         match audio.list_sessions() {
             Ok(sessions) => {
                 for session in &sessions {
-                    self.assignments
-                        .entry(session.id.clone())
-                        .or_insert_with(|| classify_session(session));
+                    if !self.assignments.contains_key(&session.id) {
+                        let ch = classify_session(session);
+                        self.assignments.insert(session.id.clone(), ch);
+                        newly_assigned.push(ch);
+                    }
                 }
                 let count = sessions.len();
                 self.sessions = sessions;
@@ -124,6 +127,12 @@ impl RustMixApp {
             Err(err) => {
                 self.last_error = Some(format!("Session scan failed: {err}"));
             }
+        }
+
+        newly_assigned.sort_by_key(|id| *id as u8);
+        newly_assigned.dedup();
+        for ch_id in newly_assigned {
+            self.apply_channel_audio(ch_id);
         }
     }
 
@@ -857,7 +866,9 @@ fn draw_assigned_apps(
                             .width(20.0)
                             .show_ui(ui, |ui| {
                                 for target in all_channels {
-                                    if target.id == channel.id {
+                                    if target.id == channel.id
+                                        || target.kind != ChannelKind::Playback
+                                    {
                                         continue;
                                     }
                                     if ui.selectable_label(false, &target.label).clicked() {
