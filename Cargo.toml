@@ -4,6 +4,7 @@ members = [
   "crates/rustmix-core",
   "crates/rustmix-audio",
   "crates/rustmix-dsp",
+  "crates/rustmix-virtual",
   "apps/rustmix",
 ]
 
