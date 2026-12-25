@@ -3,8 +3,9 @@
 //! This crate isolates all WASAPI / Core Audio COM interop behind safe traits
 //! and domain types so the rest of the workspace stays platform-agnostic.
 //!
-//! Concrete Windows backends will be implemented in follow-up issues
-//! (RMX-3 WASAPI sessions, RMX-4 per-app routing adapter).
+//! - RMX-3: WASAPI per-application session enumeration, volume/mute control,
+//!   and live session/volume notifications.
+//! - RMX-4: Per-app routing adapter (follow-up).
 
 use rustmix_core::ChannelId;
 use thiserror::Error;
@@ -14,15 +15,10 @@ use thiserror::Error;
 pub enum AudioError {
     #[error("audio backend is not implemented on this platform yet")]
     Unimplemented,
+    #[error("audio session not found: {0}")]
+    NotFound(String),
     #[error("audio operation failed: {0}")]
     Backend(String),
-}
-
-/// Direction/role of a physical audio endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AudioDeviceKind {
-    Playback,
-    Capture,
 }
 
 /// Snapshot of a physical playback or capture endpoint.
@@ -30,7 +26,6 @@ pub enum AudioDeviceKind {
 pub struct AudioDevice {
     pub id: String,
     pub name: String,
-    pub kind: AudioDeviceKind,
     pub is_default: bool,
 }
 
@@ -39,10 +34,29 @@ pub struct AudioDevice {
 pub struct AudioSession {
     pub id: String,
     pub pid: u32,
+    pub app_path: String,
     pub display_name: String,
     pub volume: f32,
     pub muted: bool,
     pub channel: Option<ChannelId>,
+}
+
+/// Live events emitted when audio sessions are created, updated, or removed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionEvent {
+    /// Signals that a new session was created by the audio engine.
+    /// Callers should call `list_sessions()` outside the COM callback to inspect it
+    /// without blocking the audio engine or racing stale snapshots.
+    Created,
+    VolumeChanged {
+        session_id: String,
+        volume: f32,
+        muted: bool,
+    },
+    Removed {
+        session_id: String,
+        pid: u32,
+    },
 }
 
 /// Safe abstraction over the platform audio subsystem.
@@ -51,9 +65,13 @@ pub trait AudioBackend {
     fn list_sessions(&self) -> Result<Vec<AudioSession>, AudioError>;
     fn set_session_volume(&self, session_id: &str, volume: f32) -> Result<(), AudioError>;
     fn set_session_mute(&self, session_id: &str, muted: bool) -> Result<(), AudioError>;
+    /// Non-blocking drain of live session events emitted since the last call.
+    fn drain_events(&self) -> Vec<SessionEvent> {
+        Vec::new()
+    }
 }
 
-/// Placeholder backend used until the WASAPI implementation lands.
+/// Placeholder backend used in tests and non-Windows environments.
 #[derive(Debug, Default)]
 pub struct StubAudioBackend;
 
@@ -75,6 +93,47 @@ impl AudioBackend for StubAudioBackend {
     }
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code, clippy::ref_as_ptr, clippy::inline_always)]
+mod wasapi;
+#[cfg(windows)]
+pub use wasapi::WasapiBackend;
+
+#[cfg(not(windows))]
+mod stub {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    pub struct WasapiBackend;
+
+    impl WasapiBackend {
+        pub const fn new() -> Result<Self, AudioError> {
+            Err(AudioError::Unimplemented)
+        }
+    }
+
+    impl AudioBackend for WasapiBackend {
+        fn list_devices(&self) -> Result<Vec<AudioDevice>, AudioError> {
+            Err(AudioError::Unimplemented)
+        }
+
+        fn list_sessions(&self) -> Result<Vec<AudioSession>, AudioError> {
+            Err(AudioError::Unimplemented)
+        }
+
+        fn set_session_volume(&self, _session_id: &str, _volume: f32) -> Result<(), AudioError> {
+            Err(AudioError::Unimplemented)
+        }
+
+        fn set_session_mute(&self, _session_id: &str, _muted: bool) -> Result<(), AudioError> {
+            Err(AudioError::Unimplemented)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub use stub::WasapiBackend;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +149,6 @@ mod tests {
             backend.list_sessions().expect("sessions"),
             [] as [AudioSession; 0]
         );
+        assert_eq!(backend.drain_events(), [] as [SessionEvent; 0]);
     }
 }
