@@ -1,27 +1,70 @@
-//! Spike runner for `RustMix` Phase 2 virtual audio endpoints via `usbip-win2`.
+//! Spike & bridge runner for `RustMix` Phase 2 virtual audio endpoints via `usbip-win2`.
 //!
 //! Usage:
-//!   `cargo run -p rustmix-virtual --example single_endpoint -- [--all] [--attach] [--seconds 30] [--port 0]`
+//!   `cargo run -p rustmix-virtual --example single_endpoint -- [--bridge] [--all] [--attach] [--seconds 30] [--port 0]`
 //!
-//! - Without `--attach`, starts the loopback USB/IP server and prints the exact
-//!   `usbip.exe` command to attach it manually.
-//! - With `--attach`, invokes the unmodified `usbip-win2` CLI to attach only the
-//!   exported `RustMix` bus ID(s), prints live telemetry every second, and detaches
-//!   **only** the attached `RustMix` port(s) on exit.
+//! - `--bridge` runs the full [`VirtualAudioHost`] (all 5 devices + bidirectional
+//!   WASAPI render & mic capture bridge).
+//! - Without `--bridge`, starts the raw loopback USB/IP server for protocol checks.
 
 use std::time::{Duration, Instant};
 
 use rustmix_virtual::usbip_cli::{
     attach_local, default_usbip_exe, detach_port, parse_attached_port,
 };
-use rustmix_virtual::{RustMixChannel, UsbIpServer, create_all_channels};
+use rustmix_virtual::{
+    HostConfig, RustMixChannel, UsbIpServer, VirtualAudioHost, create_all_channels,
+};
 
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let use_bridge = args.iter().any(|a| a == "--bridge");
     let serve_all = args.iter().any(|a| a == "--all");
     let do_attach = args.iter().any(|a| a == "--attach");
     let seconds = parse_u64_flag(&args, "--seconds").unwrap_or(30);
     let port = parse_u64_flag(&args, "--port").map_or(0u16, |p| u16::try_from(p).unwrap_or(0));
+
+    if use_bridge {
+        let mut host = VirtualAudioHost::start(
+            HostConfig {
+                tcp_port: port,
+                buffer_ms: 40,
+                auto_attach: do_attach,
+            },
+            None,
+            None,
+        )?;
+        println!(
+            "RustMix VirtualAudioHost listening on 127.0.0.1:{} (usbip_installed={}, attached_ports={:?})",
+            host.tcp_port(),
+            host.usbip_installed(),
+            host.attached_ports()
+        );
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(seconds);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(1));
+            let s = host.server_stats();
+            let b = host.bridge_stats();
+            println!(
+                "[{:>3}s] att={} rx={}B tx={}B | render={:?} frames={} err={} | mic={:?} frames={} err={}",
+                start.elapsed().as_secs(),
+                s.devices_attached,
+                s.audio_bytes_received,
+                s.audio_bytes_sent,
+                b.render_device_name.as_deref().unwrap_or("-"),
+                b.render_frames_written,
+                b.render_errors,
+                b.mic_device_name.as_deref().unwrap_or("-"),
+                b.mic_frames_pushed,
+                b.mic_errors,
+            );
+        }
+        host.shutdown();
+        println!("host stopped cleanly.");
+        return Ok(());
+    }
 
     let devices = if serve_all {
         create_all_channels(40)
