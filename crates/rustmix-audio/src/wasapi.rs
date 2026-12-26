@@ -13,12 +13,14 @@ use tracing::warn;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, MAX_PATH, PROPERTYKEY,
 };
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateExpired, DEVICE_STATE_ACTIVE,
-    EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEnumerator,
-    IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
-    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDeviceEnumerator,
-    ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eConsole, eMultimedia, eRender,
+    AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive,
+    AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl,
+    IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionEvents, IAudioSessionEvents_Impl,
+    IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eConsole, eMultimedia,
+    eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -32,7 +34,8 @@ use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR, Ref, implement};
 use crate::policy_config::{ALL_ROLES, set_default_endpoint_all_roles};
 use crate::{
     AudioBackend, AudioDevice, AudioError, AudioSession, DefaultEndpointStatus, SessionEvent,
-    VIRTUAL_GAME_DEVICE_NAME, VIRTUAL_MIC_DEVICE_NAME, clean_display_name, is_system_session,
+    VIRTUAL_GAME_DEVICE_NAME, VIRTUAL_MIC_DEVICE_NAME, clean_display_name, is_session_emitting,
+    is_system_session,
 };
 
 /// Maximum queued live session events before dropping excess notifications.
@@ -464,7 +467,14 @@ impl AudioBackend for WasapiBackend {
 fn read_session(control: &IAudioSessionControl) -> Option<AudioSession> {
     let control2: IAudioSessionControl2 = control.cast().ok()?;
     let state = unsafe { control2.GetState() }.ok()?;
-    if state == AudioSessionStateExpired {
+    let is_active = state == AudioSessionStateActive;
+    if !is_active {
+        return None;
+    }
+
+    let meter: IAudioMeterInformation = control.cast().ok()?;
+    let peak = unsafe { meter.GetPeakValue() }.ok()?;
+    if !is_session_emitting(is_active, peak) {
         return None;
     }
 

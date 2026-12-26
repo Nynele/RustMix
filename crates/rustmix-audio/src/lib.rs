@@ -29,6 +29,16 @@ pub struct AudioDevice {
     pub is_default: bool,
 }
 
+/// Minimum peak level (`0.0..=1.0`) for an active audio session to count as
+/// currently emitting sound.
+pub const ACTIVE_PEAK_THRESHOLD: f32 = 0.0001;
+
+/// Returns `true` when a WASAPI session is actively playing/capturing audio
+/// with measurable output above [`ACTIVE_PEAK_THRESHOLD`].
+pub const fn is_session_emitting(is_active: bool, peak: f32) -> bool {
+    is_active && peak.is_finite() && peak > ACTIVE_PEAK_THRESHOLD
+}
+
 /// Snapshot of an active per-app audio session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioSession {
@@ -342,6 +352,15 @@ pub use stub::{AudioCaptureStream, AudioRenderStream, WasapiBackend};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emits_only_when_active_with_peak_above_threshold() {
+        assert!(!is_session_emitting(false, 0.5));
+        assert!(!is_session_emitting(true, 0.0));
+        assert!(!is_session_emitting(true, ACTIVE_PEAK_THRESHOLD));
+        assert!(!is_session_emitting(true, f32::NAN));
+        assert!(is_session_emitting(true, 0.01));
+    }
 
     #[test]
     fn filters_system_sessions() {
