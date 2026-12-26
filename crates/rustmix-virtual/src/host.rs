@@ -454,7 +454,7 @@ impl VirtualAudioHost {
             let _ = h.join();
         }
         if let Some(exe) = default_usbip_exe() {
-            let mut ports: Vec<u32> = self.attached_ports.drain(..).collect();
+            let mut ports: Vec<u32> = std::mem::take(&mut self.attached_ports);
             ports.extend(
                 self.extra_attached_ports
                     .lock()

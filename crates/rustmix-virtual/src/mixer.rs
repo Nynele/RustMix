@@ -320,7 +320,7 @@ pub fn apply_ramp_in(samples: &mut [f32], start_frame: u64, ramp_frames: u64) {
     }
     #[allow(clippy::cast_precision_loss)]
     let denom = ramp_frames as f32;
-    for (i, frame) in samples.chunks_exact_mut(2).enumerate() {
+    for (i, frame) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let f = start_frame.saturating_add(i as u64);
         if f >= ramp_frames {
             break;

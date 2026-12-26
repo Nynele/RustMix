@@ -1,4 +1,43 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![allow(
+    dead_code,
+    unsafe_code,
+    unused_imports,
+    unused_variables,
+    clippy::assigning_clones,
+    clippy::borrow_as_ptr,
+    clippy::branches_sharing_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if,
+    clippy::doc_markdown,
+    clippy::drain_collect,
+    clippy::if_not_else,
+    clippy::imprecise_flops,
+    clippy::items_after_statements,
+    clippy::manual_is_variant_and,
+    clippy::many_single_char_names,
+    clippy::map_unwrap_or,
+    clippy::match_same_arms,
+    clippy::missing_const_for_fn,
+    clippy::option_if_let_else,
+    clippy::or_fun_call,
+    clippy::redundant_clone,
+    clippy::similar_names,
+    clippy::single_match_else,
+    clippy::struct_excessive_bools,
+    clippy::struct_field_names,
+    clippy::suboptimal_flops,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::trivially_copy_pass_by_ref,
+    clippy::unsafe_derive_deserialize,
+    clippy::useless_let_if_seq,
+    clippy::while_float
+)]
 
 mod updater;
 #[path = "../../rustmix/src/virtual_bridge.rs"]
@@ -35,10 +74,10 @@ use windows_reactor::{
     App, Application, ApplicationContext, ApplicationView, ApplicationViewContext, Border, Button,
     Canvas, Color, Component, ComponentContext, CornerRadius, Ellipse, FontIcon, Grid, GridLength,
     HorizontalAlignment, Image, InputSystemCursorShape, Key, Line, LocalSender, Menu, MenuItem,
-    NotifyIcon, Orientation, PointerEventInfo, Rectangle, ScreenPoint,
-    ScrollBarVisibility, ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment,
-    TextBlock, TextBox, TextWrapping, TitleBar, VerticalAlignment, View, ViewContext,
-    WindowTheme, WindowTitleBarHeight, WindowVisuals,
+    NotifyIcon, Orientation, PointerEventInfo, Rectangle, ScreenPoint, ScrollBarVisibility,
+    ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextBox,
+    TextWrapping, TitleBar, VerticalAlignment, View, ViewContext, WindowTheme,
+    WindowTitleBarHeight, WindowVisuals,
 };
 
 const DEFAULT_ACCENT: [u8; 3] = [245, 148, 66];
@@ -511,7 +550,10 @@ enum Msg {
     ToggleDropdown(DropdownId),
     CloseDropdown,
     HoverDropdownItem(Option<usize>),
-    PickDropdownItem { id: DropdownId, index: usize },
+    PickDropdownItem {
+        id: DropdownId,
+        index: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -571,9 +613,8 @@ struct RustMixWinUi {
     defaults: DefaultEndpointStatus,
     banner_note: Option<String>,
     pending_auto_defaults_until: Option<Instant>,
-    pending_defaults_rx: Option<
-        std::sync::mpsc::Receiver<Result<DefaultEndpointStatus, rustmix_audio::AudioError>>,
-    >,
+    pending_defaults_rx:
+        Option<std::sync::mpsc::Receiver<Result<DefaultEndpointStatus, rustmix_audio::AudioError>>>,
     last_defaults_retry: Option<Instant>,
     page: Page,
     pane_open: bool,
@@ -1486,9 +1527,7 @@ impl RustMixWinUi {
                 let apps_content: View = if apps.is_empty() {
                     let lang = self.config.language;
                     let empty = match ch.kind {
-                        ChannelKind::Master => {
-                            lang.tr("Master output bus", "Bus de salida Master")
-                        }
+                        ChannelKind::Master => lang.tr("Master output bus", "Bus de salida Master"),
                         ChannelKind::Playback => lang.tr("No active apps", "Sin apps activas"),
                         ChannelKind::Capture => lang.tr("No capture input", "Sin entrada"),
                     };
@@ -1836,9 +1875,7 @@ impl RustMixWinUi {
                                             .horizontal_alignment(HorizontalAlignment::Left)
                                             .vertical_alignment(VerticalAlignment::Center)
                                             .on_pointer_pressed(ctx.callback(
-                                                move |_: PointerEventInfo| {
-                                                    Msg::OpenChannel(ch_id)
-                                                },
+                                                move |_: PointerEventInfo| Msg::OpenChannel(ch_id),
                                             ))
                                             .content(
                                                 StackPanel::new()
@@ -1872,25 +1909,20 @@ impl RustMixWinUi {
                                                         TextBlock::new()
                                                             .text(match ch_id {
                                                                 ChannelId::Master => "Master",
-                                                                ChannelId::Game => {
-                                                                    self.config.language.tr(
-                                                                        "Game", "Juego",
-                                                                    )
-                                                                }
+                                                                ChannelId::Game => self
+                                                                    .config
+                                                                    .language
+                                                                    .tr("Game", "Juego"),
                                                                 ChannelId::Chat => "Chat",
-                                                                ChannelId::Media => {
-                                                                    self.config.language.tr(
-                                                                        "Media",
-                                                                        "Multimedia",
-                                                                    )
-                                                                }
+                                                                ChannelId::Media => self
+                                                                    .config
+                                                                    .language
+                                                                    .tr("Media", "Multimedia"),
                                                                 ChannelId::Aux => "Aux",
-                                                                ChannelId::Mic => {
-                                                                    self.config.language.tr(
-                                                                        "Mic",
-                                                                        "Micrófono",
-                                                                    )
-                                                                }
+                                                                ChannelId::Mic => self
+                                                                    .config
+                                                                    .language
+                                                                    .tr("Mic", "Micrófono"),
                                                             })
                                                             .font_size(14.0)
                                                             .vertical_alignment(
@@ -2018,9 +2050,7 @@ impl RustMixWinUi {
                                     .grid_row(4),
                                 TextBlock::new()
                                     .text(
-                                        self.config
-                                            .language
-                                            .tr("Assigned apps", "Apps asignadas"),
+                                        self.config.language.tr("Assigned apps", "Apps asignadas"),
                                     )
                                     .font_size(11.0)
                                     .foreground(self.muted_text())
@@ -2072,9 +2102,19 @@ impl RustMixWinUi {
                                 .height(32.0)
                                 .corner_radius(6.0)
                                 .background(if self.config.effective_theme() != ThemeMode::Light {
-                                    Color { a: 26, r: 255, g: 255, b: 255 }
+                                    Color {
+                                        a: 26,
+                                        r: 255,
+                                        g: 255,
+                                        b: 255,
+                                    }
                                 } else {
-                                    Color { a: 20, r: 0, g: 0, b: 0 }
+                                    Color {
+                                        a: 20,
+                                        r: 0,
+                                        g: 0,
+                                        b: 0,
+                                    }
                                 })
                                 .border_brush(self.card_border())
                                 .border_thickness(1.0)
@@ -2087,16 +2127,32 @@ impl RustMixWinUi {
                                     FontIcon::new()
                                         .glyph("\u{E72C}")
                                         .font_size(14.0)
-                                        .foreground(if self.config.effective_theme() != ThemeMode::Light {
-                                            Color { a: 255, r: 235, g: 238, b: 245 }
-                                        } else {
-                                            Color { a: 255, r: 30, g: 34, b: 42 }
-                                        })
+                                        .foreground(
+                                            if self.config.effective_theme() != ThemeMode::Light {
+                                                Color {
+                                                    a: 255,
+                                                    r: 235,
+                                                    g: 238,
+                                                    b: 245,
+                                                }
+                                            } else {
+                                                Color {
+                                                    a: 255,
+                                                    r: 30,
+                                                    g: 34,
+                                                    b: 42,
+                                                }
+                                            },
+                                        )
                                         .horizontal_alignment(HorizontalAlignment::Center)
                                         .vertical_alignment(VerticalAlignment::Center),
                                 );
                             Grid::new()
-                                .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                                .columns([
+                                    GridLength::Auto,
+                                    GridLength::Star(1.0),
+                                    GridLength::Auto,
+                                ])
                                 .column_spacing(12.0)
                                 .grid_row(0)
                                 .children((
@@ -2105,9 +2161,9 @@ impl RustMixWinUi {
                                         .spacing(12.0)
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .grid_column(0)
-                                        .children((
-                                            TextBlock::new().text("Mixer").font_size(26.0),
-                                        )),
+                                        .children(
+                                            (TextBlock::new().text("Mixer").font_size(26.0),),
+                                        ),
                                     StackPanel::new()
                                         .orientation(Orientation::Horizontal)
                                         .spacing(10.0)
@@ -2855,27 +2911,67 @@ impl RustMixWinUi {
         let accent = self.accent_color();
         let bg = if !enabled {
             if is_dark {
-                Color { a: 18, r: 255, g: 255, b: 255 }
+                Color {
+                    a: 18,
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                }
             } else {
-                Color { a: 10, r: 0, g: 0, b: 0 }
+                Color {
+                    a: 10,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                }
             }
         } else if is_open {
             if is_dark {
-                Color { a: 36, r: 255, g: 255, b: 255 }
+                Color {
+                    a: 36,
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                }
             } else {
-                Color { a: 255, r: 255, g: 255, b: 255 }
+                Color {
+                    a: 255,
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                }
             }
         } else if is_dark {
-            Color { a: 24, r: 255, g: 255, b: 255 }
+            Color {
+                a: 24,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
         } else {
-            Color { a: 220, r: 255, g: 255, b: 255 }
+            Color {
+                a: 220,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
         };
         let border_col = if is_open {
             accent
         } else if is_dark {
-            Color { a: 48, r: 255, g: 255, b: 255 }
+            Color {
+                a: 48,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
         } else {
-            Color { a: 38, r: 0, g: 0, b: 0 }
+            Color {
+                a: 38,
+                r: 0,
+                g: 0,
+                b: 0,
+            }
         };
         let display_text = if selected_label.is_empty() {
             placeholder
@@ -2885,9 +2981,19 @@ impl RustMixWinUi {
         let fg = if !enabled || selected_label.is_empty() {
             self.muted_text()
         } else if is_dark {
-            Color { a: 255, r: 242, g: 244, b: 248 }
+            Color {
+                a: 255,
+                r: 242,
+                g: 244,
+                b: 248,
+            }
         } else {
-            Color { a: 255, r: 22, g: 24, b: 30 }
+            Color {
+                a: 255,
+                r: 22,
+                g: 24,
+                b: 30,
+            }
         };
         let trigger = Border::new()
             .height(32.0)
@@ -3049,16 +3155,19 @@ impl RustMixWinUi {
 
         let row = Border::new()
             .opacity(if enabled { 1.0 } else { 0.45 })
-            .background(Color { a: 1, r: 0, g: 0, b: 0 })
+            .background(Color {
+                a: 1,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
             .pointer_cursor(InputSystemCursorShape::Arrow)
             .vertical_alignment(VerticalAlignment::Center)
-            .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
-                if enabled {
-                    msg.clone()
-                } else {
-                    Msg::Noop
-                }
-            }))
+            .on_pointer_pressed(ctx.callback(
+                move |_: PointerEventInfo| {
+                    if enabled { msg.clone() } else { Msg::Noop }
+                },
+            ))
             .content(
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
@@ -3079,15 +3188,13 @@ impl RustMixWinUi {
                 .pointer_cursor(InputSystemCursorShape::Arrow)
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(
-                    StackPanel::new()
-                        .spacing(6.0)
-                        .children((
-                            TextBlock::new()
-                                .text(hdr)
-                                .font_size(12.0)
-                                .foreground(self.muted_text()),
-                            row,
-                        )),
+                    StackPanel::new().spacing(6.0).children((
+                        TextBlock::new()
+                            .text(hdr)
+                            .font_size(12.0)
+                            .foreground(self.muted_text()),
+                        row,
+                    )),
                 )
         } else {
             row
@@ -3116,26 +3223,66 @@ impl RustMixWinUi {
         let fill_col = if enabled {
             accent
         } else if is_dark {
-            Color { a: 72, r: 255, g: 255, b: 255 }
+            Color {
+                a: 72,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
         } else {
-            Color { a: 60, r: 0, g: 0, b: 0 }
+            Color {
+                a: 60,
+                r: 0,
+                g: 0,
+                b: 0,
+            }
         };
         let track_col = if is_dark {
-            Color { a: 48, r: 255, g: 255, b: 255 }
+            Color {
+                a: 48,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
         } else {
-            Color { a: 36, r: 0, g: 0, b: 0 }
+            Color {
+                a: 36,
+                r: 0,
+                g: 0,
+                b: 0,
+            }
         };
         let thumb_bg = if enabled {
             accent
         } else if is_dark {
-            Color { a: 120, r: 160, g: 164, b: 172 }
+            Color {
+                a: 120,
+                r: 160,
+                g: 164,
+                b: 172,
+            }
         } else {
-            Color { a: 120, r: 120, g: 124, b: 132 }
+            Color {
+                a: 120,
+                r: 120,
+                g: 124,
+                b: 132,
+            }
         };
         let thumb_border = if is_dark {
-            Color { a: 255, r: 235, g: 238, b: 245 }
+            Color {
+                a: 255,
+                r: 235,
+                g: 238,
+                b: 245,
+            }
         } else {
-            Color { a: 255, r: 255, g: 255, b: 255 }
+            Color {
+                a: 255,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
         };
 
         let left_w = (t * track_w).clamp(0.0, track_w);
@@ -3153,7 +3300,12 @@ impl RustMixWinUi {
         let bar = Border::new()
             .width(track_w)
             .height(22.0)
-            .background(Color { a: 1, r: 0, g: 0, b: 0 })
+            .background(Color {
+                a: 1,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
             .pointer_cursor(InputSystemCursorShape::Arrow)
             .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| pick(ev.x)))
             .content(
@@ -3216,19 +3368,49 @@ impl RustMixWinUi {
         let is_dark = self.config.effective_theme() != ThemeMode::Light;
         let accent = self.accent_color();
         let menu_bg = if is_dark {
-            Color { a: 252, r: 40, g: 41, b: 46 }
+            Color {
+                a: 252,
+                r: 40,
+                g: 41,
+                b: 46,
+            }
         } else {
-            Color { a: 252, r: 250, g: 251, b: 253 }
+            Color {
+                a: 252,
+                r: 250,
+                g: 251,
+                b: 253,
+            }
         };
         let menu_border = if is_dark {
-            Color { a: 70, r: 255, g: 255, b: 255 }
+            Color {
+                a: 70,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
         } else {
-            Color { a: 45, r: 0, g: 0, b: 0 }
+            Color {
+                a: 45,
+                r: 0,
+                g: 0,
+                b: 0,
+            }
         };
         let text_fg = if is_dark {
-            Color { a: 255, r: 242, g: 244, b: 248 }
+            Color {
+                a: 255,
+                r: 242,
+                g: 244,
+                b: 248,
+            }
         } else {
-            Color { a: 255, r: 22, g: 24, b: 30 }
+            Color {
+                a: 255,
+                r: 22,
+                g: 24,
+                b: 30,
+            }
         };
 
         let sidebar_w: f64 = if self.pane_open { 200.0 } else { 52.0 };
@@ -3258,13 +3440,7 @@ impl RustMixWinUi {
                 let w = 148.0;
                 let reset_w = 60.0;
                 let toggle_w = 72.0;
-                let right = win_w
-                    - CHANNEL_PAGE_PADDING
-                    - 16.0
-                    - reset_w
-                    - 12.0
-                    - toggle_w
-                    - 12.0;
+                let right = win_w - CHANNEL_PAGE_PADDING - 16.0 - reset_w - 12.0 - toggle_w - 12.0;
                 (right - w, w)
             }
             DropdownId::Language | DropdownId::Theme | DropdownId::Backdrop => {
@@ -3288,7 +3464,8 @@ impl RustMixWinUi {
                 (sidebar_w + CHANNEL_PAGE_PADDING + 16.0, col_w)
             }
         };
-        let actual_h: f64 = (items.len() as f64) * row_h + ((items.len().saturating_sub(1)) as f64) * 2.0 + 8.0;
+        let actual_h: f64 =
+            (items.len() as f64) * row_h + ((items.len().saturating_sub(1)) as f64) * 2.0 + 8.0;
         let left = raw_left.clamp(12.0, (win_w - menu_w - 12.0).max(12.0));
         // Native WinUI style: subtract the WinUI frame titlebar offset so every popup hugs its trigger (4px gap).
         const FRAME_TOP_OFFSET: f64 = 26.0;
@@ -3316,12 +3493,27 @@ impl RustMixWinUi {
                 }
             } else if is_hov {
                 if is_dark {
-                    Color { a: 26, r: 255, g: 255, b: 255 }
+                    Color {
+                        a: 26,
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                    }
                 } else {
-                    Color { a: 16, r: 0, g: 0, b: 0 }
+                    Color {
+                        a: 16,
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                    }
                 }
             } else {
-                Color { a: 0, r: 0, g: 0, b: 0 }
+                Color {
+                    a: 0,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                }
             };
             let row = Border::new()
                 .height(row_h)
@@ -3332,9 +3524,7 @@ impl RustMixWinUi {
                 .on_pointer_entered(
                     ctx.callback(move |_: PointerEventInfo| Msg::HoverDropdownItem(Some(idx))),
                 )
-                .on_pointer_exited(
-                    ctx.callback(|_: PointerEventInfo| Msg::HoverDropdownItem(None)),
-                )
+                .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Msg::HoverDropdownItem(None)))
                 .on_pointer_pressed(
                     ctx.callback(move |_: PointerEventInfo| Msg::PickDropdownItem {
                         id,
@@ -3379,7 +3569,12 @@ impl RustMixWinUi {
             .vertical_alignment(VerticalAlignment::Top);
 
         let backdrop = Border::new()
-            .background(Color { a: 1, r: 0, g: 0, b: 0 })
+            .background(Color {
+                a: 1,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
             .pointer_cursor(InputSystemCursorShape::Arrow)
@@ -3602,10 +3797,12 @@ impl RustMixWinUi {
             })
             .collect();
 
-        let mut left_actions: Vec<View> = vec![Button::new()
-            .content(lang.tr("Skip", "Saltar"))
-            .on_click(ctx.message(Msg::TourSkip))
-            .into()];
+        let mut left_actions: Vec<View> = vec![
+            Button::new()
+                .content(lang.tr("Skip", "Saltar"))
+                .on_click(ctx.message(Msg::TourSkip))
+                .into(),
+        ];
         if step == 1 && !defaults_ok {
             left_actions.push(
                 Button::new()
@@ -3657,86 +3854,82 @@ impl RustMixWinUi {
             .corner_radius(10.0)
             .padding(14.0)
             .pointer_cursor(InputSystemCursorShape::Arrow)
-            .margin(windows_reactor::Thickness::new(card_left, card_top, 0.0, 0.0))
+            .margin(windows_reactor::Thickness::new(
+                card_left, card_top, 0.0, 0.0,
+            ))
             .horizontal_alignment(HorizontalAlignment::Left)
             .vertical_alignment(VerticalAlignment::Top)
             .content(
-                StackPanel::new()
-                    .spacing(10.0)
-                    .children((
-                        Grid::new()
-                            .columns([GridLength::Star(1.0), GridLength::Auto])
-                            .children((
-                                TextBlock::new()
-                                    .text(step_label)
-                                    .font_size(11.5)
-                                    .foreground(accent)
-                                    .grid_column(0),
-                                StackPanel::new()
-                                    .orientation(Orientation::Horizontal)
-                                    .spacing(5.0)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .grid_column(1)
-                                    .children(dots),
-                            )),
-                        TextBlock::new()
-                            .text(title)
-                            .font_size(15.5)
-                            .foreground(text_fg),
-                        TextBlock::new()
-                            .text(body)
-                            .font_size(12.5)
-                            .foreground(muted_fg)
-                            .text_wrapping(TextWrapping::Wrap),
-                        Grid::new()
-                            .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-                            .column_spacing(8.0)
-                            .children((
-                                StackPanel::new()
-                                    .orientation(Orientation::Horizontal)
-                                    .spacing(8.0)
-                                    .grid_column(0)
-                                    .children(left_actions),
-                                StackPanel::new()
-                                    .orientation(Orientation::Horizontal)
-                                    .spacing(8.0)
-                                    .grid_column(2)
-                                    .children((
-                                        Button::new()
-                                            .content(lang.tr("Back", "Atrás"))
-                                            .is_enabled(step > 0)
-                                            .on_click(ctx.message(Msg::TourBack)),
-                                        Border::new()
-                                            .background(accent)
-                                            .corner_radius(6.0)
-                                            .padding(8.0)
-                                            .on_pointer_pressed(ctx.callback(
-                                                |_: PointerEventInfo| Msg::TourNext,
-                                            ))
-                                            .content(
-                                                TextBlock::new()
-                                                    .text(if step + 1 == TOTAL {
-                                                        lang.tr("Finish", "Finalizar")
-                                                    } else {
-                                                        lang.tr("Next", "Siguiente")
-                                                    })
-                                                    .font_size(12.5)
-                                                    .foreground(Color {
-                                                        a: 255,
-                                                        r: 18,
-                                                        g: 18,
-                                                        b: 22,
-                                                    })
-                                                    .horizontal_alignment(
-                                                        HorizontalAlignment::Center,
-                                                    )
-                                                    .vertical_alignment(
-                                                        VerticalAlignment::Center,
-                                                    ),
-                                            ),
-                                    )),
-                            )),
-                    )),
+                StackPanel::new().spacing(10.0).children((
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                        .children((
+                            TextBlock::new()
+                                .text(step_label)
+                                .font_size(11.5)
+                                .foreground(accent)
+                                .grid_column(0),
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(5.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(1)
+                                .children(dots),
+                        )),
+                    TextBlock::new()
+                        .text(title)
+                        .font_size(15.5)
+                        .foreground(text_fg),
+                    TextBlock::new()
+                        .text(body)
+                        .font_size(12.5)
+                        .foreground(muted_fg)
+                        .text_wrapping(TextWrapping::Wrap),
+                    Grid::new()
+                        .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                        .column_spacing(8.0)
+                        .children((
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(8.0)
+                                .grid_column(0)
+                                .children(left_actions),
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(8.0)
+                                .grid_column(2)
+                                .children((
+                                    Button::new()
+                                        .content(lang.tr("Back", "Atrás"))
+                                        .is_enabled(step > 0)
+                                        .on_click(ctx.message(Msg::TourBack)),
+                                    Border::new()
+                                        .background(accent)
+                                        .corner_radius(6.0)
+                                        .padding(8.0)
+                                        .on_pointer_pressed(
+                                            ctx.callback(|_: PointerEventInfo| Msg::TourNext),
+                                        )
+                                        .content(
+                                            TextBlock::new()
+                                                .text(if step + 1 == TOTAL {
+                                                    lang.tr("Finish", "Finalizar")
+                                                } else {
+                                                    lang.tr("Next", "Siguiente")
+                                                })
+                                                .font_size(12.5)
+                                                .foreground(Color {
+                                                    a: 255,
+                                                    r: 18,
+                                                    g: 18,
+                                                    b: 22,
+                                                })
+                                                .horizontal_alignment(HorizontalAlignment::Center)
+                                                .vertical_alignment(VerticalAlignment::Center),
+                                        ),
+                                )),
+                        )),
+                )),
             );
 
         Grid::new()
@@ -3785,72 +3978,65 @@ impl RustMixWinUi {
             .cloned()
             .unwrap_or_else(|| "Select in Mixer → Mic".to_owned());
 
-        let step_card = |num: &str,
-                         title: &str,
-                         desc: &str,
-                         done: bool,
-                         extra: Option<View>|
-         -> View {
-            let dot_color = if done { ok_green } else { accent };
-            let badge_bg = Color {
-                a: if is_dark { 36 } else { 24 },
-                r: dot_color.r,
-                g: dot_color.g,
-                b: dot_color.b,
+        let step_card =
+            |num: &str, title: &str, desc: &str, done: bool, extra: Option<View>| -> View {
+                let dot_color = if done { ok_green } else { accent };
+                let badge_bg = Color {
+                    a: if is_dark { 36 } else { 24 },
+                    r: dot_color.r,
+                    g: dot_color.g,
+                    b: dot_color.b,
+                };
+                let mut body: Vec<View> = vec![
+                    TextBlock::new()
+                        .text(title)
+                        .font_size(14.5)
+                        .foreground(text_fg)
+                        .into(),
+                    TextBlock::new()
+                        .text(desc)
+                        .font_size(12.5)
+                        .foreground(self.muted_text())
+                        .text_wrapping(TextWrapping::Wrap)
+                        .into(),
+                ];
+                if let Some(ex) = extra {
+                    body.push(ex);
+                }
+                Border::new()
+                    .background(self.card_bg())
+                    .border_brush(self.card_border())
+                    .border_thickness(1.0)
+                    .corner_radius(8.0)
+                    .padding(14.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .content(
+                        Grid::new()
+                            .columns([GridLength::Auto, GridLength::Star(1.0)])
+                            .column_spacing(14.0)
+                            .children((
+                                Border::new()
+                                    .width(28.0)
+                                    .height(28.0)
+                                    .corner_radius(14.0)
+                                    .background(badge_bg)
+                                    .border_brush(dot_color)
+                                    .border_thickness(1.0)
+                                    .vertical_alignment(VerticalAlignment::Top)
+                                    .grid_column(0)
+                                    .content(
+                                        TextBlock::new()
+                                            .text(if done { "✓" } else { num })
+                                            .font_size(12.5)
+                                            .foreground(dot_color)
+                                            .horizontal_alignment(HorizontalAlignment::Center)
+                                            .vertical_alignment(VerticalAlignment::Center),
+                                    ),
+                                StackPanel::new().spacing(6.0).grid_column(1).children(body),
+                            )),
+                    )
+                    .into()
             };
-            let mut body: Vec<View> = vec![
-                TextBlock::new()
-                    .text(title)
-                    .font_size(14.5)
-                    .foreground(text_fg)
-                    .into(),
-                TextBlock::new()
-                    .text(desc)
-                    .font_size(12.5)
-                    .foreground(self.muted_text())
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            ];
-            if let Some(ex) = extra {
-                body.push(ex);
-            }
-            Border::new()
-                .background(self.card_bg())
-                .border_brush(self.card_border())
-                .border_thickness(1.0)
-                .corner_radius(8.0)
-                .padding(14.0)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .content(
-                    Grid::new()
-                        .columns([GridLength::Auto, GridLength::Star(1.0)])
-                        .column_spacing(14.0)
-                        .children((
-                            Border::new()
-                                .width(28.0)
-                                .height(28.0)
-                                .corner_radius(14.0)
-                                .background(badge_bg)
-                                .border_brush(dot_color)
-                                .border_thickness(1.0)
-                                .vertical_alignment(VerticalAlignment::Top)
-                                .grid_column(0)
-                                .content(
-                                    TextBlock::new()
-                                        .text(if done { "✓" } else { num })
-                                        .font_size(12.5)
-                                        .foreground(dot_color)
-                                        .horizontal_alignment(HorizontalAlignment::Center)
-                                        .vertical_alignment(VerticalAlignment::Center),
-                                ),
-                            StackPanel::new()
-                                .spacing(6.0)
-                                .grid_column(1)
-                                .children(body),
-                        )),
-                )
-                .into()
-        };
 
         let s1 = step_card(
             "1",
@@ -4135,7 +4321,6 @@ impl RustMixWinUi {
                     .on_click(ctx.message(Msg::Navigate(Some("mixer".to_owned()))))
                     .into(),
             );
-
         } else {
             action_children.push(
                 Button::new()
@@ -4304,12 +4489,17 @@ impl RustMixWinUi {
         let chevron = if open { "\u{E70D}" } else { "\u{E76C}" };
         let header = Border::new()
             .padding(2.0)
-            .background(Color { a: 1, r: 0, g: 0, b: 0 })
+            .background(Color {
+                a: 1,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
             .pointer_cursor(InputSystemCursorShape::Arrow)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
-                Msg::ToggleSettingsSection(idx)
-            }))
+            .on_pointer_pressed(
+                ctx.callback(move |_: PointerEventInfo| Msg::ToggleSettingsSection(idx)),
+            )
             .content(
                 Grid::new()
                     .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
@@ -4321,16 +4511,13 @@ impl RustMixWinUi {
                             .foreground(accent)
                             .vertical_alignment(VerticalAlignment::Center)
                             .grid_column(0),
-                        StackPanel::new()
-                            .spacing(1.0)
-                            .grid_column(1)
-                            .children((
-                                TextBlock::new().text(title).font_size(15.5),
-                                TextBlock::new()
-                                    .text(subtitle)
-                                    .font_size(11.5)
-                                    .foreground(self.muted_text()),
-                            )),
+                        StackPanel::new().spacing(1.0).grid_column(1).children((
+                            TextBlock::new().text(title).font_size(15.5),
+                            TextBlock::new()
+                                .text(subtitle)
+                                .font_size(11.5)
+                                .foreground(self.muted_text()),
+                        )),
                         FontIcon::new()
                             .glyph(chevron)
                             .font_size(11.0)
@@ -4470,8 +4657,7 @@ impl RustMixWinUi {
                 let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
                 Msg::SetAccent(hsl_to_rgb(hue, 0.88, 0.56))
             };
-            let ring_img = ensure_hue_ring_png()
-                .and_then(|p| Image::new().source_file(p).ok());
+            let ring_img = ensure_hue_ring_png().and_then(|p| Image::new().source_file(p).ok());
             let mut layers: Vec<View> = Vec::new();
             if let Some(img) = ring_img {
                 layers.push(
@@ -4540,9 +4726,7 @@ impl RustMixWinUi {
                     b: 0,
                 })
                 .horizontal_alignment(HorizontalAlignment::Left)
-                .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
-                    pick_at(ev.x, ev.y)
-                }))
+                .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| pick_at(ev.x, ev.y)))
                 .on_pointer_moved(ctx.callback(move |ev: PointerEventInfo| {
                     if ev.is_left_button_pressed {
                         pick_at(ev.x, ev.y)
@@ -4550,7 +4734,12 @@ impl RustMixWinUi {
                         Msg::Noop
                     }
                 }))
-                .content(Canvas::new().width(RING_PX).height(RING_PX).children(layers))
+                .content(
+                    Canvas::new()
+                        .width(RING_PX)
+                        .height(RING_PX)
+                        .children(layers),
+                )
                 .into()
         } else {
             StackPanel::new().into()
@@ -4653,15 +4842,17 @@ impl RustMixWinUi {
             updater::UpdateChannel::Beta => Some(1),
             updater::UpdateChannel::Development => Some(2),
         };
-        let mut up_actions: Vec<View> = vec![Button::new()
-            .content(if up.busy {
-                lang.tr("Working…", "Comprobando…")
-            } else {
-                lang.tr("Check now", "Buscar ahora")
-            })
-            .is_enabled(!up.busy)
-            .on_click(ctx.message(Msg::CheckForUpdates))
-            .into()];
+        let mut up_actions: Vec<View> = vec![
+            Button::new()
+                .content(if up.busy {
+                    lang.tr("Working…", "Comprobando…")
+                } else {
+                    lang.tr("Check now", "Buscar ahora")
+                })
+                .is_enabled(!up.busy)
+                .on_click(ctx.message(Msg::CheckForUpdates))
+                .into(),
+        ];
         if let Some(ref info) = up.available {
             up_actions.push(
                 Button::new()
@@ -4671,16 +4862,11 @@ impl RustMixWinUi {
             );
             up_actions.push(
                 Button::new()
-                    .content(format!(
-                        "{} {}",
-                        lang.tr("Install", "Instalar"),
-                        info.tag
-                    ))
+                    .content(format!("{} {}", lang.tr("Install", "Instalar"), info.tag))
                     .is_enabled(!up.busy)
                     .on_click(ctx.message(Msg::InstallUpdate))
                     .into(),
             );
-
         }
         let updates_body: View = StackPanel::new()
             .spacing(12.0)
@@ -4696,7 +4882,9 @@ impl RustMixWinUi {
                             match ch_idx {
                                 Some(0) => lang.tr("Stable (main)", "Estable (main)"),
                                 Some(1) => "Beta (beta)",
-                                _ => lang.tr("Development (development)", "Desarrollo (development)"),
+                                _ => {
+                                    lang.tr("Development (development)", "Desarrollo (development)")
+                                }
                             },
                             lang.tr("Update channel", "Canal de actualización"),
                             true,
@@ -4836,7 +5024,11 @@ fn rgb_to_hs(rgb: [u8; 3]) -> (f64, f64) {
     } else {
         ((r - g) / d + 4.0) * 60.0
     };
-    let sat = if max < 1e-6 { 0.0 } else { (d / max).clamp(0.0, 1.0) };
+    let sat = if max < 1e-6 {
+        0.0
+    } else {
+        (d / max).clamp(0.0, 1.0)
+    };
     (hue, sat)
 }
 
@@ -5100,6 +5292,13 @@ impl Component for RustMixWinUi {
         match msg {
             Msg::Noop => {}
             Msg::Tick => {
+                // Smooth eased sidebar expand/collapse (zero idle CPU once settled).
+                let target_w = if self.pane_open { 200.0 } else { 52.0 };
+                if (target_w - self.pane_w_anim).abs() > 0.8 {
+                    self.pane_w_anim += (target_w - self.pane_w_anim) * 0.38;
+                } else {
+                    self.pane_w_anim = target_w;
+                }
                 // Poll non-blocking Auto-set defaults reply without freezing the UI thread.
                 if let Some(rx) = self.pending_defaults_rx.take() {
                     match rx.try_recv() {
@@ -5110,9 +5309,8 @@ impl Component for RustMixWinUi {
                         }
                         Ok(Ok(status)) => {
                             self.defaults = status;
-                            self.pending_auto_defaults_until = Some(
-                                Instant::now() + Duration::from_secs(30),
-                            );
+                            self.pending_auto_defaults_until =
+                                Some(Instant::now() + Duration::from_secs(30));
                             self.last_defaults_retry = Some(Instant::now());
                             self.banner_note = Some(
                                 "Waiting for virtual devices (RustMix - Game / Mic) to finish enumerating…"
@@ -5120,9 +5318,8 @@ impl Component for RustMixWinUi {
                             );
                         }
                         Ok(Err(_)) => {
-                            self.pending_auto_defaults_until = Some(
-                                Instant::now() + Duration::from_secs(30),
-                            );
+                            self.pending_auto_defaults_until =
+                                Some(Instant::now() + Duration::from_secs(30));
                             self.last_defaults_retry = Some(Instant::now());
                             self.banner_note = Some(
                                 "Waiting for virtual devices (RustMix - Game / Mic) to finish enumerating…"
@@ -5546,13 +5743,13 @@ impl Component for RustMixWinUi {
                         match audio.set_rustmix_defaults_async() {
                             Ok(rx) => {
                                 self.pending_defaults_rx = Some(rx);
-                                self.banner_note = Some(
-                                    "Setting Windows default audio devices…".to_string(),
-                                );
+                                self.banner_note =
+                                    Some("Setting Windows default audio devices…".to_string());
                             }
                             Err(_) => {
                                 self.pending_auto_defaults_until = Some(
-                                    Instant::now() + Duration::from_secs(AUTO_DEFAULTS_TIMEOUT_SECS),
+                                    Instant::now()
+                                        + Duration::from_secs(AUTO_DEFAULTS_TIMEOUT_SECS),
                                 );
                                 self.banner_note = Some(
                                     "Waiting for audio engine and virtual devices to finish starting…"
@@ -5847,7 +6044,6 @@ impl Component for RustMixWinUi {
             }
             Msg::ToggleSidebar => {
                 self.pane_open = !self.pane_open;
-                self.pane_w_anim = if self.pane_open { 200.0 } else { 52.0 };
             }
             Msg::ToggleColorWheel => {
                 self.show_color_wheel = !self.show_color_wheel;
@@ -6343,12 +6539,19 @@ impl Component for RustMixWinUi {
                 let row_children: Vec<View> = if show_labels {
                     vec![
                         icon.into(),
-                        TextBlock::new()
-                            .text(label)
-                            .font_size(13.5)
-                            .foreground(nav_fg)
+                        Border::new()
                             .opacity(if selected || hovered { 1.0 } else { 0.84 })
+                            .opacity_transition(Duration::from_millis(150))
+                            .translation(0.0, 0.0)
+                            .translation_transition(Duration::from_millis(180))
                             .vertical_alignment(VerticalAlignment::Center)
+                            .content(
+                                TextBlock::new()
+                                    .text(label)
+                                    .font_size(13.5)
+                                    .foreground(nav_fg)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                            )
                             .into(),
                     ]
                 } else {
@@ -6362,18 +6565,20 @@ impl Component for RustMixWinUi {
                     } else {
                         windows_reactor::Thickness::new(6.0, 0.0, 6.0, 0.0)
                     })
-                    .background(if matches!(tag, "tutorial" | "settings" | "update") && selected {
-                        nav_selected_bg
-                    } else if matches!(tag, "tutorial" | "settings" | "update") && hovered {
-                        hover_bg
-                    } else {
-                        Color {
-                            a: 1,
-                            r: 0,
-                            g: 0,
-                            b: 0,
-                        }
-                    })
+                    .background(
+                        if matches!(tag, "tutorial" | "settings" | "update") && selected {
+                            nav_selected_bg
+                        } else if matches!(tag, "tutorial" | "settings" | "update") && hovered {
+                            hover_bg
+                        } else {
+                            Color {
+                                a: 1,
+                                r: 0,
+                                g: 0,
+                                b: 0,
+                            }
+                        },
+                    )
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .on_pointer_entered(
                         ctx.callback(move |_: PointerEventInfo| Msg::HoverNav(Some(tag))),
@@ -6594,9 +6799,19 @@ impl Component for RustMixWinUi {
                                 let up_selected = self.page == Page::Changelog;
                                 let up_hovered = self.hovered_nav == Some("update");
                                 let up_hover_bg = if is_dark {
-                                    Color { a: 28, r: accent.r, g: accent.g, b: accent.b }
+                                    Color {
+                                        a: 28,
+                                        r: accent.r,
+                                        g: accent.g,
+                                        b: accent.b,
+                                    }
                                 } else {
-                                    Color { a: 20, r: accent.r, g: accent.g, b: accent.b }
+                                    Color {
+                                        a: 20,
+                                        r: accent.r,
+                                        g: accent.g,
+                                        b: accent.b,
+                                    }
                                 };
                                 Border::new()
                                     .height(38.0)
@@ -6609,19 +6824,24 @@ impl Component for RustMixWinUi {
                                     .background(if up_selected || up_hovered {
                                         up_hover_bg
                                     } else {
-                                        Color { a: 1, r: 0, g: 0, b: 0 }
+                                        Color {
+                                            a: 1,
+                                            r: 0,
+                                            g: 0,
+                                            b: 0,
+                                        }
                                     })
                                     .horizontal_alignment(HorizontalAlignment::Stretch)
                                     .pointer_cursor(InputSystemCursorShape::Arrow)
                                     .on_pointer_entered(ctx.callback(|_: PointerEventInfo| {
                                         Msg::HoverNav(Some("update"))
                                     }))
-                                    .on_pointer_exited(ctx.callback(|_: PointerEventInfo| {
-                                        Msg::HoverNav(None)
-                                    }))
-                                    .on_pointer_pressed(ctx.callback(|_: PointerEventInfo| {
-                                        Msg::OpenChangelog
-                                    }))
+                                    .on_pointer_exited(
+                                        ctx.callback(|_: PointerEventInfo| Msg::HoverNav(None)),
+                                    )
+                                    .on_pointer_pressed(
+                                        ctx.callback(|_: PointerEventInfo| Msg::OpenChangelog),
+                                    )
                                     .content(
                                         StackPanel::new()
                                             .orientation(Orientation::Horizontal)
@@ -6638,22 +6858,30 @@ impl Component for RustMixWinUi {
                                                         .glyph("\u{E896}")
                                                         .font_size(15.0)
                                                         .foreground(accent)
-                                                        .vertical_alignment(VerticalAlignment::Center)
+                                                        .vertical_alignment(
+                                                            VerticalAlignment::Center,
+                                                        )
                                                         .into(),
                                                     TextBlock::new()
                                                         .text(lang.tr("Update", "Actualizar"))
                                                         .font_size(13.5)
                                                         .foreground(accent)
-                                                        .vertical_alignment(VerticalAlignment::Center)
+                                                        .vertical_alignment(
+                                                            VerticalAlignment::Center,
+                                                        )
                                                         .into(),
                                                 ]
                                             } else {
-                                                vec![FontIcon::new()
-                                                    .glyph("\u{E896}")
-                                                    .font_size(15.0)
-                                                    .foreground(accent)
-                                                    .vertical_alignment(VerticalAlignment::Center)
-                                                    .into()]
+                                                vec![
+                                                    FontIcon::new()
+                                                        .glyph("\u{E896}")
+                                                        .font_size(15.0)
+                                                        .foreground(accent)
+                                                        .vertical_alignment(
+                                                            VerticalAlignment::Center,
+                                                        )
+                                                        .into(),
+                                                ]
                                             }),
                                     )
                                     .into()
@@ -6816,10 +7044,7 @@ fn extract_app_icon_ico(exe_path: &str) -> Option<String> {
     }
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn GetIconInfo(
-            h_icon: *mut core::ffi::c_void,
-            piconinfo: *mut IconInfo,
-        ) -> i32;
+        fn GetIconInfo(h_icon: *mut core::ffi::c_void, piconinfo: *mut IconInfo) -> i32;
         fn DestroyIcon(h_icon: *mut core::ffi::c_void) -> i32;
     }
     #[link(name = "gdi32")]
@@ -8029,7 +8254,8 @@ mod flyout_win32 {
             bottom: 0,
         };
         unsafe {
-            if GetCursorPos(&raw mut pt) == 0 || ScreenToClient(search.found_hwnd, &raw mut pt) == 0 {
+            if GetCursorPos(&raw mut pt) == 0 || ScreenToClient(search.found_hwnd, &raw mut pt) == 0
+            {
                 return None;
             }
             if GetClientRect(search.found_hwnd, &raw mut rc) == 0 {
@@ -8394,184 +8620,183 @@ impl Component for TrayFlyout {
             b: 86,
         };
 
-        let rows: Vec<View> = channels
-            .iter()
-            .map(|ch| {
-                let id = ch.id;
-                let state = states.iter().find(|s| s.id == id);
-                let vol_pct = config
-                    .channel_volumes
-                    .get(&id)
-                    .copied()
-                    .or_else(|| state.map(ChannelState::volume))
-                    .map_or(100.0, |v| f64::from(v.clamp(0.0, 1.5)) * 100.0);
-                let muted = state.is_some_and(|s| s.muted);
-                let app_tx_vol = input.app_sender.clone();
-                let app_tx_mute = input.app_sender.clone();
-                let pct_text = if muted {
-                    "Mute".to_string()
-                } else {
-                    format!("{vol_pct:.0}%")
-                };
-                Grid::new()
-                    .columns([
-                        GridLength::Pixel(54.0),
-                        GridLength::Star(1.0),
-                        GridLength::Pixel(38.0),
-                        GridLength::Pixel(32.0),
-                    ])
-                    .column_spacing(8.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        TextBlock::new()
-                            .text(ch.label.clone())
-                            .font_size(12.5)
-                            .foreground(label_fg)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(0),
-                        {
-                            let track_w: f64 = 160.0;
-                            let frac = (vol_pct / 150.0).clamp(0.0, 1.0);
-                            let left_w = (frac * track_w).clamp(0.0, track_w);
-                            let right_w = (track_w - left_w).max(0.0);
-                            let thumb_x = (left_w - 6.0).clamp(0.0, (track_w - 12.0).max(0.0));
-                            let fill_col = if muted {
-                                Color {
-                                    a: 72,
-                                    r: 255,
-                                    g: 255,
-                                    b: 255,
-                                }
-                            } else {
-                                accent
-                            };
-                            let track_col = if is_dark {
-                                Color {
-                                    a: 52,
-                                    r: 255,
-                                    g: 255,
-                                    b: 255,
-                                }
-                            } else {
-                                Color {
-                                    a: 42,
-                                    r: 0,
-                                    g: 0,
-                                    b: 0,
-                                }
-                            };
-                            let app_tx_click = app_tx_vol.clone();
-                            Border::new()
-                                .width(track_w)
-                                .height(20.0)
-                                .background(Color {
-                                    a: 1,
-                                    r: 0,
-                                    g: 0,
-                                    b: 0,
-                                })
-                                .opacity(if muted { 0.5 } else { 1.0 })
-                                .pointer_cursor(InputSystemCursorShape::Arrow)
+        let rows: Vec<View> =
+            channels
+                .iter()
+                .map(|ch| {
+                    let id = ch.id;
+                    let state = states.iter().find(|s| s.id == id);
+                    let vol_pct = config
+                        .channel_volumes
+                        .get(&id)
+                        .copied()
+                        .or_else(|| state.map(ChannelState::volume))
+                        .map_or(100.0, |v| f64::from(v.clamp(0.0, 1.5)) * 100.0);
+                    let muted = state.is_some_and(|s| s.muted);
+                    let app_tx_vol = input.app_sender.clone();
+                    let app_tx_mute = input.app_sender.clone();
+                    let pct_text = if muted {
+                        "Mute".to_string()
+                    } else {
+                        format!("{vol_pct:.0}%")
+                    };
+                    Grid::new()
+                        .columns([
+                            GridLength::Pixel(54.0),
+                            GridLength::Star(1.0),
+                            GridLength::Pixel(38.0),
+                            GridLength::Pixel(32.0),
+                        ])
+                        .column_spacing(8.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            TextBlock::new()
+                                .text(ch.label.clone())
+                                .font_size(12.5)
+                                .foreground(label_fg)
                                 .vertical_alignment(VerticalAlignment::Center)
-                                .on_pointer_pressed(app_tx_click.callback(
-                                    move |ev: PointerEventInfo| {
-                                        let v = ((ev.x / track_w).clamp(0.0, 1.0)) * 150.0;
-                                        AppMsg::FlyoutVolume { id, value: v }
-                                    },
+                                .grid_column(0),
+                            {
+                                let track_w: f64 = 160.0;
+                                let frac = (vol_pct / 150.0).clamp(0.0, 1.0);
+                                let left_w = (frac * track_w).clamp(0.0, track_w);
+                                let right_w = (track_w - left_w).max(0.0);
+                                let thumb_x = (left_w - 6.0).clamp(0.0, (track_w - 12.0).max(0.0));
+                                let fill_col = if muted {
+                                    Color {
+                                        a: 72,
+                                        r: 255,
+                                        g: 255,
+                                        b: 255,
+                                    }
+                                } else {
+                                    accent
+                                };
+                                let track_col = if is_dark {
+                                    Color {
+                                        a: 52,
+                                        r: 255,
+                                        g: 255,
+                                        b: 255,
+                                    }
+                                } else {
+                                    Color {
+                                        a: 42,
+                                        r: 0,
+                                        g: 0,
+                                        b: 0,
+                                    }
+                                };
+                                let app_tx_click = app_tx_vol.clone();
+                                Border::new()
+                                    .width(track_w)
+                                    .height(20.0)
+                                    .background(Color {
+                                        a: 1,
+                                        r: 0,
+                                        g: 0,
+                                        b: 0,
+                                    })
+                                    .opacity(if muted { 0.5 } else { 1.0 })
+                                    .pointer_cursor(InputSystemCursorShape::Arrow)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .on_pointer_pressed(app_tx_click.callback(
+                                        move |ev: PointerEventInfo| {
+                                            let v = ((ev.x / track_w).clamp(0.0, 1.0)) * 150.0;
+                                            AppMsg::FlyoutVolume { id, value: v }
+                                        },
+                                    ))
+                                    .content(
+                                        Canvas::new()
+                                            .width(track_w)
+                                            .height(20.0)
+                                            .is_hit_test_visible(false)
+                                            .children((
+                                                Rectangle::new()
+                                                    .width(left_w)
+                                                    .height(4.0)
+                                                    .radius_x(2.0)
+                                                    .radius_y(2.0)
+                                                    .fill(fill_col)
+                                                    .canvas_left(0.0)
+                                                    .canvas_top(8.0),
+                                                Rectangle::new()
+                                                    .width(right_w)
+                                                    .height(4.0)
+                                                    .radius_x(2.0)
+                                                    .radius_y(2.0)
+                                                    .fill(track_col)
+                                                    .canvas_left(left_w)
+                                                    .canvas_top(8.0),
+                                                Border::new()
+                                                    .width(12.0)
+                                                    .height(12.0)
+                                                    .corner_radius(6.0)
+                                                    .background(if muted {
+                                                        Color {
+                                                            a: 180,
+                                                            r: 150,
+                                                            g: 154,
+                                                            b: 162,
+                                                        }
+                                                    } else {
+                                                        accent
+                                                    })
+                                                    .border_brush(Color {
+                                                        a: 255,
+                                                        r: 240,
+                                                        g: 242,
+                                                        b: 246,
+                                                    })
+                                                    .border_thickness(1.5)
+                                                    .canvas_left(thumb_x)
+                                                    .canvas_top(4.0),
+                                            )),
+                                    )
+                                    .grid_column(1)
+                            },
+                            TextBlock::new()
+                                .text(pct_text)
+                                .font_size(11.5)
+                                .foreground(if muted { muted_fg } else { value_fg })
+                                .horizontal_alignment(HorizontalAlignment::Right)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(2),
+                            Border::new()
+                                .background(if muted {
+                                    Color {
+                                        a: 42,
+                                        r: 236,
+                                        g: 83,
+                                        b: 86,
+                                    }
+                                } else {
+                                    Color {
+                                        a: 0,
+                                        r: 0,
+                                        g: 0,
+                                        b: 0,
+                                    }
+                                })
+                                .corner_radius(6.0)
+                                .padding(4.0)
+                                .pointer_cursor(InputSystemCursorShape::Hand)
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_pointer_pressed(app_tx_mute.callback(
+                                    move |_: PointerEventInfo| AppMsg::FlyoutToggleMute(id),
                                 ))
                                 .content(
-                                    Canvas::new()
-                                        .width(track_w)
-                                        .height(20.0)
-                                        .is_hit_test_visible(false)
-                                        .children((
-                                            Rectangle::new()
-                                                .width(left_w)
-                                                .height(4.0)
-                                                .radius_x(2.0)
-                                                .radius_y(2.0)
-                                                .fill(fill_col)
-                                                .canvas_left(0.0)
-                                                .canvas_top(8.0),
-                                            Rectangle::new()
-                                                .width(right_w)
-                                                .height(4.0)
-                                                .radius_x(2.0)
-                                                .radius_y(2.0)
-                                                .fill(track_col)
-                                                .canvas_left(left_w)
-                                                .canvas_top(8.0),
-                                            Border::new()
-                                                .width(12.0)
-                                                .height(12.0)
-                                                .corner_radius(6.0)
-                                                .background(if muted {
-                                                    Color {
-                                                        a: 180,
-                                                        r: 150,
-                                                        g: 154,
-                                                        b: 162,
-                                                    }
-                                                } else {
-                                                    accent
-                                                })
-                                                .border_brush(Color {
-                                                    a: 255,
-                                                    r: 240,
-                                                    g: 242,
-                                                    b: 246,
-                                                })
-                                                .border_thickness(1.5)
-                                                .canvas_left(thumb_x)
-                                                .canvas_top(4.0),
-                                        )),
+                                    FontIcon::new()
+                                        .glyph(if muted { "\u{E74F}" } else { "\u{E767}" })
+                                        .font_size(14.0)
+                                        .foreground(if muted { muted_fg } else { label_fg }),
                                 )
-                                .grid_column(1)
-                        },
-                        TextBlock::new()
-                            .text(pct_text)
-                            .font_size(11.5)
-                            .foreground(if muted { muted_fg } else { value_fg })
-                            .horizontal_alignment(HorizontalAlignment::Right)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(2),
-                        Border::new()
-                            .background(if muted {
-                                Color {
-                                    a: 42,
-                                    r: 236,
-                                    g: 83,
-                                    b: 86,
-                                }
-                            } else {
-                                Color {
-                                    a: 0,
-                                    r: 0,
-                                    g: 0,
-                                    b: 0,
-                                }
-                            })
-                            .corner_radius(6.0)
-                            .padding(4.0)
-                            .pointer_cursor(InputSystemCursorShape::Hand)
-                            .horizontal_alignment(HorizontalAlignment::Center)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .on_pointer_pressed(
-                                app_tx_mute.callback(move |_: PointerEventInfo| {
-                                    AppMsg::FlyoutToggleMute(id)
-                                }),
-                            )
-                            .content(
-                                FontIcon::new()
-                                    .glyph(if muted { "\u{E74F}" } else { "\u{E767}" })
-                                    .font_size(14.0)
-                                    .foreground(if muted { muted_fg } else { label_fg }),
-                            )
-                            .grid_column(3),
-                    ))
-                    .into()
-            })
-            .collect();
+                                .grid_column(3),
+                        ))
+                        .into()
+                })
+                .collect();
 
         let header = Grid::new()
             .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
