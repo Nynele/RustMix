@@ -35,6 +35,11 @@ enum WorkerCommand {
     SyncSessionNotifications(Sender<Result<(), AudioError>>),
     CheckRustMixDefaults(Sender<Result<DefaultEndpointStatus, AudioError>>),
     SetRustMixDefaults(Sender<Result<DefaultEndpointStatus, AudioError>>),
+    RouteAppToChannel {
+        pid: u32,
+        endpoint_name: String,
+        reply: Sender<Result<(), AudioError>>,
+    },
     Shutdown,
 }
 
@@ -115,6 +120,24 @@ impl WasapiThread {
                         WorkerCommand::SetRustMixDefaults(reply) => {
                             let _ = reply.send(backend.set_rustmix_defaults());
                         }
+                        WorkerCommand::RouteAppToChannel {
+                            pid,
+                            endpoint_name,
+                            reply,
+                        } => {
+                            let res = backend.list_devices().and_then(|devs| {
+                                let target = devs
+                                    .iter()
+                                    .find(|d| d.name.contains(&endpoint_name))
+                                    .ok_or_else(|| {
+                                        AudioError::NotFound(format!(
+                                            "endpoint '{endpoint_name}' not found"
+                                        ))
+                                    })?;
+                                crate::policy_config::set_app_render_endpoint(pid, &target.id)
+                            });
+                            let _ = reply.send(res);
+                        }
                         WorkerCommand::Shutdown => break,
                     }
                 }
@@ -184,6 +207,22 @@ impl WasapiThread {
     pub fn set_rustmix_defaults(&self) -> Result<DefaultEndpointStatus, AudioError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(WorkerCommand::SetRustMixDefaults(reply_tx))?;
+        reply_rx.recv().map_err(|_| worker_stopped())?
+    }
+
+    /// Routes a running app (`pid`) to the specified virtual render endpoint
+    /// (e.g. `"RustMix - Media"`) using Windows 11's `IAudioPolicyConfigFactory`.
+    pub fn route_app_to_channel(
+        &self,
+        pid: u32,
+        endpoint_name: &str,
+    ) -> Result<(), AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::RouteAppToChannel {
+            pid,
+            endpoint_name: endpoint_name.to_owned(),
+            reply: reply_tx,
+        })?;
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 

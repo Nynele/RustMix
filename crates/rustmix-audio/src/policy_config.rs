@@ -115,3 +115,91 @@ pub fn set_default_endpoint_all_roles(device_id: &str) -> Result<(), AudioError>
     }
     Ok(())
 }
+
+/// `IAudioPolicyConfigFactory` IID on Windows 11 21H2+ (`ab3d4648-e242-459f-b02f-541c70306324`).
+const IID_AUDIO_POLICY_CONFIG_FACTORY_WIN11: GUID =
+    GUID::from_u128(0xab3d_4648_e242_459f_b02f_541c70306324);
+
+/// `DEVINTERFACE_AUDIO_RENDER` (`{e6327cad-dcec-4949-ae8a-991e976a79d2}`).
+const DEVINTERFACE_AUDIO_RENDER: &str = "{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+
+/// Converts a raw MMDevAPI endpoint ID (`{0.0.0.00000000}.{guid}`) into the
+/// WinRT device interface string expected by `SetPersistedDefaultAudioEndpoint`.
+fn format_winrt_render_device_id(mmdev_id: &str) -> String {
+    if mmdev_id.starts_with(r"\\?\SWD#MMDEVAPI#") {
+        mmdev_id.to_owned()
+    } else {
+        format!(r"\\?\SWD#MMDEVAPI#{mmdev_id}#{DEVINTERFACE_AUDIO_RENDER}")
+    }
+}
+
+/// Routes a running process (`pid`) to a specific Windows render endpoint across
+/// all roles (`eConsole`, `eMultimedia`, `eCommunications`) via
+/// `Windows.Media.Internal.AudioPolicyConfig::SetPersistedDefaultAudioEndpoint`.
+pub fn set_app_render_endpoint(pid: u32, mmdev_device_id: &str) -> Result<(), AudioError> {
+    use windows::Win32::Media::Audio::{EDataFlow, eRender};
+    use windows::Win32::System::WinRT::RoGetActivationFactory;
+
+    if pid == 0 {
+        return Err(AudioError::Backend(
+            "cannot route system idle process (PID 0)".to_owned(),
+        ));
+    }
+    if mmdev_device_id.is_empty() {
+        return Err(AudioError::Backend(
+            "cannot route app to an empty device id".to_owned(),
+        ));
+    }
+
+    let class_id = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
+    let factory: IUnknown =
+        unsafe { RoGetActivationFactory(&class_id) }.map_err(|e| {
+            AudioError::Backend(format!(
+                "RoGetActivationFactory(AudioPolicyConfig) failed: {e}"
+            ))
+        })?;
+
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe { factory.query(&IID_AUDIO_POLICY_CONFIG_FACTORY_WIN11, &raw mut ptr) };
+    if hr.is_err() || ptr.is_null() {
+        return Err(AudioError::Backend(format!(
+            "IAudioPolicyConfigFactory (Win11) unavailable: {hr:?}"
+        )));
+    }
+
+    type SetPersistedFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        pid: u32,
+        flow: EDataFlow,
+        role: ERole,
+        device_id: *mut c_void,
+    ) -> HRESULT;
+
+    let vtbl_ptr = unsafe { *ptr.cast::<*const usize>() };
+    let set_persisted: SetPersistedFn = unsafe { std::mem::transmute(*vtbl_ptr.add(25)) };
+    let release: unsafe extern "system" fn(this: *mut c_void) -> u32 =
+        unsafe { std::mem::transmute(*vtbl_ptr.add(2)) };
+
+    let winrt_id = HSTRING::from(format_winrt_render_device_id(mmdev_device_id));
+    let raw_hstring: *mut c_void = unsafe { std::mem::transmute_copy(&winrt_id) };
+
+    let mut first_err = None;
+    for role in ALL_ROLES {
+        let res = unsafe { set_persisted(ptr, pid, eRender, role, raw_hstring) };
+        if res.is_err() && first_err.is_none() {
+            first_err = Some(AudioError::Backend(format!(
+                "SetPersistedDefaultAudioEndpoint(pid={pid}, role={}) failed: {res:?}",
+                role.0
+            )));
+        }
+    }
+
+    unsafe {
+        let _ = release(ptr);
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
