@@ -211,6 +211,30 @@ pub struct PcmFormat {
     pub channels: u16,
 }
 
+/// Live lock-free telemetry for a capture or render PCM stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StreamStats {
+    pub frames_processed: u64,
+    pub peak_level: f32,
+    pub underruns_or_drops: u64,
+}
+
+/// Returns `true` when an endpoint friendly name looks like a virtual audio
+/// device that must not be used as the bridge's physical render target.
+pub fn is_virtual_device_name(name: &str) -> bool {
+    const VIRTUAL_MARKERS: &[&str] = &[
+        "rustmix",
+        "steelseries sonar",
+        "vb-audio",
+        "voicemeeter",
+        "virtual audio",
+        "cable input",
+        "cable output",
+    ];
+    let lower = name.to_ascii_lowercase();
+    VIRTUAL_MARKERS.iter().any(|m| lower.contains(m))
+}
+
 /// Safe abstraction over the platform audio subsystem.
 pub trait AudioBackend {
     fn list_devices(&self) -> Result<Vec<AudioDevice>, AudioError>;
@@ -318,6 +342,14 @@ mod stub {
         }
 
         pub const fn drain_samples(&self, _out: &mut Vec<f32>) {}
+
+        pub const fn stats(&self) -> StreamStats {
+            StreamStats {
+                frames_processed: 0,
+                peak_level: 0.0,
+                underruns_or_drops: 0,
+            }
+        }
     }
 
     /// Stub render-to-physical-output stream on non-Windows platforms.
@@ -326,6 +358,10 @@ mod stub {
 
     impl AudioRenderStream {
         pub fn open(_device_id: Option<&str>) -> Result<Self, AudioError> {
+            Err(AudioError::Unimplemented)
+        }
+
+        pub fn open_physical(_preferred_device_id: Option<&str>) -> Result<Self, AudioError> {
             Err(AudioError::Unimplemented)
         }
 
@@ -343,6 +379,14 @@ mod stub {
         pub const fn push_samples(&self, _samples: &[f32]) -> Result<(), AudioError> {
             Err(AudioError::Unimplemented)
         }
+
+        pub const fn stats(&self) -> StreamStats {
+            StreamStats {
+                frames_processed: 0,
+                peak_level: 0.0,
+                underruns_or_drops: 0,
+            }
+        }
     }
 }
 
@@ -352,6 +396,21 @@ pub use stub::{AudioCaptureStream, AudioRenderStream, WasapiBackend};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_virtual_devices_to_avoid_render_loops() {
+        assert!(is_virtual_device_name("RustMix - Game"));
+        assert!(is_virtual_device_name(
+            "Gaming (SteelSeries Sonar Virtual Audio Device)"
+        ));
+        assert!(is_virtual_device_name(
+            "CABLE Input (VB-Audio Virtual Cable)"
+        ));
+        assert!(!is_virtual_device_name(
+            "Speakers (Realtek High Definition Audio)"
+        ));
+        assert!(!is_virtual_device_name("Headphones (USB Audio Device)"));
+    }
 
     #[test]
     fn emits_only_when_active_with_peak_above_threshold() {

@@ -203,6 +203,15 @@ impl WasapiThread {
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 
+    /// Opens a dedicated MTA shared-mode render stream guaranteed NOT to target
+    /// a `RustMix` / `SteelSeries Sonar` / virtual loopback endpoint.
+    pub fn open_physical_render_stream(
+        &self,
+        preferred_device_id: Option<&str>,
+    ) -> Result<AudioRenderStream, AudioError> {
+        AudioRenderStream::open_physical(preferred_device_id)
+    }
+
     /// Refreshes and registers per-session notifications on the MTA thread.
     /// Call after receiving [`SessionEvent::Created`] from [`AudioBackend::drain_events`].
     pub fn sync_session_notifications(&self) -> Result<(), AudioError> {
