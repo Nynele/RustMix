@@ -12,12 +12,20 @@ use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
 use crate::{
-    AudioBackend, AudioDevice, AudioError, AudioSession, AudioSnapshot, SessionEvent, WasapiBackend,
+    AudioBackend, AudioCaptureStream, AudioDevice, AudioError, AudioRenderStream, AudioSession,
+    AudioSnapshot, DefaultEndpointStatus, SessionEvent, WasapiBackend,
 };
 
 enum WorkerCommand {
     Snapshot(Sender<Result<AudioSnapshot, AudioError>>),
+    CheckRustMixDefaults(Sender<Result<DefaultEndpointStatus, AudioError>>),
+    SetRustMixDefaults(Sender<Result<DefaultEndpointStatus, AudioError>>),
+    SetDefaultEndpoint {
+        device_id: String,
+        reply: Sender<Result<(), AudioError>>,
+    },
     ListDevices(Sender<Result<Vec<AudioDevice>, AudioError>>),
+    ListCaptureDevices(Sender<Result<Vec<AudioDevice>, AudioError>>),
     ListSessions(Sender<Result<Vec<AudioSession>, AudioError>>),
     SetSessionVolume {
         session_id: String,
@@ -76,8 +84,20 @@ impl WasapiThread {
                             })();
                             let _ = reply.send(snapshot);
                         }
+                        WorkerCommand::CheckRustMixDefaults(reply) => {
+                            let _ = reply.send(check_defaults(&backend));
+                        }
+                        WorkerCommand::SetRustMixDefaults(reply) => {
+                            let _ = reply.send(set_defaults(&backend));
+                        }
+                        WorkerCommand::SetDefaultEndpoint { device_id, reply } => {
+                            let _ = reply.send(set_default_endpoint(&backend, &device_id));
+                        }
                         WorkerCommand::ListDevices(reply) => {
                             let _ = reply.send(backend.list_devices());
+                        }
+                        WorkerCommand::ListCaptureDevices(reply) => {
+                            let _ = reply.send(backend.list_capture_devices());
                         }
                         WorkerCommand::ListSessions(reply) => {
                             let _ = reply.send(backend.list_sessions());
@@ -136,6 +156,53 @@ impl WasapiThread {
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 
+    /// Opens a dedicated MTA shared-mode microphone capture stream yielding
+    /// interleaved `f32` PCM (`None` selects the default capture endpoint).
+    pub fn open_capture_stream(
+        &self,
+        device_id: Option<&str>,
+    ) -> Result<AudioCaptureStream, AudioError> {
+        AudioCaptureStream::open(device_id)
+    }
+
+    /// Opens a dedicated MTA shared-mode render stream writing interleaved `f32`
+    /// PCM to a physical playback endpoint (`None` selects the default render endpoint).
+    pub fn open_render_stream(
+        &self,
+        device_id: Option<&str>,
+    ) -> Result<AudioRenderStream, AudioError> {
+        AudioRenderStream::open(device_id)
+    }
+
+    /// Checks whether Windows default playback (`RustMix - Game`) and recording
+    /// (`RustMix - Mic`) endpoints are configured across `eConsole`, `eMultimedia`,
+    /// and `eCommunications`.
+    pub fn check_rustmix_defaults(&self) -> Result<DefaultEndpointStatus, AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::CheckRustMixDefaults(reply_tx))?;
+        reply_rx.recv().map_err(|_| worker_stopped())?
+    }
+
+    /// Sets `RustMix - Game` (playback) and `RustMix - Mic` (recording) as
+    /// Windows defaults across all three roles and verifies they actually switched.
+    /// Designed for the UI setup banner click.
+    pub fn set_rustmix_defaults(&self) -> Result<DefaultEndpointStatus, AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::SetRustMixDefaults(reply_tx))?;
+        reply_rx.recv().map_err(|_| worker_stopped())?
+    }
+
+    /// Sets a specific `device_id` as the Windows default endpoint across all
+    /// three roles (`eConsole`, `eMultimedia`, `eCommunications`).
+    pub fn set_default_endpoint(&self, device_id: &str) -> Result<(), AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::SetDefaultEndpoint {
+            device_id: device_id.to_owned(),
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| worker_stopped())?
+    }
+
     /// Refreshes and registers per-session notifications on the MTA thread.
     /// Call after receiving [`SessionEvent::Created`] from [`AudioBackend::drain_events`].
     pub fn sync_session_notifications(&self) -> Result<(), AudioError> {
@@ -153,6 +220,12 @@ impl AudioBackend for WasapiThread {
     fn list_devices(&self) -> Result<Vec<AudioDevice>, AudioError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(WorkerCommand::ListDevices(reply_tx))?;
+        reply_rx.recv().map_err(|_| worker_stopped())?
+    }
+
+    fn list_capture_devices(&self) -> Result<Vec<AudioDevice>, AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::ListCaptureDevices(reply_tx))?;
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 
@@ -211,5 +284,38 @@ fn sync_notifications(backend: &mut WasapiBackend) -> Result<(), AudioError> {
 
 #[cfg(not(windows))]
 const fn sync_notifications(_backend: &mut WasapiBackend) -> Result<(), AudioError> {
+    Err(AudioError::Unimplemented)
+}
+
+#[cfg(windows)]
+fn check_defaults(backend: &WasapiBackend) -> Result<DefaultEndpointStatus, AudioError> {
+    backend.check_rustmix_defaults()
+}
+
+#[cfg(not(windows))]
+const fn check_defaults(_backend: &WasapiBackend) -> Result<DefaultEndpointStatus, AudioError> {
+    Err(AudioError::Unimplemented)
+}
+
+#[cfg(windows)]
+fn set_defaults(backend: &WasapiBackend) -> Result<DefaultEndpointStatus, AudioError> {
+    backend.set_rustmix_defaults()
+}
+
+#[cfg(not(windows))]
+const fn set_defaults(_backend: &WasapiBackend) -> Result<DefaultEndpointStatus, AudioError> {
+    Err(AudioError::Unimplemented)
+}
+
+#[cfg(windows)]
+fn set_default_endpoint(backend: &WasapiBackend, device_id: &str) -> Result<(), AudioError> {
+    backend.set_default_endpoint(device_id)
+}
+
+#[cfg(not(windows))]
+const fn set_default_endpoint(
+    _backend: &WasapiBackend,
+    _device_id: &str,
+) -> Result<(), AudioError> {
     Err(AudioError::Unimplemented)
 }

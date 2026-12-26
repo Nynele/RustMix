@@ -73,6 +73,31 @@ pub enum SessionEvent {
     },
 }
 
+/// Display name prefix/substring for the virtual playback endpoint.
+pub const VIRTUAL_GAME_DEVICE_NAME: &str = "RustMix - Game";
+/// Display name prefix/substring for the virtual recording endpoint.
+pub const VIRTUAL_MIC_DEVICE_NAME: &str = "RustMix - Mic";
+
+/// Snapshot of whether Windows default playback/recording endpoints point to
+/// the `RustMix` virtual devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultEndpointStatus {
+    pub playback_default_id: Option<String>,
+    pub playback_default_name: Option<String>,
+    pub playback_is_rustmix_game: bool,
+    pub capture_default_id: Option<String>,
+    pub capture_default_name: Option<String>,
+    pub capture_is_rustmix_mic: bool,
+}
+
+impl DefaultEndpointStatus {
+    /// Returns `true` when both playback (`RustMix - Game`) and capture
+    /// (`RustMix - Mic`) default endpoints point to `RustMix`.
+    pub const fn all_configured(&self) -> bool {
+        self.playback_is_rustmix_game && self.capture_is_rustmix_mic
+    }
+}
+
 /// Combined snapshot of active endpoints and per-app sessions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AudioSnapshot {
@@ -80,9 +105,20 @@ pub struct AudioSnapshot {
     pub sessions: Vec<AudioSession>,
 }
 
+/// Interleaved `f32` PCM format shared by capture and render streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
 /// Safe abstraction over the platform audio subsystem.
 pub trait AudioBackend {
     fn list_devices(&self) -> Result<Vec<AudioDevice>, AudioError>;
+    /// Lists active capture (microphone) endpoints.
+    fn list_capture_devices(&self) -> Result<Vec<AudioDevice>, AudioError> {
+        Ok(Vec::new())
+    }
     fn list_sessions(&self) -> Result<Vec<AudioSession>, AudioError>;
     fn set_session_volume(&self, session_id: &str, volume: f32) -> Result<(), AudioError>;
     fn set_session_mute(&self, session_id: &str, muted: bool) -> Result<(), AudioError>;
@@ -116,7 +152,15 @@ impl AudioBackend for StubAudioBackend {
 
 #[cfg(windows)]
 #[allow(unsafe_code, clippy::ref_as_ptr, clippy::inline_always)]
+mod policy_config;
+#[cfg(windows)]
+#[allow(unsafe_code, clippy::ref_as_ptr, clippy::inline_always)]
+mod streams;
+#[cfg(windows)]
+#[allow(unsafe_code, clippy::ref_as_ptr, clippy::inline_always)]
 mod wasapi;
+#[cfg(windows)]
+pub use streams::{AudioCaptureStream, AudioRenderStream};
 #[cfg(windows)]
 pub use wasapi::WasapiBackend;
 
@@ -153,10 +197,58 @@ mod stub {
             Err(AudioError::Unimplemented)
         }
     }
+
+    /// Stub mic-capture stream on non-Windows platforms.
+    #[derive(Debug)]
+    pub struct AudioCaptureStream;
+
+    impl AudioCaptureStream {
+        pub fn open(_device_id: Option<&str>) -> Result<Self, AudioError> {
+            Err(AudioError::Unimplemented)
+        }
+
+        pub const fn format(&self) -> PcmFormat {
+            PcmFormat {
+                sample_rate: 0,
+                channels: 0,
+            }
+        }
+
+        pub const fn device_id(&self) -> &str {
+            ""
+        }
+
+        pub const fn drain_samples(&self, _out: &mut Vec<f32>) {}
+    }
+
+    /// Stub render-to-physical-output stream on non-Windows platforms.
+    #[derive(Debug)]
+    pub struct AudioRenderStream;
+
+    impl AudioRenderStream {
+        pub fn open(_device_id: Option<&str>) -> Result<Self, AudioError> {
+            Err(AudioError::Unimplemented)
+        }
+
+        pub const fn format(&self) -> PcmFormat {
+            PcmFormat {
+                sample_rate: 0,
+                channels: 0,
+            }
+        }
+
+        pub const fn device_id(&self) -> &str {
+            ""
+        }
+
+        pub const fn push_samples(&self, _samples: &[f32]) -> Result<(), AudioError> {
+            Err(AudioError::Unimplemented)
+        }
+    }
 }
 
 #[cfg(not(windows))]
-pub use stub::WasapiBackend;
+pub use stub::{AudioCaptureStream, AudioRenderStream, WasapiBackend};
 
 #[cfg(test)]
 mod tests {
