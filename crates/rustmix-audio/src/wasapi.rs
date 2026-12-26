@@ -29,7 +29,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR, Ref, implement};
 
-use crate::{AudioBackend, AudioDevice, AudioError, AudioSession, SessionEvent};
+use crate::policy_config::{ALL_ROLES, set_default_endpoint_all_roles};
+use crate::{
+    AudioBackend, AudioDevice, AudioError, AudioSession, DefaultEndpointStatus, SessionEvent,
+    VIRTUAL_GAME_DEVICE_NAME, VIRTUAL_MIC_DEVICE_NAME,
+};
 
 /// Maximum queued live session events before dropping excess notifications.
 const EVENT_QUEUE_CAPACITY: usize = 256;
@@ -190,6 +194,97 @@ impl WasapiBackend {
         // Initial scan registers notifications for already-active sessions across all endpoints.
         backend.sync_session_notifications()?;
         Ok(backend)
+    }
+
+    /// Checks whether Windows default playback (`RustMix - Game`) and recording
+    /// (`RustMix - Mic`) endpoints are configured across all roles.
+    pub fn check_rustmix_defaults(&self) -> Result<DefaultEndpointStatus, AudioError> {
+        let render_devices = list_endpoints(&self.enumerator, eRender, eMultimedia)?;
+        let capture_devices = list_endpoints(&self.enumerator, eCapture, eConsole)?;
+
+        let render_default = render_devices.iter().find(|d| d.is_default);
+        let capture_default = capture_devices.iter().find(|d| d.is_default);
+
+        let playback_is_rustmix_game =
+            self.all_roles_match_name(eRender, VIRTUAL_GAME_DEVICE_NAME)?;
+        let capture_is_rustmix_mic =
+            self.all_roles_match_name(eCapture, VIRTUAL_MIC_DEVICE_NAME)?;
+
+        Ok(DefaultEndpointStatus {
+            playback_default_id: render_default.map(|d| d.id.clone()),
+            playback_default_name: render_default.map(|d| d.name.clone()),
+            playback_is_rustmix_game,
+            capture_default_id: capture_default.map(|d| d.id.clone()),
+            capture_default_name: capture_default.map(|d| d.name.clone()),
+            capture_is_rustmix_mic,
+        })
+    }
+
+    /// Sets `device_id` as the Windows default endpoint for all three roles
+    /// (`eConsole`, `eMultimedia`, `eCommunications`).
+    pub fn set_default_endpoint(&self, device_id: &str) -> Result<(), AudioError> {
+        let _ = &self.enumerator;
+        set_default_endpoint_all_roles(device_id)
+    }
+
+    /// Finds `RustMix - Game` (playback) and `RustMix - Mic` (recording), sets
+    /// both as Windows defaults across `eConsole`, `eMultimedia`, and
+    /// `eCommunications`, and **verifies** that every role actually switched.
+    pub fn set_rustmix_defaults(&self) -> Result<DefaultEndpointStatus, AudioError> {
+        let render_devices = list_endpoints(&self.enumerator, eRender, eMultimedia)?;
+        let capture_devices = list_endpoints(&self.enumerator, eCapture, eConsole)?;
+
+        let game =
+            find_device_by_name(&render_devices, VIRTUAL_GAME_DEVICE_NAME).ok_or_else(|| {
+                AudioError::NotFound(format!(
+                    "virtual playback endpoint '{VIRTUAL_GAME_DEVICE_NAME}' not found"
+                ))
+            })?;
+        let mic =
+            find_device_by_name(&capture_devices, VIRTUAL_MIC_DEVICE_NAME).ok_or_else(|| {
+                AudioError::NotFound(format!(
+                    "virtual recording endpoint '{VIRTUAL_MIC_DEVICE_NAME}' not found"
+                ))
+            })?;
+
+        set_default_endpoint_all_roles(&game.id)?;
+        verify_default_all_roles(
+            &self.enumerator,
+            eRender,
+            &game.id,
+            VIRTUAL_GAME_DEVICE_NAME,
+        )?;
+
+        set_default_endpoint_all_roles(&mic.id)?;
+        verify_default_all_roles(&self.enumerator, eCapture, &mic.id, VIRTUAL_MIC_DEVICE_NAME)?;
+
+        self.check_rustmix_defaults()
+    }
+
+    fn all_roles_match_name(
+        &self,
+        flow: EDataFlow,
+        expected_name: &str,
+    ) -> Result<bool, AudioError> {
+        let endpoints = list_endpoints(&self.enumerator, flow, eMultimedia)?;
+        for role in ALL_ROLES {
+            let Ok(device) = (unsafe { self.enumerator.GetDefaultAudioEndpoint(flow, role) })
+            else {
+                return Ok(false);
+            };
+            let Ok(id_raw) = (unsafe { device.GetId() }) else {
+                return Ok(false);
+            };
+            let id = pwstr_to_string_and_free(id_raw);
+            let matches = endpoints
+                .iter()
+                .find(|d| d.id == id)
+                .is_some_and(|d| device_name_matches(&d.name, expected_name));
+            if !matches {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Scans active sessions across all active render endpoints and registers
@@ -545,6 +640,47 @@ fn list_endpoints(
     Ok(devices)
 }
 
+fn device_name_matches(actual: &str, expected: &str) -> bool {
+    actual
+        .to_ascii_lowercase()
+        .contains(&expected.to_ascii_lowercase())
+}
+
+fn find_device_by_name<'a>(devices: &'a [AudioDevice], expected: &str) -> Option<&'a AudioDevice> {
+    devices
+        .iter()
+        .find(|d| device_name_matches(&d.name, expected))
+}
+
+fn verify_default_all_roles(
+    enumerator: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    expected_id: &str,
+    label: &str,
+) -> Result<(), AudioError> {
+    for role in ALL_ROLES {
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) }.map_err(|e| {
+            AudioError::Backend(format!(
+                "failed to verify default endpoint for '{label}' (role={}): {e}",
+                role.0
+            ))
+        })?;
+        let actual_id = pwstr_to_string_and_free(unsafe { device.GetId() }.map_err(|e| {
+            AudioError::Backend(format!(
+                "failed to read verified default endpoint id for '{label}' (role={}): {e}",
+                role.0
+            ))
+        })?);
+        if actual_id != expected_id {
+            return Err(AudioError::Backend(format!(
+                "default endpoint for '{label}' (role={}) did not switch (expected '{expected_id}', got '{actual_id}')",
+                role.0
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn pwstr_to_string_and_free(ptr: PWSTR) -> String {
     if ptr.0.is_null() {
         return String::new();
@@ -677,6 +813,32 @@ mod tests {
     use super::*;
     use crate::WasapiThread;
     use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+    #[test]
+    fn matches_virtual_endpoint_names_case_insensitively() {
+        let devices = vec![
+            AudioDevice {
+                id: "1".to_owned(),
+                name: "Speakers (Realtek)".to_owned(),
+                is_default: true,
+            },
+            AudioDevice {
+                id: "2".to_owned(),
+                name: "rustmix - game (VB-Audio)".to_owned(),
+                is_default: false,
+            },
+        ];
+        let found = find_device_by_name(&devices, VIRTUAL_GAME_DEVICE_NAME);
+        assert_eq!(found.map(|d| d.id.as_str()), Some("2"));
+        assert!(find_device_by_name(&devices, VIRTUAL_MIC_DEVICE_NAME).is_none());
+
+        let status = DefaultEndpointStatus {
+            playback_is_rustmix_game: true,
+            capture_is_rustmix_mic: false,
+            ..DefaultEndpointStatus::default()
+        };
+        assert!(!status.all_configured());
+    }
 
     #[test]
     fn wasapi_thread_works_from_sta_thread() {

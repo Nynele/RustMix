@@ -61,6 +61,9 @@ This document summarizes the Windows audio session backend implemented in `crate
     - `sync_session_notifications(&self) -> Result<(), AudioError>` (call after receiving `SessionEvent::Created`)
     - `open_capture_stream(&self, device_id: Option<&str>) -> Result<AudioCaptureStream, AudioError>`
     - `open_render_stream(&self, device_id: Option<&str>) -> Result<AudioRenderStream, AudioError>`
+    - `check_rustmix_defaults(&self) -> Result<DefaultEndpointStatus, AudioError>` (verifies `eRender` → `RustMix - Game` and `eCapture` → `RustMix - Mic` across all 3 roles)
+    - `set_rustmix_defaults(&self) -> Result<DefaultEndpointStatus, AudioError>` (sets both via `IPolicyConfig::SetDefaultEndpoint` for `eConsole`, `eMultimedia`, `eCommunications` and verifies every role switched)
+    - `set_default_endpoint(&self, device_id: &str) -> Result<(), AudioError>`
   - All fallible operations surface `Result<_, AudioError>` directly to the caller so the UI can display accurate error states.
 - **Double-init guard:** `ComGuard` tracks active MTA acquisitions per thread via a `thread_local!` counter. `S_OK` and `S_FALSE` both increment the COM apartment refcount and are balanced by a matching `CoUninitialize()` on `Drop`, after every callback handle and COM interface has been released. If multiple `WasapiBackend` instances coexist on the same MTA thread, a warning is logged.
 
