@@ -9,6 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use rustmix_audio::{
     AudioBackend, AudioDevice, AudioSession, DefaultEndpointStatus, WasapiThread,
@@ -18,8 +19,9 @@ use rustmix_core::{
     Channel, ChannelEffects, ChannelId, ChannelKind, ChannelState, ChatMix, EqBand, FilterKind,
     ParametricEq, SpatialMode,
 };
+use rustmix_dsp::MicMeters;
 use rustmix_virtual::{RustMixChannel, VirtualAudioHost};
-use virtual_bridge::{DspHookControls, is_virtual_device, start_virtual_host};
+use virtual_bridge::{DspHookControls, is_virtual_device, start_virtual_host_with_prefs};
 use serde::{Deserialize, Serialize};
 use windows_reactor::{
     App, Border, Button, Canvas, Color, ComboBox, Component, ComponentContext, Ellipse, Grid,
@@ -169,9 +171,16 @@ impl WinUiConfig {
     }
 }
 
+const SESSION_HOLD_SECS: u64 = 3;
+const TICK_MS: u64 = 80;
+const SESSION_POLL_EVERY_TICKS: u64 = 5;
+
 #[derive(Clone, Debug)]
 enum Msg {
-    Navigate(Option<Rc<str>>),
+    Tick,
+    Navigate(Option<String>),
+    OpenChannel(ChannelId),
+    CycleAppChannel(String),
     RefreshAudio,
     AutoSetDefaults,
     ChannelVolume { id: ChannelId, value: f64 },
@@ -217,7 +226,11 @@ struct RustMixWinUi {
     capture_devices: Vec<AudioDevice>,
     selected_device_idx: HashMap<ChannelId, usize>,
     sessions: Vec<AudioSession>,
+    session_hold: HashMap<String, (AudioSession, Instant)>,
     assignments: HashMap<String, ChannelId>,
+    mic_waveform: Vec<f32>,
+    mic_meters: MicMeters,
+    tick_count: u64,
     chat_mix: ChatMix,
     defaults: DefaultEndpointStatus,
     banner_note: Option<String>,
@@ -236,7 +249,13 @@ impl RustMixWinUi {
             return;
         };
 
-        if let Ok(devices) = audio.list_devices() {
+        if let Ok(all_devices) = audio.list_devices() {
+            // Keep only real physical outputs in ComboBoxes so virtual RustMix devices
+            // never cause routing loops or bloated/glitchy flyout widths.
+            let devices: Vec<AudioDevice> = all_devices
+                .into_iter()
+                .filter(|d| !is_virtual_device(&d.name))
+                .collect();
             let preferred_idx = select_preferred_physical_index(&devices);
             for ch in &self.channels {
                 if ch.id == ChannelId::Mic {
@@ -253,7 +272,11 @@ impl RustMixWinUi {
             self.devices = devices;
         }
 
-        if let Ok(capture) = audio.list_capture_devices() {
+        if let Ok(all_capture) = audio.list_capture_devices() {
+            let capture: Vec<AudioDevice> = all_capture
+                .into_iter()
+                .filter(|d| !is_virtual_device(&d.name))
+                .collect();
             let preferred_mic = select_preferred_physical_mic_index(&capture);
             if let Some(saved_id) = self.config.selected_devices.get(&ChannelId::Mic)
                 && let Some(pos) = capture.iter().position(|d| &d.id == saved_id)
@@ -272,31 +295,56 @@ impl RustMixWinUi {
             }
         }
 
-        if let Ok(sessions) = audio.list_sessions() {
-            let mut active = Vec::new();
-            for s in sessions {
-                if s.pid == std::process::id()
-                    || is_system_session(s.pid, &s.app_path, &s.display_name)
-                {
-                    continue;
-                }
-                let app_key = clean_display_name(&s.display_name).to_ascii_lowercase();
-                self.assignments.entry(s.id.clone()).or_insert_with(|| {
-                    self.config
-                        .assignments
-                        .get(&app_key)
-                        .copied()
-                        .unwrap_or_else(|| classify_session(&s))
-                });
-                active.push(s);
+        self.refresh_sessions_only();
+    }
+
+    fn refresh_sessions_only(&mut self) {
+        let Some(audio) = self.audio.as_ref() else {
+            return;
+        };
+        let Ok(sessions) = audio.list_sessions() else {
+            return;
+        };
+        let now = Instant::now();
+        let hold = Duration::from_secs(SESSION_HOLD_SECS);
+        let my_pid = std::process::id();
+
+        for s in sessions {
+            if s.pid == my_pid || is_system_session(s.pid, &s.app_path, &s.display_name) {
+                continue;
             }
-            let count = active.len();
-            self.sessions = active;
-            self.status = format!(
-                "WASAPI live · {count} active session{}",
-                if count == 1 { "" } else { "s" }
-            );
+            let app_key = clean_display_name(&s.display_name).to_ascii_lowercase();
+            let assigned = self
+                .config
+                .assignments
+                .get(&app_key)
+                .copied()
+                .unwrap_or_else(|| classify_session(&s));
+            self.assignments.entry(s.id.clone()).or_insert(assigned);
+            self.session_hold.insert(s.id.clone(), (s, now));
         }
+
+        self.session_hold
+            .retain(|_, (_, last_seen)| now.duration_since(*last_seen) <= hold);
+
+        // Deduplicate by cleaned app name so e.g. Discord x3 renders as a single chip.
+        let mut by_app: HashMap<String, AudioSession> = HashMap::new();
+        for (s, _) in self.session_hold.values() {
+            let key = clean_display_name(&s.display_name).to_ascii_lowercase();
+            by_app.entry(key).or_insert_with(|| s.clone());
+        }
+        let mut active: Vec<AudioSession> = by_app.into_values().collect();
+        active.sort_by(|a, b| {
+            clean_display_name(&a.display_name)
+                .to_ascii_lowercase()
+                .cmp(&clean_display_name(&b.display_name).to_ascii_lowercase())
+        });
+        let count = active.len();
+        self.sessions = active;
+        self.status = format!(
+            "WASAPI live · {count} active app{}",
+            if count == 1 { "" } else { "s" }
+        );
     }
 
     fn apply_channel_audio(&mut self, id: ChannelId) {
@@ -627,11 +675,6 @@ impl RustMixWinUi {
                     } else {
                         playback_names.clone()
                     };
-                    let kind_label = match ch.kind {
-                        ChannelKind::Master => "MASTER",
-                        ChannelKind::Playback => "PLAYBACK",
-                        ChannelKind::Capture => "CAPTURE",
-                    };
                     let ch_dot_color = match ch_id {
                         ChannelId::Master => accent,
                         ChannelId::Game => Color { a: 255, r: 245, g: 148, b: 66 },
@@ -644,7 +687,16 @@ impl RustMixWinUi {
                     let apps: Vec<View> = self
                         .sessions
                         .iter()
-                        .filter(|s| self.assignments.get(&s.id) == Some(&ch_id))
+                        .filter(|s| {
+                            let app_key = clean_display_name(&s.display_name).to_ascii_lowercase();
+                            let assigned = self
+                                .config
+                                .assignments
+                                .get(&app_key)
+                                .copied()
+                                .or_else(|| self.assignments.get(&s.id).copied());
+                            assigned == Some(ch_id)
+                        })
                         .map(|s| {
                             let name = clean_display_name(&s.display_name);
                             let display = if name.is_empty() {
@@ -652,12 +704,11 @@ impl RustMixWinUi {
                             } else {
                                 name
                             };
-                            Border::new()
-                                .background(self.subtle_surface())
-                                .corner_radius(4.0)
-                                .padding(6.0)
+                            let app_key = display.to_ascii_lowercase();
+                            Button::new()
+                                .content(format!("{display} →"))
                                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                                .content(TextBlock::new().text(display).font_size(12.0))
+                                .on_click(ctx.message(Msg::CycleAppChannel(app_key)))
                                 .into()
                         })
                         .collect();
@@ -708,18 +759,11 @@ impl RustMixWinUi {
                                         .columns([GridLength::Star(1.0), GridLength::Auto])
                                         .grid_row(0)
                                         .children((
-                                            StackPanel::new()
-                                                .spacing(2.0)
-                                                .grid_column(0)
-                                                .children((
-                                                    TextBlock::new()
-                                                        .text(kind_label)
-                                                        .font_size(10.0)
-                                                        .foreground(ch_dot_color),
-                                                    TextBlock::new()
-                                                        .text(&ch.label)
-                                                        .font_size(16.0),
-                                                )),
+                                            Button::new()
+                                                .content(ch.label.as_str())
+                                                .horizontal_alignment(HorizontalAlignment::Left)
+                                                .on_click(ctx.message(Msg::OpenChannel(ch_id)))
+                                                .grid_column(0),
                                             Ellipse::new()
                                                 .width(8.0)
                                                 .height(8.0)
@@ -728,7 +772,7 @@ impl RustMixWinUi {
                                                 } else {
                                                     ch_dot_color
                                                 })
-                                                .vertical_alignment(VerticalAlignment::Top)
+                                                .vertical_alignment(VerticalAlignment::Center)
                                                 .grid_column(1),
                                         )),
                                     ComboBox::new()
@@ -749,7 +793,7 @@ impl RustMixWinUi {
                                         .orientation(Orientation::Vertical)
                                         .minimum(0.0)
                                         .maximum(100.0)
-                                        .height(220.0)
+                                        .height(260.0)
                                         .horizontal_alignment(HorizontalAlignment::Center)
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .value(f64::from(state.volume()) * 100.0)
@@ -796,12 +840,6 @@ impl RustMixWinUi {
                 })
                 .collect();
 
-        let (game_gain, chat_gain) = self.chat_mix.gains();
-        #[allow(clippy::cast_possible_truncation)]
-        let game_pct = (game_gain * 100.0).round() as i32;
-        #[allow(clippy::cast_possible_truncation)]
-        let chat_pct = (chat_gain * 100.0).round() as i32;
-
         let status_summary = format!("{} · {}", self.status, self.virtual_status);
 
         Border::new()
@@ -810,12 +848,7 @@ impl RustMixWinUi {
             .vertical_alignment(VerticalAlignment::Stretch)
             .content(
                 Grid::new()
-                    .rows([
-                        GridLength::Auto,
-                        GridLength::Auto,
-                        GridLength::Star(1.0),
-                        GridLength::Auto,
-                    ])
+                    .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0)])
                     .row_spacing(12.0)
                     .children((
                         Grid::new()
@@ -855,53 +888,6 @@ impl RustMixWinUi {
                             .vertical_alignment(VerticalAlignment::Stretch)
                             .grid_row(2)
                             .children(columns),
-                        self.settings_card(
-                            Grid::new()
-                                .columns([
-                                    GridLength::Auto,
-                                    GridLength::Auto,
-                                    GridLength::Star(1.0),
-                                    GridLength::Auto,
-                                    GridLength::Auto,
-                                ])
-                                .column_spacing(12.0)
-                                .children((
-                                    TextBlock::new()
-                                        .text("ChatMix")
-                                        .font_size(13.0)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .grid_column(0),
-                                    TextBlock::new()
-                                        .text("Game")
-                                        .font_size(12.0)
-                                        .foreground(Color { a: 255, r: 245, g: 148, b: 66 })
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .grid_column(1),
-                                    Slider::new()
-                                        .minimum(-1.0)
-                                        .maximum(1.0)
-                                        .step_frequency(0.01)
-                                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .value(f64::from(self.chat_mix.balance()))
-                                        .on_value_changed(ctx.callback(Msg::SetChatMix))
-                                        .grid_column(2),
-                                    TextBlock::new()
-                                        .text("Chat")
-                                        .font_size(12.0)
-                                        .foreground(Color { a: 255, r: 88, g: 166, b: 255 })
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .grid_column(3),
-                                    TextBlock::new()
-                                        .text(format!("Game {game_pct}% · Chat {chat_pct}%"))
-                                        .font_size(12.0)
-                                        .foreground(self.muted_text())
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .grid_column(4),
-                                ))
-                                .into(),
-                        )
-                        .grid_row(3),
                     )),
             )
             .into()
@@ -1154,7 +1140,7 @@ impl RustMixWinUi {
             .content(
                 Border::new()
                     .padding(24.0)
-                    .max_width(1160.0)
+                    .max_width(1020.0)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .content(
                         StackPanel::new()
@@ -1218,7 +1204,19 @@ impl RustMixWinUi {
                         .corner_radius(6.0)
                         .padding(12.0)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .content(draw_mic_waveform(mic.ai_nc_enabled, mic.ai_nc_strength, accent)),
+                        .content(draw_mic_waveform(
+                            &self.mic_waveform,
+                            self.mic_meters.output_peak_db,
+                            mic.ai_nc_enabled,
+                            accent,
+                        )),
+                    TextBlock::new()
+                        .text(format!(
+                            "Live input: {:+.1} dB RMS · Output peak: {:+.1} dB",
+                            self.mic_meters.input_rms_db, self.mic_meters.output_peak_db
+                        ))
+                        .font_size(12.0)
+                        .foreground(self.muted_text()),
                     Slider::new()
                         .header(format!("Strength: {:.0}%", mic.ai_nc_strength * 100.0))
                         .minimum(0.0)
@@ -1421,7 +1419,7 @@ impl Component for RustMixWinUi {
     type Input = ();
     type Message = Msg;
 
-    fn create(_input: &(), _context: &ComponentContext<Self>) -> Self {
+    fn create(_input: &(), context: &ComponentContext<Self>) -> Self {
         log_line("RustMix WinUI 3 starting");
         let channels = Channel::defaults();
         let states = channels.iter().map(|c| ChannelState::new(c.id)).collect();
@@ -1434,7 +1432,16 @@ impl Component for RustMixWinUi {
         let (virtual_host, dsp, virtual_status) = if let Some(ref thread) = audio {
             let render = thread.list_devices().unwrap_or_default();
             let capture = thread.list_capture_devices().unwrap_or_default();
-            match start_virtual_host(&render, &capture) {
+            let pref_out = config
+                .selected_devices
+                .get(&ChannelId::Master)
+                .or_else(|| config.selected_devices.get(&ChannelId::Game))
+                .map(String::as_str);
+            let pref_mic = config
+                .selected_devices
+                .get(&ChannelId::Mic)
+                .map(String::as_str);
+            match start_virtual_host_with_prefs(&render, &capture, pref_out, pref_mic) {
                 Ok((host, controls)) => {
                     let count = host.attached_ports().len();
                     let msg = format!("Virtual devices: {count}/5 attached");
@@ -1463,7 +1470,11 @@ impl Component for RustMixWinUi {
             capture_devices: Vec::new(),
             selected_device_idx: HashMap::new(),
             sessions: Vec::new(),
+            session_hold: HashMap::new(),
             assignments: HashMap::new(),
+            mic_waveform: vec![0.0; 64],
+            mic_meters: MicMeters::default(),
+            tick_count: 0,
             chat_mix: ChatMix::default(),
             defaults: DefaultEndpointStatus::default(),
             banner_note: None,
@@ -1472,16 +1483,78 @@ impl Component for RustMixWinUi {
         };
         app.sync_all_dsp();
         app.refresh_audio();
+        context.spawn_background(|token| {
+            std::thread::sleep(Duration::from_millis(TICK_MS));
+            let _ = token;
+            Msg::Tick
+        });
         app
     }
 
     #[allow(clippy::too_many_lines)]
-    fn update(&mut self, msg: Msg, _context: &ComponentContext<Self>) {
+    fn update(&mut self, msg: Msg, context: &ComponentContext<Self>) {
         let mut save_config = false;
         match msg {
+            Msg::Tick => {
+                self.tick_count = self.tick_count.wrapping_add(1);
+                if let Some(dsp) = self.dsp.as_ref()
+                    && self.page == Page::Channel(ChannelId::Mic)
+                {
+                    self.mic_waveform = dsp.snapshot_waveform();
+                    self.mic_meters = dsp.snapshot_mic_meters();
+                }
+                if self.tick_count.is_multiple_of(SESSION_POLL_EVERY_TICKS) {
+                    self.refresh_sessions_only();
+                }
+                context.spawn_background(|token| {
+                    std::thread::sleep(Duration::from_millis(TICK_MS));
+                    let _ = token;
+                    Msg::Tick
+                });
+            }
+            Msg::OpenChannel(id) => {
+                if id != ChannelId::Master {
+                    self.page = Page::Channel(id);
+                }
+            }
+            Msg::CycleAppChannel(app_key) => {
+                let order = [
+                    ChannelId::Game,
+                    ChannelId::Chat,
+                    ChannelId::Media,
+                    ChannelId::Aux,
+                ];
+                let current = self
+                    .config
+                    .assignments
+                    .get(&app_key)
+                    .copied()
+                    .or_else(|| {
+                        self.sessions
+                            .iter()
+                            .find(|s| {
+                                clean_display_name(&s.display_name).to_ascii_lowercase() == app_key
+                            })
+                            .and_then(|s| self.assignments.get(&s.id).copied())
+                    })
+                    .unwrap_or(ChannelId::Game);
+                let next_idx = order
+                    .iter()
+                    .position(|&c| c == current)
+                    .map_or(0, |i| (i + 1) % order.len());
+                let next = order[next_idx];
+                self.config.assignments.insert(app_key.clone(), next);
+                for s in &self.sessions {
+                    if clean_display_name(&s.display_name).to_ascii_lowercase() == app_key {
+                        self.assignments.insert(s.id.clone(), next);
+                    }
+                }
+                self.apply_channel_audio(next);
+                save_config = true;
+            }
             Msg::Navigate(tag) => {
                 if let Some(tag) = tag {
-                    self.page = match tag.as_ref() {
+                    self.page = match tag.as_str() {
                         "mixer" => Page::Mixer,
                         "game" => Page::Channel(ChannelId::Game),
                         "chat" => Page::Channel(ChannelId::Chat),
@@ -1697,7 +1770,9 @@ impl Component for RustMixWinUi {
             .is_settings_visible(false)
             .open_pane_length(220.0)
             .pane_title("RustMix")
-            .on_selected_tag_changed(ctx.callback(Msg::Navigate))
+            .on_selected_tag_changed(
+                ctx.callback(|tag: Option<Rc<str>>| Msg::Navigate(tag.map(|t| t.to_string()))),
+            )
             .menu_items((
                 self.nav_item("mixer", "Mixer", Symbol::Audio, Page::Mixer),
                 self.nav_item(
@@ -1816,8 +1891,8 @@ fn draw_logo_mark(accent: Color, size: f64) -> View {
 
 /// Large 5-band parametric EQ response graph on a `WinUI` 3 `Canvas`.
 fn draw_eq_bars(gains: &[f64; 5], enabled: bool, accent: Color) -> View {
-    let w = 780.0_f64;
-    let h = 168.0_f64;
+    let w = 620.0_f64;
+    let h = 160.0_f64;
     let mid_y = h * 0.5;
     let grid_line = Color {
         a: 38,
@@ -1914,42 +1989,44 @@ fn draw_eq_bars(gains: &[f64; 5], enabled: bool, accent: Color) -> View {
         .into()
 }
 
-/// Decorative voice waveform preview tinted by accent on the Mic page.
-fn draw_mic_waveform(enabled: bool, strength: f64, accent: Color) -> View {
-    let w = 780.0_f64;
-    let h = 68.0_f64;
+/// Live microphone waveform drawn from real `MicDspChain` peak ring samples.
+fn draw_mic_waveform(samples: &[f32], peak_db: f32, enabled: bool, accent: Color) -> View {
+    let w = 620.0_f64;
+    let h = 76.0_f64;
     let mid_y = h * 0.5;
-    let bars = 48_usize;
-    let color = if enabled {
+    let bars = samples.len().clamp(1, 64);
+    let active_color = if peak_db > -55.0 {
         accent
+    } else if enabled {
+        Color {
+            a: 150,
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+        }
     } else {
         Color {
-            a: 95,
+            a: 110,
             r: 140,
-            g: 144,
-            b: 155,
+            g: 146,
+            b: 160,
         }
     };
     let mut children: Vec<View> = Vec::with_capacity(bars);
     let step = w / bars as f64;
-    for i in 0..bars {
-        #[allow(clippy::cast_precision_loss)]
-        let t = i as f64 / bars as f64;
-        let env = (t * std::f64::consts::PI).sin();
-        let wave = (t * 22.0).sin().abs().mul_add(0.65, 0.35);
-        let gain = if enabled {
-            strength.mul_add(0.6, 0.4)
-        } else {
-            0.35
-        };
-        let bar_h = (env * wave * gain * h * 0.85).max(4.0);
+    let start = samples.len().saturating_sub(bars);
+    for (i, &sample) in samples[start..].iter().enumerate() {
+        let norm = f64::from(sample.abs()).clamp(0.0, 1.0);
+        // Gentle visual compression so speech shows clearly without clipping quiet levels.
+        let shaped = norm.sqrt();
+        let bar_h = (shaped * h * 0.90).max(4.0);
         children.push(
             Rectangle::new()
-                .width((step * 0.55).max(3.0))
+                .width((step * 0.56).max(3.0))
                 .height(bar_h)
                 .radius_x(2.0)
                 .radius_y(2.0)
-                .fill(color)
+                .fill(active_color)
                 .canvas_left((i as f64).mul_add(step, step * 0.22))
                 .canvas_top(bar_h.mul_add(-0.5, mid_y))
                 .into(),

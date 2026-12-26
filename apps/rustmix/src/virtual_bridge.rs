@@ -129,6 +129,7 @@ struct WasapiSinkAdapter {
     target: Arc<Mutex<Option<(String, String)>>>,
     resample_buf: Vec<f32>,
     phase: f64,
+    last_retry: std::time::Instant,
 }
 
 impl WasapiSinkAdapter {
@@ -144,6 +145,14 @@ impl WasapiSinkAdapter {
         if id == self.active_id && self.stream.is_some() {
             return;
         }
+        // Avoid hammering WASAPI every 2ms if an endpoint is temporarily unavailable at cold start.
+        if self.stream.is_none()
+            && id == self.active_id
+            && self.last_retry.elapsed() < std::time::Duration::from_millis(800)
+        {
+            return;
+        }
+        self.last_retry = std::time::Instant::now();
         match AudioRenderStream::open(Some(&id)) {
             Ok(stream) => {
                 let fmt = stream.format();
@@ -157,6 +166,8 @@ impl WasapiSinkAdapter {
                 self.stream = Some(stream);
             }
             Err(err) => {
+                self.active_id = id;
+                self.active_name = name.clone();
                 eprintln!("[RustMix] failed to open render \"{name}\": {err}");
             }
         }
@@ -466,10 +477,22 @@ pub fn start_virtual_host(
     render_devices: &[AudioDevice],
     capture_devices: &[AudioDevice],
 ) -> Result<(VirtualAudioHost, DspHookControls), String> {
+    start_virtual_host_with_prefs(render_devices, capture_devices, None, None)
+}
+
+/// Start [`VirtualAudioHost`] honoring persisted physical endpoint IDs so cold
+/// starts render to the user's chosen output immediately without toggling devices.
+#[allow(clippy::too_many_lines)]
+pub fn start_virtual_host_with_prefs(
+    render_devices: &[AudioDevice],
+    capture_devices: &[AudioDevice],
+    preferred_out_id: Option<&str>,
+    preferred_mic_id: Option<&str>,
+) -> Result<(VirtualAudioHost, DspHookControls), String> {
     let dsp_controls = DspHookControls::default();
 
-    let picked_out = pick_physical_output(render_devices, None);
-    let picked_mic = pick_physical_mic(capture_devices, None);
+    let picked_out = pick_physical_output(render_devices, preferred_out_id);
+    let picked_mic = pick_physical_mic(capture_devices, preferred_mic_id);
 
     let sink: Option<Box<dyn PcmSink>> = if let Some((id, name)) = picked_out {
         *dsp_controls
@@ -493,6 +516,7 @@ pub fn start_virtual_host(
             target: Arc::clone(&dsp_controls.target_output),
             resample_buf: Vec::with_capacity(2048),
             phase: 0.0,
+            last_retry: std::time::Instant::now(),
         }))
     } else {
         eprintln!("[RustMix] no physical playback endpoint found!");
