@@ -21,8 +21,8 @@ use rustmix_core::{
 };
 use rustmix_dsp::MicMeters;
 use rustmix_virtual::{RustMixChannel, VirtualAudioHost};
-use virtual_bridge::{DspHookControls, is_virtual_device, start_virtual_host_with_prefs};
 use serde::{Deserialize, Serialize};
+use virtual_bridge::{DspHookControls, is_virtual_device, start_virtual_host_with_prefs};
 use windows_reactor::{
     App, Border, Button, Canvas, Color, ComboBox, Component, ComponentContext, Ellipse, Grid,
     GridLength, HorizontalAlignment, NavigationView, NavigationViewBackButtonVisible,
@@ -55,6 +55,10 @@ fn log_line(msg: &str) {
         let _ = writeln!(file, "{msg}");
     }
 }
+
+const CHANNEL_PAGE_MAX_WIDTH: f64 = 1020.0;
+const CHANNEL_PAGE_PADDING: f64 = 24.0;
+const CHANNEL_PAGE_SPACING: f64 = 16.0;
 
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -206,14 +210,24 @@ enum Msg {
     EndDrag(Option<ChannelId>),
     RefreshAudio,
     AutoSetDefaults,
-    ChannelVolume { id: ChannelId, value: f64 },
+    ChannelVolume {
+        id: ChannelId,
+        value: f64,
+    },
     ToggleMute(ChannelId),
     SetChatMix(f64),
     ToggleDarkMode(bool),
     SetAccent([u8; 3]),
-    SelectDevice { id: ChannelId, index: usize },
+    SelectDevice {
+        id: ChannelId,
+        index: usize,
+    },
     ToggleEq(ChannelId, bool),
-    SetEqBand { id: ChannelId, band: usize, db: f64 },
+    SetEqBand {
+        id: ChannelId,
+        band: usize,
+        db: f64,
+    },
     ResetEq(ChannelId),
     ToggleSpatial(ChannelId, bool),
     SetSpatialHeadphones(ChannelId, bool),
@@ -251,6 +265,7 @@ struct RustMixWinUi {
     sessions: Vec<AudioSession>,
     session_hold: HashMap<String, (AudioSession, Instant)>,
     assignments: HashMap<String, ChannelId>,
+    routed_pids: HashMap<u32, ChannelId>,
     mic_waveform: Vec<f32>,
     mic_meters: MicMeters,
     tick_count: u64,
@@ -307,7 +322,9 @@ impl RustMixWinUi {
             {
                 self.selected_device_idx.insert(ChannelId::Mic, pos);
             } else if let Some(idx) = preferred_mic {
-                self.selected_device_idx.entry(ChannelId::Mic).or_insert(idx);
+                self.selected_device_idx
+                    .entry(ChannelId::Mic)
+                    .or_insert(idx);
             }
             self.capture_devices = capture;
         }
@@ -346,8 +363,24 @@ impl RustMixWinUi {
                 .copied()
                 .unwrap_or_else(|| classify_session(&s));
             let is_new = !self.session_hold.contains_key(&s.id);
+            let pid = s.pid;
             self.assignments.entry(s.id.clone()).or_insert(assigned);
             self.session_hold.insert(s.id.clone(), (s, now));
+            if self.routed_pids.get(&pid).copied() != Some(assigned)
+                && let Some(ep) = virtual_endpoint_name(assigned)
+            {
+                match audio.route_app_to_channel(pid, ep) {
+                    Ok(()) => {
+                        self.routed_pids.insert(pid, assigned);
+                        log_line(&format!("Routed app=\"{app_key}\" pid={pid} -> \"{ep}\" ok"));
+                    }
+                    Err(err) => {
+                        log_line(&format!(
+                            "Failed routing app=\"{app_key}\" pid={pid} -> \"{ep}\": {err}"
+                        ));
+                    }
+                }
+            }
             if is_new && !newly_added_channels.contains(&assigned) {
                 newly_added_channels.push(assigned);
             }
@@ -518,7 +551,8 @@ impl RustMixWinUi {
             {
                 fx.spatial
                     .set_tuning(page.spatial_immersion.mul_add(2.0, -1.0) as f32);
-                fx.spatial.set_distance((page.spatial_distance / 100.0) as f32);
+                fx.spatial
+                    .set_distance((page.spatial_distance / 100.0) as f32);
                 fx.volume_boost.enabled = page.boost_db > 0.05;
                 fx.volume_boost.set_gain_db(page.boost_db as f32);
                 fx.smart_volume.enabled = page.smart_vol_enabled;
@@ -769,245 +803,268 @@ impl RustMixWinUi {
         let accent = self.accent_color();
         let col_count = self.channels.len().max(1);
 
-        let columns: Vec<View> =
-            self.channels
-                .iter()
-                .enumerate()
-                .map(|(idx, ch)| {
-                    let state = &self.states[idx];
-                    let ch_id = ch.id;
-                    let selected = self.selected_device_idx.get(&ch_id).copied();
-                    let names = if ch.kind == ChannelKind::Capture {
-                        capture_names.clone()
-                    } else {
-                        playback_names.clone()
-                    };
-                    let ch_dot_color = match ch_id {
-                        ChannelId::Master => accent,
-                        ChannelId::Game => Color { a: 255, r: 245, g: 148, b: 66 },
-                        ChannelId::Chat => Color { a: 255, r: 88, g: 166, b: 255 },
-                        ChannelId::Media => Color { a: 255, r: 72, g: 199, b: 142 },
-                        ChannelId::Aux => Color { a: 255, r: 171, g: 125, b: 248 },
-                        ChannelId::Mic => Color { a: 255, r: 64, g: 201, b: 198 },
-                    };
+        let columns: Vec<View> = self
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(idx, ch)| {
+                let state = &self.states[idx];
+                let ch_id = ch.id;
+                let selected = self.selected_device_idx.get(&ch_id).copied();
+                let names = if ch.kind == ChannelKind::Capture {
+                    capture_names.clone()
+                } else {
+                    playback_names.clone()
+                };
+                let ch_dot_color = match ch_id {
+                    ChannelId::Master => accent,
+                    ChannelId::Game => Color {
+                        a: 255,
+                        r: 245,
+                        g: 148,
+                        b: 66,
+                    },
+                    ChannelId::Chat => Color {
+                        a: 255,
+                        r: 88,
+                        g: 166,
+                        b: 255,
+                    },
+                    ChannelId::Media => Color {
+                        a: 255,
+                        r: 72,
+                        g: 199,
+                        b: 142,
+                    },
+                    ChannelId::Aux => Color {
+                        a: 255,
+                        r: 171,
+                        g: 125,
+                        b: 248,
+                    },
+                    ChannelId::Mic => Color {
+                        a: 255,
+                        r: 64,
+                        g: 201,
+                        b: 198,
+                    },
+                };
 
-                    let apps: Vec<View> = self
-                        .sessions
-                        .iter()
-                        .filter(|s| {
-                            let app_key = clean_display_name(&s.display_name).to_ascii_lowercase();
-                            let assigned = self
-                                .config
-                                .assignments
-                                .get(&app_key)
-                                .copied()
-                                .or_else(|| self.assignments.get(&s.id).copied());
-                            assigned == Some(ch_id)
-                        })
-                        .map(|s| {
-                            let name = clean_display_name(&s.display_name);
-                            let display = if name.is_empty() {
-                                format!("PID {}", s.pid)
-                            } else {
-                                name
-                            };
-                            let app_key = display.to_ascii_lowercase();
-                            let is_dragged_source = self
-                                .drag
-                                .as_ref()
-                                .is_some_and(|d| d.app_key == app_key);
-                            let label_clone = display.clone();
-                            Border::new()
-                                .background(if is_dragged_source {
-                                    self.subtle_surface()
-                                } else {
-                                    self.card_bg()
-                                })
-                                .border_brush(if is_dragged_source {
-                                    accent
-                                } else {
-                                    self.card_border()
-                                })
-                                .border_thickness(1.0)
-                                .corner_radius(6.0)
-                                .padding(8.0)
-                                .opacity(if is_dragged_source { 0.45 } else { 1.0 })
-                                .horizontal_alignment(HorizontalAlignment::Stretch)
-                                .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
-                                    Msg::StartDrag {
-                                        app_key: app_key.clone(),
-                                        label: label_clone.clone(),
-                                        source: ch_id,
-                                        x: ev.window_x,
-                                        y: ev.window_y,
-                                    }
-                                }))
-                                .content(
-                                    TextBlock::new()
-                                        .text(display)
-                                        .font_size(12.0)
-                                        .horizontal_alignment(HorizontalAlignment::Center),
-                                )
-                                .into()
-                        })
-                        .collect();
-
-                    let apps_content: View = if apps.is_empty() {
-                        let empty = match ch.kind {
-                            ChannelKind::Master => "Master output bus",
-                            ChannelKind::Playback => "No active apps",
-                            ChannelKind::Capture => "No capture input",
-                        };
-                        TextBlock::new()
-                            .text(empty)
-                            .font_size(12.0)
-                            .foreground(self.muted_text())
-                            .horizontal_alignment(HorizontalAlignment::Center)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .into()
-                    } else {
-                        StackPanel::new().spacing(4.0).children(apps).into()
-                    };
-
-                    #[allow(clippy::cast_possible_truncation)]
-                    let pct = (state.volume() * 100.0).round() as i32;
-
-                    let is_drop_target = self.drag.as_ref().is_some_and(|d| {
-                        d.target == ch_id
-                            && matches!(
-                                ch_id,
-                                ChannelId::Game
-                                    | ChannelId::Chat
-                                    | ChannelId::Media
-                                    | ChannelId::Aux
-                            )
-                    });
-                    let drop_zone_enabled = matches!(
-                        ch_id,
-                        ChannelId::Game | ChannelId::Chat | ChannelId::Media | ChannelId::Aux
-                    );
-
-                    Border::new()
-                        .background(self.card_bg())
-                        .border_brush(if is_drop_target {
-                            accent
+                let apps: Vec<View> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| {
+                        let app_key = clean_display_name(&s.display_name).to_ascii_lowercase();
+                        let assigned = self
+                            .config
+                            .assignments
+                            .get(&app_key)
+                            .copied()
+                            .or_else(|| self.assignments.get(&s.id).copied());
+                        assigned == Some(ch_id)
+                    })
+                    .map(|s| {
+                        let name = clean_display_name(&s.display_name);
+                        let display = if name.is_empty() {
+                            format!("PID {}", s.pid)
                         } else {
-                            self.card_border()
-                        })
-                        .border_thickness(if is_drop_target { 2.0 } else { 1.0 })
-                        .corner_radius(8.0)
-                        .padding(12.0)
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .vertical_alignment(VerticalAlignment::Stretch)
-                        .grid_column(i32::try_from(idx).unwrap_or(0))
-                        .on_pointer_entered(ctx.callback(move |_ev: PointerEventInfo| {
-                            if drop_zone_enabled {
-                                Msg::HoverDragColumn(ch_id)
+                            name
+                        };
+                        let app_key = display.to_ascii_lowercase();
+                        let is_dragged_source =
+                            self.drag.as_ref().is_some_and(|d| d.app_key == app_key);
+                        let label_clone = display.clone();
+                        Border::new()
+                            .background(if is_dragged_source {
+                                self.subtle_surface()
                             } else {
-                                Msg::Noop
-                            }
-                        }))
-                        .on_pointer_released(ctx.callback(move |_ev: PointerEventInfo| {
-                            Msg::EndDrag(drop_zone_enabled.then_some(ch_id))
-                        }))
-                        .content(
-                            Grid::new()
-                                .rows([
-                                    GridLength::Auto,
-                                    GridLength::Auto,
-                                    GridLength::Star(1.0),
-                                    GridLength::Auto,
-                                    GridLength::Auto,
-                                    GridLength::Auto,
-                                    GridLength::Pixel(104.0),
-                                ])
-                                .row_spacing(8.0)
-                                .children((
-                                    Grid::new()
-                                        .columns([GridLength::Star(1.0), GridLength::Auto])
-                                        .grid_row(0)
-                                        .children((
-                                            Button::new()
-                                                .content(ch.label.as_str())
-                                                .horizontal_alignment(HorizontalAlignment::Left)
-                                                .on_click(ctx.message(Msg::OpenChannel(ch_id)))
-                                                .grid_column(0),
-                                            Ellipse::new()
-                                                .width(8.0)
-                                                .height(8.0)
-                                                .fill(if state.muted {
-                                                    Color { a: 255, r: 236, g: 83, b: 86 }
-                                                } else {
-                                                    ch_dot_color
-                                                })
-                                                .vertical_alignment(VerticalAlignment::Center)
-                                                .grid_column(1),
-                                        )),
-                                    ComboBox::new()
-                                        .header("Device")
-                                        .placeholder_text("Select device")
-                                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                                        .items_source(names)
-                                        .selected_index(selected)
-                                        .grid_row(1)
-                                        .on_selection_changed(ctx.callback(
-                                            move |i: Option<usize>| {
-                                                i.map_or(Msg::Noop, |index| Msg::SelectDevice {
-                                                    id: ch_id,
-                                                    index,
-                                                })
-                                            },
-                                        )),
-                                    Slider::new()
-                                        .orientation(Orientation::Vertical)
-                                        .minimum(0.0)
-                                        .maximum(100.0)
-                                        .height(260.0)
-                                        .horizontal_alignment(HorizontalAlignment::Center)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .value(f64::from(state.volume()) * 100.0)
-                                        .grid_row(2)
-                                        .on_value_changed(ctx.callback(move |value| {
-                                            Msg::ChannelVolume { id: ch_id, value }
-                                        })),
-                                    Grid::new()
-                                        .columns([GridLength::Star(1.0), GridLength::Auto])
-                                        .column_spacing(8.0)
-                                        .grid_row(3)
-                                        .children((
-                                            TextBlock::new()
-                                                .text(format!("{pct}%"))
-                                                .font_size(15.0)
-                                                .vertical_alignment(VerticalAlignment::Center)
-                                                .grid_column(0),
-                                            Button::new()
-                                                .content(if state.muted { "Muted" } else { "Mute" })
-                                                .on_click(ctx.message(Msg::ToggleMute(ch_id)))
-                                                .grid_column(1),
-                                        )),
-                                    Rectangle::new()
-                                        .height(1.0)
-                                        .fill(self.card_border())
-                                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                                        .grid_row(4),
-                                    TextBlock::new()
-                                        .text("Assigned apps")
-                                        .font_size(11.0)
-                                        .foreground(self.muted_text())
-                                        .grid_row(5),
-                                    Border::new()
-                                        .background(self.subtle_surface())
-                                        .corner_radius(6.0)
-                                        .padding(6.0)
-                                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                                        .vertical_alignment(VerticalAlignment::Stretch)
-                                        .grid_row(6)
-                                        .content(apps_content),
-                                )),
-                        )
+                                self.card_bg()
+                            })
+                            .border_brush(if is_dragged_source {
+                                accent
+                            } else {
+                                self.card_border()
+                            })
+                            .border_thickness(1.0)
+                            .corner_radius(6.0)
+                            .padding(8.0)
+                            .opacity(if is_dragged_source { 0.45 } else { 1.0 })
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
+                                Msg::StartDrag {
+                                    app_key: app_key.clone(),
+                                    label: label_clone.clone(),
+                                    source: ch_id,
+                                    x: ev.window_x,
+                                    y: ev.window_y,
+                                }
+                            }))
+                            .content(
+                                TextBlock::new()
+                                    .text(display)
+                                    .font_size(12.0)
+                                    .horizontal_alignment(HorizontalAlignment::Center),
+                            )
+                            .into()
+                    })
+                    .collect();
+
+                let apps_content: View = if apps.is_empty() {
+                    let empty = match ch.kind {
+                        ChannelKind::Master => "Master output bus",
+                        ChannelKind::Playback => "No active apps",
+                        ChannelKind::Capture => "No capture input",
+                    };
+                    TextBlock::new()
+                        .text(empty)
+                        .font_size(12.0)
+                        .foreground(self.muted_text())
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center)
                         .into()
-                })
-                .collect();
+                } else {
+                    StackPanel::new().spacing(4.0).children(apps).into()
+                };
+
+                #[allow(clippy::cast_possible_truncation)]
+                let pct = (state.volume() * 100.0).round() as i32;
+
+                let is_drop_target = self.drag.as_ref().is_some_and(|d| {
+                    d.target == ch_id
+                        && matches!(
+                            ch_id,
+                            ChannelId::Game | ChannelId::Chat | ChannelId::Media | ChannelId::Aux
+                        )
+                });
+                let drop_zone_enabled = matches!(
+                    ch_id,
+                    ChannelId::Game | ChannelId::Chat | ChannelId::Media | ChannelId::Aux
+                );
+
+                Border::new()
+                    .background(self.card_bg())
+                    .border_brush(if is_drop_target {
+                        accent
+                    } else {
+                        self.card_border()
+                    })
+                    .border_thickness(if is_drop_target { 2.0 } else { 1.0 })
+                    .corner_radius(8.0)
+                    .padding(12.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .grid_column(i32::try_from(idx).unwrap_or(0))
+                    .on_pointer_entered(ctx.callback(move |_ev: PointerEventInfo| {
+                        if drop_zone_enabled {
+                            Msg::HoverDragColumn(ch_id)
+                        } else {
+                            Msg::Noop
+                        }
+                    }))
+                    .on_pointer_released(ctx.callback(move |_ev: PointerEventInfo| {
+                        Msg::EndDrag(drop_zone_enabled.then_some(ch_id))
+                    }))
+                    .content(
+                        Grid::new()
+                            .rows([
+                                GridLength::Auto,
+                                GridLength::Auto,
+                                GridLength::Star(1.0),
+                                GridLength::Auto,
+                                GridLength::Auto,
+                                GridLength::Auto,
+                                GridLength::Pixel(104.0),
+                            ])
+                            .row_spacing(8.0)
+                            .children((
+                                Grid::new()
+                                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                                    .grid_row(0)
+                                    .children((
+                                        Button::new()
+                                            .content(ch.label.as_str())
+                                            .horizontal_alignment(HorizontalAlignment::Left)
+                                            .on_click(ctx.message(Msg::OpenChannel(ch_id)))
+                                            .grid_column(0),
+                                        Ellipse::new()
+                                            .width(8.0)
+                                            .height(8.0)
+                                            .fill(if state.muted {
+                                                Color {
+                                                    a: 255,
+                                                    r: 236,
+                                                    g: 83,
+                                                    b: 86,
+                                                }
+                                            } else {
+                                                ch_dot_color
+                                            })
+                                            .vertical_alignment(VerticalAlignment::Center)
+                                            .grid_column(1),
+                                    )),
+                                ComboBox::new()
+                                    .header("Device")
+                                    .placeholder_text("Select device")
+                                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                                    .items_source(names)
+                                    .selected_index(selected)
+                                    .grid_row(1)
+                                    .on_selection_changed(ctx.callback(move |i: Option<usize>| {
+                                        i.map_or(Msg::Noop, |index| Msg::SelectDevice {
+                                            id: ch_id,
+                                            index,
+                                        })
+                                    })),
+                                Slider::new()
+                                    .orientation(Orientation::Vertical)
+                                    .minimum(0.0)
+                                    .maximum(100.0)
+                                    .height(260.0)
+                                    .horizontal_alignment(HorizontalAlignment::Center)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .value(f64::from(state.volume()) * 100.0)
+                                    .grid_row(2)
+                                    .on_value_changed(ctx.callback(move |value| {
+                                        Msg::ChannelVolume { id: ch_id, value }
+                                    })),
+                                Grid::new()
+                                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                                    .column_spacing(8.0)
+                                    .grid_row(3)
+                                    .children((
+                                        TextBlock::new()
+                                            .text(format!("{pct}%"))
+                                            .font_size(15.0)
+                                            .vertical_alignment(VerticalAlignment::Center)
+                                            .grid_column(0),
+                                        Button::new()
+                                            .content(if state.muted { "Muted" } else { "Mute" })
+                                            .on_click(ctx.message(Msg::ToggleMute(ch_id)))
+                                            .grid_column(1),
+                                    )),
+                                Rectangle::new()
+                                    .height(1.0)
+                                    .fill(self.card_border())
+                                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                                    .grid_row(4),
+                                TextBlock::new()
+                                    .text("Assigned apps")
+                                    .font_size(11.0)
+                                    .foreground(self.muted_text())
+                                    .grid_row(5),
+                                Border::new()
+                                    .background(self.subtle_surface())
+                                    .corner_radius(6.0)
+                                    .padding(6.0)
+                                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                                    .vertical_alignment(VerticalAlignment::Stretch)
+                                    .grid_row(6)
+                                    .content(apps_content),
+                            )),
+                    )
+                    .into()
+            })
+            .collect();
 
         let status_summary = format!("{} · {}", self.status, self.virtual_status);
 
@@ -1162,16 +1219,13 @@ impl RustMixWinUi {
                         .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto])
                         .column_spacing(12.0)
                         .children((
-                            StackPanel::new()
-                                .spacing(2.0)
-                                .grid_column(0)
-                                .children((
-                                    TextBlock::new().text("Parametric EQ").font_size(16.0),
-                                    TextBlock::new()
-                                        .text("5-band live equalizer routed to this channel")
-                                        .font_size(12.0)
-                                        .foreground(self.muted_text()),
-                                )),
+                            StackPanel::new().spacing(2.0).grid_column(0).children((
+                                TextBlock::new().text("Parametric EQ").font_size(16.0),
+                                TextBlock::new()
+                                    .text("5-band live equalizer routed to this channel")
+                                    .font_size(12.0)
+                                    .foreground(self.muted_text()),
+                            )),
                             ToggleSwitch::new()
                                 .on_content("On")
                                 .off_content("Off")
@@ -1208,16 +1262,13 @@ impl RustMixWinUi {
                     Grid::new()
                         .columns([GridLength::Star(1.0), GridLength::Auto])
                         .children((
-                            StackPanel::new()
-                                .spacing(2.0)
-                                .grid_column(0)
-                                .children((
-                                    TextBlock::new().text("Spatial audio").font_size(16.0),
-                                    TextBlock::new()
-                                        .text("Tune directionality and perceived soundstage")
-                                        .font_size(12.0)
-                                        .foreground(self.muted_text()),
-                                )),
+                            StackPanel::new().spacing(2.0).grid_column(0).children((
+                                TextBlock::new().text("Spatial audio").font_size(16.0),
+                                TextBlock::new()
+                                    .text("Tune directionality and perceived soundstage")
+                                    .font_size(12.0)
+                                    .foreground(self.muted_text()),
+                            )),
                             ToggleSwitch::new()
                                 .on_content("On")
                                 .off_content("Off")
@@ -1252,9 +1303,9 @@ impl RustMixWinUi {
                                         .on_content("Headphones")
                                         .off_content("Speakers")
                                         .is_on(page.spatial_headphones)
-                                        .on_toggled(ctx.callback(move |v| {
-                                            Msg::SetSpatialHeadphones(id, v)
-                                        })),
+                                        .on_toggled(
+                                            ctx.callback(move |v| Msg::SetSpatialHeadphones(id, v)),
+                                        ),
                                     Slider::new()
                                         .header("Performance ↔ Immersion")
                                         .minimum(0.0)
@@ -1262,18 +1313,18 @@ impl RustMixWinUi {
                                         .step_frequency(0.01)
                                         .horizontal_alignment(HorizontalAlignment::Stretch)
                                         .value(page.spatial_immersion)
-                                        .on_value_changed(ctx.callback(move |v| {
-                                            Msg::SetSpatialImmersion(id, v)
-                                        })),
+                                        .on_value_changed(
+                                            ctx.callback(move |v| Msg::SetSpatialImmersion(id, v)),
+                                        ),
                                     Slider::new()
                                         .header(format!("Distance: {:.0}", page.spatial_distance))
                                         .minimum(0.0)
                                         .maximum(100.0)
                                         .horizontal_alignment(HorizontalAlignment::Stretch)
                                         .value(page.spatial_distance)
-                                        .on_value_changed(ctx.callback(move |v| {
-                                            Msg::SetSpatialDistance(id, v)
-                                        })),
+                                        .on_value_changed(
+                                            ctx.callback(move |v| Msg::SetSpatialDistance(id, v)),
+                                        ),
                                 )),
                         )),
                 ))
@@ -1310,16 +1361,13 @@ impl RustMixWinUi {
                     Grid::new()
                         .columns([GridLength::Star(1.0), GridLength::Auto])
                         .children((
-                            StackPanel::new()
-                                .spacing(2.0)
-                                .grid_column(0)
-                                .children((
-                                    TextBlock::new().text("Smart volume").font_size(16.0),
-                                    TextBlock::new()
-                                        .text("Smooth sudden loudness spikes automatically")
-                                        .font_size(12.0)
-                                        .foreground(self.muted_text()),
-                                )),
+                            StackPanel::new().spacing(2.0).grid_column(0).children((
+                                TextBlock::new().text("Smart volume").font_size(16.0),
+                                TextBlock::new()
+                                    .text("Smooth sudden loudness spikes automatically")
+                                    .font_size(12.0)
+                                    .foreground(self.muted_text()),
+                            )),
                             ToggleSwitch::new()
                                 .on_content("On")
                                 .off_content("Off")
@@ -1344,12 +1392,12 @@ impl RustMixWinUi {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .content(
                 Border::new()
-                    .padding(24.0)
-                    .max_width(1020.0)
+                    .padding(CHANNEL_PAGE_PADDING)
+                    .max_width(CHANNEL_PAGE_MAX_WIDTH)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .content(
                         StackPanel::new()
-                            .spacing(16.0)
+                            .spacing(CHANNEL_PAGE_SPACING)
                             .horizontal_alignment(HorizontalAlignment::Stretch)
                             .children((
                                 TextBlock::new().text(title).font_size(28.0),
@@ -1442,16 +1490,13 @@ impl RustMixWinUi {
                     Grid::new()
                         .columns([GridLength::Star(1.0), GridLength::Auto])
                         .children((
-                            StackPanel::new()
-                                .spacing(2.0)
-                                .grid_column(0)
-                                .children((
-                                    TextBlock::new().text("Noise gate").font_size(16.0),
-                                    TextBlock::new()
-                                        .text("Mute microphone below threshold between phrases")
-                                        .font_size(12.0)
-                                        .foreground(self.muted_text()),
-                                )),
+                            StackPanel::new().spacing(2.0).grid_column(0).children((
+                                TextBlock::new().text("Noise gate").font_size(16.0),
+                                TextBlock::new()
+                                    .text("Mute microphone below threshold between phrases")
+                                    .font_size(12.0)
+                                    .foreground(self.muted_text()),
+                            )),
                             ToggleSwitch::new()
                                 .on_content("On")
                                 .off_content("Off")
@@ -1479,16 +1524,13 @@ impl RustMixWinUi {
                     Grid::new()
                         .columns([GridLength::Star(1.0), GridLength::Auto])
                         .children((
-                            StackPanel::new()
-                                .spacing(2.0)
-                                .grid_column(0)
-                                .children((
-                                    TextBlock::new().text("Compressor").font_size(16.0),
-                                    TextBlock::new()
-                                        .text("Keep vocal loudness consistent during loud peaks")
-                                        .font_size(12.0)
-                                        .foreground(self.muted_text()),
-                                )),
+                            StackPanel::new().spacing(2.0).grid_column(0).children((
+                                TextBlock::new().text("Compressor").font_size(16.0),
+                                TextBlock::new()
+                                    .text("Keep vocal loudness consistent during loud peaks")
+                                    .font_size(12.0)
+                                    .foreground(self.muted_text()),
+                            )),
                             ToggleSwitch::new()
                                 .on_content("On")
                                 .off_content("Off")
@@ -1513,12 +1555,12 @@ impl RustMixWinUi {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .content(
                 Border::new()
-                    .padding(24.0)
-                    .max_width(1160.0)
+                    .padding(CHANNEL_PAGE_PADDING)
+                    .max_width(CHANNEL_PAGE_MAX_WIDTH)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .content(
                         StackPanel::new()
-                            .spacing(16.0)
+                            .spacing(CHANNEL_PAGE_SPACING)
                             .horizontal_alignment(HorizontalAlignment::Stretch)
                             .children((
                                 TextBlock::new().text("Mic").font_size(28.0),
@@ -1677,6 +1719,7 @@ impl Component for RustMixWinUi {
             sessions: Vec::new(),
             session_hold: HashMap::new(),
             assignments: HashMap::new(),
+            routed_pids: HashMap::new(),
             mic_waveform: vec![0.0; 64],
             mic_meters: MicMeters::default(),
             tick_count: 0,
@@ -1710,9 +1753,7 @@ impl Component for RustMixWinUi {
                     self.mic_waveform = dsp.snapshot_waveform();
                     self.mic_meters = dsp.snapshot_mic_meters();
                 }
-                if self.tick_count.is_multiple_of(SESSION_POLL_EVERY_TICKS)
-                    && self.drag.is_none()
-                {
+                if self.tick_count.is_multiple_of(SESSION_POLL_EVERY_TICKS) && self.drag.is_none() {
                     self.refresh_sessions_only();
                 }
                 context.spawn_background(|token| {
@@ -1759,18 +1800,40 @@ impl Component for RustMixWinUi {
                     if target != drag.source
                         && matches!(
                             target,
-                            ChannelId::Game
-                                | ChannelId::Chat
-                                | ChannelId::Media
-                                | ChannelId::Aux
+                            ChannelId::Game | ChannelId::Chat | ChannelId::Media | ChannelId::Aux
                         )
                     {
                         self.config.assignments.insert(drag.app_key.clone(), target);
+                        let mut pids_to_route = Vec::new();
                         for (s, _) in self.session_hold.values() {
                             if clean_display_name(&s.display_name).to_ascii_lowercase()
                                 == drag.app_key
                             {
                                 self.assignments.insert(s.id.clone(), target);
+                                if !pids_to_route.contains(&s.pid) {
+                                    pids_to_route.push(s.pid);
+                                }
+                            }
+                        }
+                        if let Some(audio) = self.audio.as_ref()
+                            && let Some(ep) = virtual_endpoint_name(target)
+                        {
+                            for pid in pids_to_route {
+                                match audio.route_app_to_channel(pid, ep) {
+                                    Ok(()) => {
+                                        self.routed_pids.insert(pid, target);
+                                        log_line(&format!(
+                                            "Rerouted app=\"{}\" pid={pid} -> \"{ep}\" ok",
+                                            drag.app_key
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        log_line(&format!(
+                                            "Failed rerouting app=\"{}\" pid={pid} -> \"{ep}\": {err}",
+                                            drag.app_key
+                                        ));
+                                    }
+                                }
                             }
                         }
                         self.apply_channel_audio(target);
@@ -2324,6 +2387,16 @@ fn draw_spatial_ring(enabled: bool, distance: f64, accent: Color) -> View {
         .into()
 }
 
+const fn virtual_endpoint_name(id: ChannelId) -> Option<&'static str> {
+    match id {
+        ChannelId::Game => Some("RustMix - Game"),
+        ChannelId::Chat => Some("RustMix - Chat"),
+        ChannelId::Media => Some("RustMix - Media"),
+        ChannelId::Aux => Some("RustMix - Aux"),
+        ChannelId::Master | ChannelId::Mic => None,
+    }
+}
+
 const fn to_virtual_channel(id: ChannelId) -> Option<RustMixChannel> {
     match id {
         ChannelId::Master => None,
@@ -2351,9 +2424,9 @@ fn select_preferred_physical_mic_index(devices: &[AudioDevice]) -> Option<usize>
         .iter()
         .position(|d| d.is_default && !is_virtual(&d.name))
         .or_else(|| {
-            devices
-                .iter()
-                .position(|d| !is_virtual(&d.name) && !d.name.contains("Camo") && !d.name.contains("Iriun"))
+            devices.iter().position(|d| {
+                !is_virtual(&d.name) && !d.name.contains("Camo") && !d.name.contains("Iriun")
+            })
         })
         .or_else(|| devices.iter().position(|d| !is_virtual(&d.name)))
         .or_else(|| devices.iter().position(|d| d.is_default))
