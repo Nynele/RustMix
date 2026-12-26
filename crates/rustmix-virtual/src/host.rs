@@ -129,7 +129,7 @@ impl VirtualAudioHost {
 
                     while !stop.load(Ordering::Relaxed) {
                         let snapshot = ctrl.snapshot();
-                        mix_render_block(
+                        let (ch_peaks, master_peak) = mix_render_block(
                             &render_rings,
                             &snapshot,
                             dsp.as_mut(),
@@ -138,6 +138,16 @@ impl VirtualAudioHost {
                             &mut ch_scratch,
                             &mut mix_out,
                         );
+                        {
+                            let mut st = stats
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            st.channel_peaks[..4].copy_from_slice(&ch_peaks);
+                            st.master_peak = master_peak;
+                            if let Some(name) = pcm_sink.device_name() {
+                                st.render_device_name = Some(name.to_owned());
+                            }
+                        }
                         match pcm_sink.push_samples(&mix_out) {
                             Ok(()) => {
                                 let mut st = stats
@@ -191,7 +201,7 @@ impl VirtualAudioHost {
                                 if !captured.is_empty() {
                                     let snapshot = ctrl.snapshot();
                                     let frames = (captured.len() / 2) as u64;
-                                    process_mic_block(
+                                    let mic_peak = process_mic_block(
                                         &mic_ring,
                                         &snapshot,
                                         dsp.as_mut(),
@@ -201,6 +211,7 @@ impl VirtualAudioHost {
                                     let mut st = stats
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    st.channel_peaks[4] = mic_peak;
                                     st.mic_frames_pushed =
                                         st.mic_frames_pushed.saturating_add(frames);
                                 }
