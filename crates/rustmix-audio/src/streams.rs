@@ -20,6 +20,25 @@ use crate::{AudioError, PcmFormat, StreamStats, is_virtual_device_name};
 
 /// `WAVE_FORMAT_IEEE_FLOAT` constant (`0x0003`).
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+/// Returns `true` for fatal WASAPI `HRESULT` values indicating the audio
+/// endpoint or service was invalidated (e.g., Bluetooth reconnect or cold-boot
+/// audio engine restart). Callers must exit the worker loop so the bridge can
+/// detect disconnection and reopen the stream instead of emitting silence forever.
+const fn is_fatal_audclnt_hresult(hresult: i32) -> bool {
+    matches!(
+        hresult.cast_unsigned(),
+        0x8889_0001 // AUDCLNT_E_NOT_INITIALIZED
+            | 0x8889_0004 // AUDCLNT_E_DEVICE_INVALIDATED
+            | 0x8889_000F // AUDCLNT_E_ENDPOINT_CREATE_FAILED
+            | 0x8889_0010 // AUDCLNT_E_SERVICE_NOT_RUNNING
+            | 0x8889_0026 // AUDCLNT_E_RESOURCES_INVALIDATED
+    )
+}
+
+const fn is_fatal_stream_error(err: &windows::core::Error) -> bool {
+    is_fatal_audclnt_hresult(err.code().0)
+}
+
 /// Shared-mode buffer duration in 100-nanosecond units (20 ms, low-latency target).
 const BUFFER_DURATION_100NS: i64 = 200_000;
 /// Target jitter-buffer fill in milliseconds (keeps added latency well under 30 ms).
@@ -443,9 +462,16 @@ fn run_capture_loop(
 ) {
     while !stop_worker.load(Ordering::Acquire) {
         let mut got_packet = false;
+        let mut fatal = false;
         loop {
-            let Ok(packet_frames) = (unsafe { capture.GetNextPacketSize() }) else {
-                break;
+            let packet_frames = match unsafe { capture.GetNextPacketSize() } {
+                Ok(n) => n,
+                Err(err) => {
+                    if is_fatal_stream_error(&err) {
+                        fatal = true;
+                    }
+                    break;
+                }
             };
             if packet_frames == 0 {
                 break;
@@ -453,7 +479,7 @@ fn run_capture_loop(
             let mut data_ptr = std::ptr::null_mut::<u8>();
             let mut num_frames = 0u32;
             let mut flags = 0u32;
-            if unsafe {
+            if let Err(err) = unsafe {
                 capture.GetBuffer(
                     &raw mut data_ptr,
                     &raw mut num_frames,
@@ -461,9 +487,10 @@ fn run_capture_loop(
                     None,
                     None,
                 )
-            }
-            .is_err()
-            {
+            } {
+                if is_fatal_stream_error(&err) {
+                    fatal = true;
+                }
                 break;
             }
 
@@ -490,7 +517,12 @@ fn run_capture_loop(
                     .collect()
             };
 
-            let _ = unsafe { capture.ReleaseBuffer(num_frames) };
+            if let Err(err) = unsafe { capture.ReleaseBuffer(num_frames) }
+                && is_fatal_stream_error(&err)
+            {
+                fatal = true;
+                break;
+            }
             stats.record_chunk(u64::from(num_frames), peak, 0.0);
             if pcm_tx.try_send(chunk).is_err() {
                 stats.record_drop(1);
@@ -498,6 +530,9 @@ fn run_capture_loop(
             got_packet = true;
         }
 
+        if fatal {
+            break;
+        }
         if !got_packet {
             thread::sleep(POLL_INTERVAL);
         }
@@ -750,9 +785,15 @@ fn run_render_loop(
             ctrl.stats.record_drop(1);
         }
 
-        let Ok(padding) = (unsafe { client.GetCurrentPadding() }) else {
-            thread::sleep(POLL_INTERVAL);
-            continue;
+        let padding = match unsafe { client.GetCurrentPadding() } {
+            Ok(p) => p,
+            Err(err) => {
+                if is_fatal_stream_error(&err) {
+                    break;
+                }
+                thread::sleep(POLL_INTERVAL);
+                continue;
+            }
         };
         let available_frames = buffer_frames.saturating_sub(padding);
         if available_frames == 0 {
@@ -760,9 +801,15 @@ fn run_render_loop(
             continue;
         }
 
-        let Ok(data_ptr) = (unsafe { render.GetBuffer(available_frames) }) else {
-            thread::sleep(POLL_INTERVAL);
-            continue;
+        let data_ptr = match unsafe { render.GetBuffer(available_frames) } {
+            Ok(p) => p,
+            Err(err) => {
+                if is_fatal_stream_error(&err) {
+                    break;
+                }
+                thread::sleep(POLL_INTERVAL);
+                continue;
+            }
         };
 
         let pending_frames = pending.len() / channels.max(1);
@@ -793,7 +840,11 @@ fn run_render_loop(
             ctrl.stats.record_drop(1);
         }
 
-        let _ = unsafe { render.ReleaseBuffer(available_frames, 0) };
+        if let Err(err) = unsafe { render.ReleaseBuffer(available_frames, 0) }
+            && is_fatal_stream_error(&err)
+        {
+            break;
+        }
         let queued_frames = pending.len() / channels.max(1);
         #[allow(clippy::cast_precision_loss)]
         let latency_ms =
@@ -856,5 +907,16 @@ mod tests {
         pending.clear();
         assert!(!r.pull_frame(&mut pending, 1.0, &mut out));
         assert!(out[0].abs() > 0.0 && out[0].abs() < first);
+    }
+
+    #[test]
+    fn fatal_audclnt_hresult_detection() {
+        assert!(is_fatal_audclnt_hresult(0x8889_0001_u32.cast_signed())); // AUDCLNT_E_NOT_INITIALIZED
+        assert!(is_fatal_audclnt_hresult(0x8889_0004_u32.cast_signed())); // AUDCLNT_E_DEVICE_INVALIDATED
+        assert!(is_fatal_audclnt_hresult(0x8889_000F_u32.cast_signed())); // AUDCLNT_E_ENDPOINT_CREATE_FAILED
+        assert!(is_fatal_audclnt_hresult(0x8889_0010_u32.cast_signed())); // AUDCLNT_E_SERVICE_NOT_RUNNING
+        assert!(is_fatal_audclnt_hresult(0x8889_0026_u32.cast_signed())); // AUDCLNT_E_RESOURCES_INVALIDATED
+        assert!(!is_fatal_audclnt_hresult(0x8889_0006_u32.cast_signed())); // AUDCLNT_E_BUFFER_TOO_LARGE
+        assert!(!is_fatal_audclnt_hresult(0));
     }
 }
