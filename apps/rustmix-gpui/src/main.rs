@@ -258,25 +258,14 @@ impl SharedAppState {
         };
         self.config.volumes.insert(id, clamped);
         self.config_dirty = true;
+        // Lock-free atomic update to the virtual audio bridge (<1 us, instant audible feedback).
+        // WASAPI session sync & disk save are throttled / flushed on mouse_up so dragging never lags.
         if let Some(host) = self.virtual_host.as_ref() {
             sync_virtual_host_gains(
                 host,
                 &self.config.volumes,
                 &self.config.mutes,
                 self.config.chat_mix,
-            );
-        }
-        // Push live audible volume to WASAPI sessions on this channel immediately.
-        if let Some(audio) = self.audio.as_ref() {
-            apply_channel_to_sessions(
-                audio,
-                id,
-                &self.live.sessions,
-                &self.config.assignments,
-                &self.config.volumes,
-                &self.config.mutes,
-                self.config.chat_mix,
-                1.0,
             );
         }
     }
@@ -448,6 +437,10 @@ impl MainView {
 
                         if audio_poll_due {
                             state.refresh_audio();
+                        }
+                        // Throttled live WASAPI sync while dragging (never inside on_mouse_move).
+                        if state.config_dirty && tick.is_multiple_of(3) {
+                            state.apply_all_gains();
                         }
                         state.step_meters();
                         if tick <= 20 && tick.is_multiple_of(3) {
@@ -630,21 +623,23 @@ impl MainView {
                         this.nav_collapsed = !this.nav_collapsed;
                         cx.notify();
                     }))
-                    .child(logo_mark(24.0, palette))
+                    .child(lucide_icon(
+                        if collapsed {
+                            "icons/chevron-right.svg"
+                        } else {
+                            "icons/chevron-left.svg"
+                        },
+                        16.0,
+                        palette.text_secondary,
+                    ))
                     .when(!collapsed, |d| {
                         d.child(
                             div()
                                 .flex_1()
-                                .text_lg()
-                                .font_weight(gpui_kit::FontWeight::BOLD)
-                                .text_color(palette.text_primary)
-                                .child("RustMix"),
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child("Navigation"),
                         )
-                        .child(lucide_icon(
-                            "icons/chevron-left.svg",
-                            14.0,
-                            palette.text_muted,
-                        ))
                     }),
             );
 
