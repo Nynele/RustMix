@@ -1157,21 +1157,9 @@ impl RustMixWinUi {
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .content(
                         Grid::new()
-                            .columns([
-                                GridLength::Auto,
-                                GridLength::Star(1.0),
-                                GridLength::Auto,
-                                GridLength::Auto,
-                            ])
+                            .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto])
                             .column_spacing(10.0)
                             .children((
-                                Rectangle::new()
-                                    .width(4.0)
-                                    .height(24.0)
-                                    .radius_x(2.0)
-                                    .radius_y(2.0)
-                                    .fill(accent)
-                                    .vertical_alignment(VerticalAlignment::Center),
                                 TextBlock::new()
                                     .text(format!(
                                         "Update available: {} ({} channel). Download, verify SHA-256, and install silently?",
@@ -1181,17 +1169,17 @@ impl RustMixWinUi {
                                     .text_wrapping(TextWrapping::Wrap)
                                     .font_size(13.0)
                                     .vertical_alignment(VerticalAlignment::Center)
-                                    .grid_column(1),
+                                    .grid_column(0),
                                 Button::new()
                                     .content("Install update")
                                     .vertical_alignment(VerticalAlignment::Center)
                                     .on_click(ctx.message(Msg::InstallUpdate))
-                                    .grid_column(2),
+                                    .grid_column(1),
                                 Button::new()
                                     .content("Dismiss")
                                     .vertical_alignment(VerticalAlignment::Center)
                                     .on_click(ctx.message(Msg::DismissUpdate))
-                                    .grid_column(3),
+                                    .grid_column(2),
                             )),
                     )
                     .into();
@@ -5262,13 +5250,13 @@ impl Component for TrayFlyout {
         let mut visuals = WindowVisuals::new()
             .backdrop(SystemBackdrop::Acrylic)
             .theme(theme)
-            .client_size(316.0, 296.0)
+            .client_size(324.0, 348.0)
             .always_on_top(true)
             .minimizable(false)
             .maximizable(false);
         if let Some(pt) = input.flyout_anchor {
             visuals = visuals
-                .initial_position(ScreenPoint::new((pt.x - 280).max(16), (pt.y - 320).max(16)));
+                .initial_position(ScreenPoint::new((pt.x - 288).max(16), (pt.y - 372).max(16)));
         }
         if let Some(icon_path) = ensure_accent_ico(config.accent_rgb) {
             visuals = visuals.icon(icon_path);
@@ -5336,6 +5324,65 @@ impl Application for RustMixApp {
                         "[startup] wasapi_spawn={wasapi_ms} ms (ok={})",
                         audio.is_some()
                     ));
+
+                    // Immediately apply persisted channel volumes/mutes to active WASAPI
+                    // sessions before virtual devices attach or the UI adopts the runtime,
+                    // preventing a brief 100% volume blast when reopening RustMix.
+                    if let Some(ref thread) = audio
+                        && let Ok(initial_sessions) = thread.list_sessions()
+                    {
+                        let master_vol = config_bg
+                            .channel_volumes
+                            .get(&ChannelId::Master)
+                            .copied()
+                            .unwrap_or(1.0)
+                            .clamp(0.0, 1.0);
+                        let master_muted = config_bg
+                            .channel_mutes
+                            .get(&ChannelId::Master)
+                            .copied()
+                            .unwrap_or(false);
+                        let chat_mix = ChatMix::new(config_bg.chat_mix_balance);
+                        let (mix_game, mix_chat) = chat_mix.gains();
+                        let mut applied_count = 0usize;
+                        for sess in &initial_sessions {
+                            let app_key = clean_display_name(&sess.display_name)
+                                .to_ascii_lowercase();
+                            let ch_id = config_bg
+                                .assignments
+                                .get(&app_key)
+                                .copied()
+                                .unwrap_or_else(|| classify_session(sess));
+                            let ch_vol = config_bg
+                                .channel_volumes
+                                .get(&ch_id)
+                                .copied()
+                                .unwrap_or(1.0)
+                                .clamp(0.0, 1.0);
+                            let ch_muted = config_bg
+                                .channel_mutes
+                                .get(&ch_id)
+                                .copied()
+                                .unwrap_or(false);
+                            let mix = match ch_id {
+                                ChannelId::Game => mix_game,
+                                ChannelId::Chat => mix_chat,
+                                _ => 1.0,
+                            };
+                            let eff_muted = master_muted || ch_muted;
+                            let eff_vol = if eff_muted {
+                                0.0
+                            } else {
+                                (master_vol * ch_vol * mix).clamp(0.0, 1.0)
+                            };
+                            let _ = thread.set_session_volume(&sess.id, eff_vol);
+                            let _ = thread.set_session_mute(&sess.id, eff_muted);
+                            applied_count += 1;
+                        }
+                        log_line(&format!(
+                            "[startup] pre_applied_wasapi_volumes sessions={applied_count}"
+                        ));
+                    }
 
                     let (virtual_host, dsp, virtual_status) = if let Some(ref thread) = audio {
                         if let Ok(mut st) = startup_bg.lock() {
