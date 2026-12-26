@@ -132,6 +132,7 @@ pub struct AudioCaptureStream {
     device_id: String,
     rx: Receiver<Vec<f32>>,
     stop: Arc<AtomicBool>,
+    healthy: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -145,6 +146,8 @@ impl AudioCaptureStream {
         let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(STREAM_QUEUE_CHUNKS);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
+        let healthy = Arc::new(AtomicBool::new(true));
+        let healthy_worker = Arc::clone(&healthy);
 
         let join = thread::Builder::new()
             .name("rustmix-capture".to_owned())
@@ -182,6 +185,7 @@ impl AudioCaptureStream {
                 let client_guard = ClientGuard { client };
                 let channels = usize::from(format.channels);
                 run_capture_loop(&capture, channels, &stop_worker, &pcm_tx);
+                healthy_worker.store(false, Ordering::Release);
                 let _ = (client_guard, resolved_id);
             })
             .map_err(|e| AudioError::Backend(format!("failed to spawn capture thread: {e}")))?;
@@ -192,6 +196,7 @@ impl AudioCaptureStream {
                 device_id,
                 rx: pcm_rx,
                 stop,
+                healthy,
                 join: Some(join),
             }),
             Ok(Err(err)) => {
@@ -213,6 +218,11 @@ impl AudioCaptureStream {
 
     pub fn device_id(&self) -> &str {
         &self.device_id
+    }
+
+    /// Returns `false` if the underlying WASAPI capture thread exited or was invalidated.
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
     }
 
     /// Non-blocking drain of all currently queued interleaved `f32` samples.
@@ -295,6 +305,7 @@ pub struct AudioRenderStream {
     device_id: String,
     tx: SyncSender<Vec<f32>>,
     stop: Arc<AtomicBool>,
+    healthy: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -308,6 +319,8 @@ impl AudioRenderStream {
         let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(STREAM_QUEUE_CHUNKS);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
+        let healthy = Arc::new(AtomicBool::new(true));
+        let healthy_worker = Arc::clone(&healthy);
 
         let join = thread::Builder::new()
             .name("rustmix-render".to_owned())
@@ -350,15 +363,11 @@ impl AudioRenderStream {
 
                 let max_pending_samples =
                     ((format.sample_rate as usize * 30) / 1_000).saturating_mul(channels);
+                let mut consecutive_errors = 0u32;
 
                 while !stop_worker.load(Ordering::Acquire) {
                     while let Ok(chunk) = pcm_rx.try_recv() {
                         pending.extend(chunk);
-                    }
-                    let max_pending = (format.sample_rate as usize / 40).saturating_mul(channels);
-                    if pending.len() > max_pending {
-                        let drop_samples = (pending.len() - max_pending) / channels * channels;
-                        pending.drain(..drop_samples);
                     }
                     // Keep latency bounded to <= 30 ms; drop oldest whole frames on drift.
                     if pending.len() > max_pending_samples {
@@ -368,20 +377,32 @@ impl AudioRenderStream {
                     }
 
                     let Ok(padding) = (unsafe { client_guard.client.GetCurrentPadding() }) else {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        if consecutive_errors >= 10 {
+                            healthy_worker.store(false, Ordering::Release);
+                            break;
+                        }
                         thread::sleep(POLL_INTERVAL);
                         continue;
                     };
                     let available_frames = buffer_frames.saturating_sub(padding);
                     if available_frames == 0 {
+                        consecutive_errors = 0;
                         thread::sleep(POLL_INTERVAL);
                         continue;
                     }
 
                     let Ok(data_ptr) = (unsafe { render.GetBuffer(available_frames) }) else {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        if consecutive_errors >= 10 {
+                            healthy_worker.store(false, Ordering::Release);
+                            break;
+                        }
                         thread::sleep(POLL_INTERVAL);
                         continue;
                     };
 
+                    consecutive_errors = 0;
                     let sample_count = (available_frames as usize).saturating_mul(channels);
                     let out = unsafe {
                         std::slice::from_raw_parts_mut(data_ptr, sample_count.saturating_mul(4))
@@ -391,10 +412,17 @@ impl AudioRenderStream {
                         slot.copy_from_slice(&sample.to_le_bytes());
                     }
 
-                    let _ = unsafe { render.ReleaseBuffer(available_frames, 0) };
+                    if unsafe { render.ReleaseBuffer(available_frames, 0) }.is_err() {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        if consecutive_errors >= 10 {
+                            healthy_worker.store(false, Ordering::Release);
+                            break;
+                        }
+                    }
                     let _ = resolved_id;
                     thread::sleep(POLL_INTERVAL);
                 }
+                healthy_worker.store(false, Ordering::Release);
             })
             .map_err(|e| AudioError::Backend(format!("failed to spawn render thread: {e}")))?;
 
@@ -404,6 +432,7 @@ impl AudioRenderStream {
                 device_id,
                 tx: pcm_tx,
                 stop,
+                healthy,
                 join: Some(join),
             }),
             Ok(Err(err)) => {
@@ -427,9 +456,17 @@ impl AudioRenderStream {
         &self.device_id
     }
 
+    /// Returns `false` if the underlying WASAPI render thread exited or was invalidated.
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
+    }
+
     /// Enqueues interleaved `f32` PCM samples for playback without blocking.
     /// Excess chunks are dropped when the bounded queue is full.
     pub fn push_samples(&self, samples: &[f32]) -> Result<(), AudioError> {
+        if !self.is_healthy() {
+            return Err(AudioError::Backend("render stream invalidated".to_owned()));
+        }
         if samples.is_empty() {
             return Ok(());
         }

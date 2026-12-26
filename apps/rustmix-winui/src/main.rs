@@ -621,6 +621,33 @@ impl RustMixWinUi {
                     name: d.name.clone(),
                 })
                 .collect();
+            // Permanently recover from cold-boot fallback: if the user's persisted
+            // physical output (e.g. Bluetooth Nothing Headphone (a)) is now present
+            // and the bridge fell back to a different device, rebind automatically.
+            if let Some(pref_id) = self
+                .config
+                .selected_devices
+                .get(&ChannelId::Master)
+                .or_else(|| self.config.selected_devices.get(&ChannelId::Game))
+                && let Some(pref_dev) = devices
+                    .iter()
+                    .find(|d| &d.id == pref_id && !is_virtual_device(&d.name))
+                && let Some(dsp) = self.dsp.as_ref()
+            {
+                let cur_id = dsp
+                    .target_output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(|(id, _)| id.clone());
+                if cur_id.as_deref() != Some(pref_dev.id.as_str()) {
+                    dsp.set_physical_output(pref_dev.id.clone(), pref_dev.name.clone());
+                    log_line(&format!(
+                        "[bridge] rebound to persisted output \"{}\" (was {:?})",
+                        pref_dev.name, cur_id
+                    ));
+                }
+            }
             self.devices = devices;
         }
 
@@ -650,6 +677,26 @@ impl RustMixWinUi {
                     name: d.name.clone(),
                 })
                 .collect();
+            if let Some(pref_mic) = self.config.selected_devices.get(&ChannelId::Mic)
+                && let Some(mic_dev) = capture
+                    .iter()
+                    .find(|d| &d.id == pref_mic && !is_virtual_device(&d.name))
+                && let Some(dsp) = self.dsp.as_ref()
+            {
+                let cur_id = dsp
+                    .target_mic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(|(id, _)| id.clone());
+                if cur_id.as_deref() != Some(mic_dev.id.as_str()) {
+                    dsp.set_physical_mic(mic_dev.id.clone(), mic_dev.name.clone());
+                    log_line(&format!(
+                        "[bridge] rebound to persisted mic \"{}\" (was {:?})",
+                        mic_dev.name, cur_id
+                    ));
+                }
+            }
             self.capture_devices = capture;
         }
 
@@ -5551,6 +5598,52 @@ impl Application for RustMixApp {
                                 log_line(&format!(
                                     "[startup] bridge_ready={virt_ms} ms (5 devices attaching in parallel)"
                                 ));
+                                // Headless cold-boot recovery: if the persisted physical output
+                                // (e.g. Bluetooth Nothing Headphone (a)) wasn't ready at t=10ms,
+                                // watch for it for up to 60s and rebind automatically even in
+                                // `--background` tray-only mode.
+                                let pref_out_watch = pref_out.map(str::to_owned);
+                                let dsp_watch = controls.clone();
+                                let watch_start = Instant::now();
+                                let _ = std::thread::Builder::new()
+                                    .name("rustmix-device-watch".to_owned())
+                                    .spawn(move || {
+                                        let Some(want_id) = pref_out_watch else {
+                                            return;
+                                        };
+                                        let Ok(watcher) = WasapiThread::spawn() else {
+                                            return;
+                                        };
+                                        while watch_start.elapsed() < Duration::from_secs(60) {
+                                            let cur_id = dsp_watch
+                                                .target_output
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .as_ref()
+                                                .map(|(id, _)| id.clone());
+                                            if cur_id.as_deref() == Some(want_id.as_str()) {
+                                                break;
+                                            }
+                                            if let Ok(list) = watcher.list_devices()
+                                                && let Some(dev) = list
+                                                    .iter()
+                                                    .find(|d| d.id == want_id && !is_virtual_device(&d.name))
+                                            {
+                                                dsp_watch.set_physical_output(
+                                                    dev.id.clone(),
+                                                    dev.name.clone(),
+                                                );
+                                                log_line(&format!(
+                                                    "[bridge] cold-boot watcher rebound to \"{}\" (elapsed={} ms, was {:?})",
+                                                    dev.name,
+                                                    watch_start.elapsed().as_millis(),
+                                                    cur_id
+                                                ));
+                                                break;
+                                            }
+                                            std::thread::sleep(Duration::from_secs(2));
+                                        }
+                                    });
                                 (Some(host), Some(controls), msg)
                             }
                             Err(err) => {

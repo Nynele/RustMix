@@ -53,6 +53,28 @@ pub enum MicTestCmd {
     StopPlayback,
 }
 
+/// Append diagnostic lines to `%LOCALAPPDATA%\RustMix\logs\rustmix-winui.log`
+/// so bridge open/fail/recovery events are visible even in `windows_subsystem = "windows"` builds.
+fn bridge_log(msg: &str) {
+    eprintln!("{msg}");
+    let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"));
+    let Some(base) = base else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(base).join("RustMix").join("logs");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("rustmix-winui.log"))
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{msg}");
+    }
+}
+
 /// Returns `true` if `name` looks like a virtual audio endpoint (`RustMix` or `SteelSeries Sonar`).
 pub fn is_virtual_device(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -142,13 +164,21 @@ impl WasapiSinkAdapter {
         let Some((id, name)) = desired else {
             return;
         };
+        let stream_unhealthy = self.stream.as_ref().is_some_and(|s| !s.is_healthy());
+        if stream_unhealthy {
+            bridge_log(&format!(
+                "[bridge] render stream invalidated for \"{}\" — reopening",
+                self.active_name
+            ));
+            self.stream = None;
+        }
         if id == self.active_id && self.stream.is_some() {
             return;
         }
         // Avoid hammering WASAPI every 2ms if an endpoint is temporarily unavailable at cold start.
         if self.stream.is_none()
             && id == self.active_id
-            && self.last_retry.elapsed() < std::time::Duration::from_millis(800)
+            && self.last_retry.elapsed() < std::time::Duration::from_millis(500)
         {
             return;
         }
@@ -156,10 +186,10 @@ impl WasapiSinkAdapter {
         match AudioRenderStream::open(Some(&id)) {
             Ok(stream) => {
                 let fmt = stream.format();
-                eprintln!(
-                    "[RustMix] bridge render -> \"{name}\" ({} Hz, {} ch)",
+                bridge_log(&format!(
+                    "[bridge] render -> \"{name}\" ({} Hz, {} ch, id={id})",
                     fmt.sample_rate, fmt.channels
-                );
+                ));
                 self.active_id = id;
                 self.active_name = name;
                 self.phase = 0.0;
@@ -168,7 +198,7 @@ impl WasapiSinkAdapter {
             Err(err) => {
                 self.active_id = id;
                 self.active_name = name.clone();
-                eprintln!("[RustMix] failed to open render \"{name}\": {err}");
+                bridge_log(&format!("[bridge] failed to open render \"{name}\": {err}"));
             }
         }
     }
@@ -265,18 +295,28 @@ impl WasapiSourceAdapter {
         let Some((id, name)) = desired else {
             return;
         };
+        let stream_unhealthy = self.stream.as_ref().is_some_and(|s| !s.is_healthy());
+        if stream_unhealthy {
+            bridge_log(&format!(
+                "[bridge] capture stream invalidated for \"{}\" — reopening",
+                self.active_name
+            ));
+            self.stream = None;
+        }
         if id == self.active_id && self.stream.is_some() {
             return;
         }
         match AudioCaptureStream::open(Some(&id)) {
             Ok(stream) => {
-                eprintln!("[RustMix] bridge capture <- \"{name}\"");
+                bridge_log(&format!("[bridge] capture <- \"{name}\" (id={id})"));
                 self.active_id = id;
                 self.active_name = name;
                 self.stream = Some(stream);
             }
             Err(err) => {
-                eprintln!("[RustMix] failed to open capture \"{name}\": {err}");
+                bridge_log(&format!(
+                    "[bridge] failed to open capture \"{name}\": {err}"
+                ));
             }
         }
     }
@@ -570,16 +610,23 @@ where
             .target_output
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id.clone(), name.clone()));
-        let stream = AudioRenderStream::open(Some(&id)).ok();
-        if let Some(ref s) = stream {
-            let fmt = s.format();
-            eprintln!(
-                "[RustMix] bridge render -> \"{name}\" ({} Hz, {} ch, ok=true)",
-                fmt.sample_rate, fmt.channels
-            );
-        } else {
-            eprintln!("[RustMix] bridge render -> \"{name}\" (ok=false)");
-        }
+        let stream = match AudioRenderStream::open(Some(&id)) {
+            Ok(s) => {
+                let fmt = s.format();
+                let preferred_match = preferred_out_id.is_some_and(|p| p == id);
+                bridge_log(&format!(
+                    "[bridge] init render -> \"{name}\" ({} Hz, {} ch, preferred_match={preferred_match}, id={id})",
+                    fmt.sample_rate, fmt.channels
+                ));
+                Some(s)
+            }
+            Err(err) => {
+                bridge_log(&format!(
+                    "[bridge] init render FAILED for \"{name}\" (id={id}): {err}"
+                ));
+                None
+            }
+        };
         Some(Box::new(WasapiSinkAdapter {
             stream,
             active_id: id,
@@ -590,7 +637,7 @@ where
             last_retry: std::time::Instant::now(),
         }))
     } else {
-        eprintln!("[RustMix] no physical playback endpoint found!");
+        bridge_log("[bridge] init render: NO physical playback endpoint found!");
         None
     };
 
@@ -599,11 +646,20 @@ where
             .target_mic
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id.clone(), name.clone()));
-        let stream = AudioCaptureStream::open(Some(&id)).ok();
-        eprintln!(
-            "[RustMix] bridge capture <- \"{name}\" (ok={})",
-            stream.is_some()
-        );
+        let stream = match AudioCaptureStream::open(Some(&id)) {
+            Ok(s) => {
+                bridge_log(&format!(
+                    "[bridge] init capture <- \"{name}\" (ok=true, id={id})"
+                ));
+                Some(s)
+            }
+            Err(err) => {
+                bridge_log(&format!(
+                    "[bridge] init capture FAILED for \"{name}\" (id={id}): {err}"
+                ));
+                None
+            }
+        };
         Some(Box::new(WasapiSourceAdapter {
             stream,
             active_id: id,
@@ -611,7 +667,7 @@ where
             target: Arc::clone(&dsp_controls.target_mic),
         }))
     } else {
-        eprintln!("[RustMix] no physical microphone endpoint found!");
+        bridge_log("[bridge] init capture: NO physical microphone endpoint found!");
         None
     };
 
