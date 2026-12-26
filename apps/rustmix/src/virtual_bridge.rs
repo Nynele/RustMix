@@ -18,8 +18,8 @@ use rustmix_dsp::{
     SmartVolumeProcessor, SpatialProcessor, TestLoopbackState, apply_volume_boost,
 };
 use rustmix_virtual::{
-    ChannelDspHook, DEFAULT_SAMPLE_RATE, HostConfig, MicDspHook, PcmSink, PcmSource,
-    RustMixChannel, VirtualAudioHost,
+    BridgeControlsState, ChannelDspHook, DEFAULT_SAMPLE_RATE, HostConfig, MicDspHook, PcmSink,
+    PcmSource, RustMixChannel, VirtualAudioHost,
 };
 
 /// Number of peak samples kept in the live Mic waveform ring buffer.
@@ -482,14 +482,85 @@ pub fn start_virtual_host(
 
 /// Start [`VirtualAudioHost`] honoring persisted physical endpoint IDs so cold
 /// starts render to the user's chosen output immediately without toggling devices.
-#[allow(clippy::too_many_lines)]
 pub fn start_virtual_host_with_prefs(
     render_devices: &[AudioDevice],
     capture_devices: &[AudioDevice],
     preferred_out_id: Option<&str>,
     preferred_mic_id: Option<&str>,
 ) -> Result<(VirtualAudioHost, DspHookControls), String> {
+    start_virtual_host_inner(
+        render_devices,
+        capture_devices,
+        preferred_out_id,
+        preferred_mic_id,
+        true,
+        BridgeControlsState::default(),
+        None::<fn(&DspHookControls)>,
+    )
+}
+
+/// Start [`VirtualAudioHost`] immediately without blocking on `usbip.exe attach`.
+/// Call [`VirtualAudioHost::attach_all_in_background`] afterwards to attach the
+/// 5 virtual devices asynchronously in parallel.
+pub fn start_virtual_host_deferred(
+    render_devices: &[AudioDevice],
+    capture_devices: &[AudioDevice],
+    preferred_out_id: Option<&str>,
+    preferred_mic_id: Option<&str>,
+) -> Result<(VirtualAudioHost, DspHookControls), String> {
+    start_virtual_host_inner(
+        render_devices,
+        capture_devices,
+        preferred_out_id,
+        preferred_mic_id,
+        false,
+        BridgeControlsState::default(),
+        None::<fn(&DspHookControls)>,
+    )
+}
+
+/// Start [`VirtualAudioHost`] immediately (deferred attach) with persisted
+/// mixer controls and DSP configuration applied **before** the bridge threads
+/// mix their first sample, preventing any initial 100% volume blast.
+pub fn start_virtual_host_deferred_with_controls<F>(
+    render_devices: &[AudioDevice],
+    capture_devices: &[AudioDevice],
+    preferred_out_id: Option<&str>,
+    preferred_mic_id: Option<&str>,
+    initial_controls: BridgeControlsState,
+    configure_dsp: F,
+) -> Result<(VirtualAudioHost, DspHookControls), String>
+where
+    F: FnOnce(&DspHookControls),
+{
+    start_virtual_host_inner(
+        render_devices,
+        capture_devices,
+        preferred_out_id,
+        preferred_mic_id,
+        false,
+        initial_controls,
+        Some(configure_dsp),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn start_virtual_host_inner<F>(
+    render_devices: &[AudioDevice],
+    capture_devices: &[AudioDevice],
+    preferred_out_id: Option<&str>,
+    preferred_mic_id: Option<&str>,
+    auto_attach: bool,
+    initial_controls: BridgeControlsState,
+    configure_dsp: Option<F>,
+) -> Result<(VirtualAudioHost, DspHookControls), String>
+where
+    F: FnOnce(&DspHookControls),
+{
     let dsp_controls = DspHookControls::default();
+    if let Some(init) = configure_dsp {
+        init(&dsp_controls);
+    }
 
     let picked_out = pick_physical_output(render_devices, preferred_out_id);
     let picked_mic = pick_physical_mic(capture_devices, preferred_mic_id);
@@ -747,8 +818,12 @@ pub fn start_virtual_host_with_prefs(
         }
     });
 
-    let host = VirtualAudioHost::start(
-        HostConfig::default(),
+    let host = VirtualAudioHost::start_with_controls(
+        HostConfig {
+            auto_attach,
+            ..HostConfig::default()
+        },
+        initial_controls,
         sink,
         source,
         Some(channel_dsp),

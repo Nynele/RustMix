@@ -1,101 +1,113 @@
-<div align="center">
-  <img src="assets/logo.png" alt="RustMix logo" width="160" />
+<p align="center">
+  <img src="assets/banner.png" alt="RustMix — Every app. Its own channel." width="100%" />
+</p>
 
-  <h1>RustMix</h1>
+<p align="center">
+  <strong>A native Rust Windows audio mixer with per-channel routing, live DSP, EQ, and virtual audio devices.</strong>
+</p>
 
-  <p><strong>Every app. Its own channel.</strong></p>
+<p align="center">
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square" />
+  <img alt="UI" src="https://img.shields.io/badge/UI-WinUI%203%20(Rust)-F59442?style=flat-square" />
+  <img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue?style=flat-square" />
+  <img alt="Status" src="https://img.shields.io/badge/release-v0.1.0--dev.1-orange?style=flat-square" />
+</p>
 
-  <p>
-    <a href="https://github.com/Nynele/RustMix/actions/workflows/ci.yml">
-      <img src="https://github.com/Nynele/RustMix/actions/workflows/ci.yml/badge.svg?branch=development" alt="CI" />
-    </a>
-    <a href="LICENSE">
-      <img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg" alt="License: PolyForm Noncommercial 1.0.0" />
-    </a>
-    <img src="https://img.shields.io/badge/Rust-stable%20(2024%20edition)-b7410e.svg" alt="Rust stable" />
-    <img src="https://img.shields.io/badge/platform-Windows%2011-0078D6.svg" alt="Windows 11" />
-  </p>
-</div>
-
-RustMix is a lightweight, native Windows audio mixer written in Rust—built to give every app its own channel without the bloat of heavy web-based suites.
-
-> **Current status:** Early foundation stage. This branch (`development`) is actively receiving the initial architecture decision document, Cargo workspace scaffold, and Phase 1 modules. Capabilities listed below distinguish clearly between what is planned for **Phase 1 (no custom driver)** and what requires **Phase 2 (a signed virtual audio driver)**.
-
-## Planned Features & Scope
-
-### Phase 1 — Driverless (WASAPI / Core Audio)
-
-No kernel driver installation required; works with standard Windows audio primitives (plus an isolated undocumented adapter for per-app endpoint selection):
-
-- Per-app audio session discovery and live monitoring (volume, mute, peak levels)
-- Logical channel grouping (Game, Chat, Media, Aux, Mic) with per-channel volume and mute applied to member sessions
-- ChatMix balance control between Game and Chat groups
-- Profiles and presets persisted to disk
-- Microphone capture and DSP processing on streams RustMix captures directly
-- Best-effort per-app output endpoint routing via an isolated `IAudioPolicyConfigFactory` adapter (with graceful fallback when unsupported)
-
-### Phase 2 — Virtual Audio Devices (Signed Driver Milestone)
-
-Capabilities that Windows 11 cannot expose without a **signed virtual audio driver** (or an audited, signed third-party virtual device):
-
-- System-wide virtual playback endpoints (`RustMix Game`, `RustMix Chat`, `RustMix Media`, `RustMix Aux`)
-- Inserted per-channel EQ and DSP in the output path (virtual endpoint → user-mode DSP → physical output)
-- System-wide virtual microphone / mixed stream capture endpoint
-
-See `docs/architecture.md` (RMX-1) for full trade-offs, latency budgets, and signing considerations.
+---
 
 ## Screenshots
 
-_Screenshots will be added once the native mixer UI lands on `development`._
+### Mixer (Per-Channel Faders, Live Meters & Drag-and-Drop Routing)
+![RustMix Mixer](docs/screenshots/mixer.png)
 
-## Build from Source
+### Channel Page (5-Band Parametric EQ, Spatial Audio, Volume Boost & Smart Volume)
+![RustMix Channel EQ](docs/screenshots/channel-eq.png)
 
-### Prerequisites
+### System Tray & Quick Installer
+| Taskbar Tray Icon (Accent-Tinted) | NSIS Installer (`RustMix-Setup.exe`) |
+|---|---|
+| ![RustMix Tray](docs/screenshots/tray.png) | ![RustMix Installer](docs/screenshots/installer.png) |
 
-- Windows 10/11 (x64)
-- Rust stable toolchain (`x86_64-pc-windows-msvc`) — install via [rustup.rs](https://rustup.rs/)
+---
 
-### Clone & Build
+## Features
 
-Once the workspace scaffold (RMX-2) is merged into `development`:
+- **5 Virtual Audio Endpoints** — `RustMix - Game`, `RustMix - Chat`, `RustMix - Media`, `RustMix - Aux`, and `RustMix - Mic` hosted over loopback-only (`127.0.0.1`) USB/IP UAC 1.0 using unmodified, Authenticode-signed `usbip-win2`.
+- **Per-Channel Mixer & Live Meters** — smooth 60 fps peak meters with peak hold and exponential decay, per-channel faders, mute, and bidirectional drag-and-drop app routing between channels.
+- **Per-Channel Playback DSP** — 5-band parametric EQ with live graph, spatial audio, volume boost, and smart volume.
+- **Microphone DSP Chain** — real-time noise cancellation, noise gate, compressor, mute, and waveform/level metering.
+- **Native WinUI 3 Interface** — Fluent 2 controls, light / dark / system themes, customizable accent color (tinting UI and window/tray icon), and Mica / Mica Alt / Acrylic / solid backdrops.
+- **Single-Instance & Full Persistence** — launching a second instance focuses the existing window without duplicating virtual devices. All channel volumes, mutes, devices, DSP settings, assignments, appearance, and startup preferences persist in `%APPDATA%\RustMix\winui_config.json` (debounced save + flush on exit).
+- **Safe Cold Start** — applies persisted channel gains, mutes, and DSP **before** the render bridge emits its first frame, with a smooth `200 ms` linear ramp-in to prevent startup blasts.
+- **System Tray & Autostart** — optional Start with Windows, start minimized to tray, and an Acrylic quick-mixer tray flyout. Closing the window minimizes to tray (keeping virtual devices attached); **Quit** cleanly detaches only RustMix's own virtual ports.
+- **Opt-In Auto-Updater** — checks GitHub Releases (`Nynele/RustMix`) with SemVer 2.0.0 prerelease ordering, verifies SHA-256 strictly, backs up config before silent `/S` upgrade, and **never** installs without your click.
+
+---
+
+## Installation
+
+1. Download **`RustMix-Setup.exe`** and **`RustMix-Setup.exe.sha256`** from the [Releases](https://github.com/Nynele/RustMix/releases) page.
+2. *(Recommended)* Verify the checksum:
+   ```powershell
+   Get-FileHash .\RustMix-Setup.exe -Algorithm SHA256
+   ```
+3. Run `RustMix-Setup.exe` and follow the wizard. The installer bundles:
+   - **`rustmix-winui.exe`** and the **self-contained Windows App SDK runtime** (no separate runtime install required).
+   - **Unmodified, Authenticode-signed `usbip-win2` `v.0.9.8.1`** (automatically skipped if already installed).
+   - `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+4. **Silent install options:**
+   ```powershell
+   RustMix-Setup.exe /S [/NODESKTOP] [/NOSTARTMENU] [/AUTOSTART] [/SKIPUSBIP] [/D=C:\Path]
+   ```
+5. Uninstalling stops RustMix, detaches **only** RustMix's own `1209:524*` virtual USB/IP ports (never `--all`), removes autostart/shortcuts, and deletes application files.
+
+---
+
+## Release Channels
+
+Release channels in **Settings → Updates** map directly to repository branches:
+
+| Channel | Branch | Description |
+|---|---|---|
+| **Stable** | `main` | Tested public releases (e.g. `v0.1.0`). |
+| **Beta** | `beta` | Release candidates and beta builds (e.g. `v0.1.0-beta.1`). |
+| **Development** | `development` | Active integration builds and prereleases (e.g. `v0.1.0-dev.1`). |
+
+---
+
+## Auto-Updater
+
+- Checks `https://api.github.com/repos/Nynele/RustMix/releases` on startup (configurable) or via **Settings → Updates → Check for updates**.
+- Compares versions using **SemVer 2.0.0** (including prerelease precedence across channels).
+- **Explicit user consent required** — an update never downloads or runs without clicking **Download & Install**.
+- Verifies **`SHA-256`** against the release's `RustMix-Setup.exe.sha256` asset before executing. Mismatches immediately delete the download and leave your installation untouched.
+- Backs up `winui_config.json` to `winui_config.json.bak` and provides rollback instructions if installation fails.
+
+---
+
+## Building from Source
 
 ```powershell
-git clone https://github.com/Nynele/RustMix.git
-cd RustMix
-git checkout development
-
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --workspace
+cargo build --release -p rustmix-winui
 ```
 
-> Binary installers and prerelease builds will be published under [GitHub Releases](https://github.com/Nynele/RustMix/releases) when the first beta tag is cut.
+To build the NSIS installer locally (requires NSIS 3.x):
 
-## Branch Model
+```powershell
+.\installer\build-installer.ps1 -Version "0.1.0-dev.1"
+```
 
-| Branch | Purpose | Tags |
-| --- | --- | --- |
-| `development` | Active integration & bleeding-edge changes | — |
-| `beta` | Release candidates & prerelease testing | `vX.Y.Z-beta.N` |
-| `main` | Stable, verified releases | `vX.Y.Z` |
-
-All pull requests target `development` by default and are promoted `development` → `beta` → `main`. Nothing merges without review and green CI.
-
-## Roadmap
-
-- [x] **RMX-1:** Architecture spike & Windows 11 feasibility document (`docs/architecture.md`, PR #2)
-- [x] **RMX-2:** Cargo workspace scaffold & Windows CI (PR #6)
-- [ ] **Phase 1 Core:** WASAPI session enumeration, channel routing, volume/mute propagation, ChatMix, profile persistence, native mixer UI, microphone capture/DSP
-- [ ] **Phase 1 Polish:** Packaging, tray integration, global hotkeys, first `beta` prerelease
-- [ ] **Phase 2 Milestone:** Signed virtual audio driver, inserted per-channel EQ/DSP, virtual microphone
-
-## Contributing
-
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for our branch model, naming conventions (`nynele/rmx-<issue>-<slug>`), commit style, PR checklist, and release process.
-
-Please note that this project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md). Security vulnerabilities should be reported following [SECURITY.md](SECURITY.md).
+---
 
 ## License
 
-RustMix is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+`RustMix` is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**.
+
+Required Notice: Copyright (c) 2026 Héctor De Galdo Muñoz
+
+## Third-Party Notices
+
+For Phase 2 virtual audio devices, `RustMix` integrates with the **unmodified, separately signed** `usbip-win2` client driver package (`v.0.9.8.1`, <https://github.com/vadimgrn/usbip-win2>) over the standard USB/IP wire protocol on loopback (`127.0.0.1`). `usbip-win2` is licensed under the **BSD 2-Clause License** — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full copyright notice, disclaimer, and pinned SHA-256 hashes.

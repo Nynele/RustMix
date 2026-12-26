@@ -351,9 +351,10 @@ impl WasapiBackend {
 
     fn active_managers(&self) -> Vec<IAudioSessionManager2> {
         let mut managers = Vec::new();
-        if let Ok(collection) =
-            unsafe { self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
-            && let Ok(count) = unsafe { collection.GetCount() }
+        if let Ok(collection) = unsafe {
+            self.enumerator
+                .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+        } && let Ok(count) = unsafe { collection.GetCount() }
         {
             for i in 0..count {
                 if let Ok(device) = unsafe { collection.Item(i) }
@@ -424,9 +425,10 @@ impl AudioBackend for WasapiBackend {
 
     fn list_sessions(&self) -> Result<Vec<AudioSession>, AudioError> {
         let mut managers = Vec::new();
-        if let Ok(collection) =
-            unsafe { self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
-            && let Ok(count) = unsafe { collection.GetCount() }
+        if let Ok(collection) = unsafe {
+            self.enumerator
+                .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+        } && let Ok(count) = unsafe { collection.GetCount() }
         {
             for i in 0..count {
                 if let Ok(device) = unsafe { collection.Item(i) }

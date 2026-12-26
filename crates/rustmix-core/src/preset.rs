@@ -100,6 +100,7 @@ pub struct PresetLibrary {
 
 impl PresetLibrary {
     /// Library pre-populated with a minimal set of original, neutral starter presets.
+    #[allow(clippy::too_many_lines)]
     pub fn with_starter_presets() -> Self {
         let mut library = Self::default();
         for (channel, slug) in [

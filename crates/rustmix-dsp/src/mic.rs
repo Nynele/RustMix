@@ -288,11 +288,15 @@ impl NoiseSuppressor for AdaptiveNoiseSuppressor {
 
         let floor = noise_floor.max(1e-5);
         let snr = self.envelope / floor;
-        // Soft transition between 1.0x (pure noise) and 4.0x (clear speech).
-        let speech_prob = ((snr - 1.0) / 3.0).clamp(0.0, 1.0);
-        let min_gain = 0.92_f32.mul_add(-intensity.clamp(0.0, 1.0), 1.0);
+        let strength = intensity.clamp(0.0, 1.0);
+        // Scale SNR knee with intensity so high strength aggressively attenuates
+        // stationary fan/hum noise while keeping clear speech open.
+        let knee_low = strength.mul_add(1.4, 1.0);
+        let knee_span = strength.mul_add(1.8, 2.5);
+        let speech_prob = ((snr - knee_low) / knee_span).clamp(0.0, 1.0);
+        let min_gain = 0.97_f32.mul_add(-strength, 1.0);
         let target_gain = (1.0 - min_gain).mul_add(speech_prob, min_gain);
-        let c = if target_gain > self.gain { 0.90 } else { 0.992 };
+        let c = if target_gain > self.gain { 0.72 } else { 0.992 };
         self.gain = smooth(self.gain, target_gain, c);
         sample * self.gain
     }
@@ -405,8 +409,10 @@ impl MicDspChain {
         }
         let floor = self.noise_floor.max(1e-5);
         let ratio = self.bg_env / floor;
-        let open_factor = ((ratio - 1.15) / 2.2).clamp(0.0, 1.0);
-        let min_gain = 0.85_f32.mul_add(-self.config.background_reduction.amount, 1.0);
+        let amt = self.config.background_reduction.amount;
+        let open_low = amt.mul_add(1.3, 1.15);
+        let open_factor = ((ratio - open_low) / 2.6).clamp(0.0, 1.0);
+        let min_gain = 0.94_f32.mul_add(-amt, 1.0);
         let target = (1.0 - min_gain).mul_add(open_factor, min_gain);
         let c = if target > self.bg_gain {
             time_coeff(6.0, sr)
@@ -444,14 +450,26 @@ impl MicDspChain {
         x * self.impact_gain
     }
 
-    fn apply_noise_gate(&mut self, x: f32, sr: f32, effective_threshold_db: f32) -> f32 {
+    fn apply_noise_gate(
+        &mut self,
+        x: f32,
+        detect_abs: f32,
+        sr: f32,
+        effective_threshold_db: f32,
+    ) -> f32 {
         if !self.config.noise_gate.enabled {
             self.gate_open = true;
             self.gate_gain = 1.0;
             return x;
         }
-        let gate_env_c = time_coeff(5.0, sr);
-        self.gate_env = smooth(self.gate_env, x.abs(), gate_env_c);
+        // Peak-responsive envelope driven by pre-suppression input so speech
+        // always opens the gate reliably even when NC is at 100%.
+        let gate_env_c = if detect_abs > self.gate_env {
+            time_coeff(1.0, sr)
+        } else {
+            time_coeff(45.0, sr)
+        };
+        self.gate_env = smooth(self.gate_env, detect_abs, gate_env_c);
         let level_db = linear_to_db(self.gate_env);
         let close_db = effective_threshold_db - self.config.noise_gate.hysteresis_db;
 
@@ -539,11 +557,12 @@ impl MicDspChain {
             }
 
             let mut x = raw * input_gain;
-            self.bg_env = smooth(self.bg_env, x.abs(), time_coeff(12.0, sr));
+            let pre_suppression_abs = x.abs();
+            self.bg_env = smooth(self.bg_env, pre_suppression_abs, time_coeff(12.0, sr));
             let floor_c = if self.bg_env < self.noise_floor {
                 time_coeff(40.0, sr)
             } else {
-                time_coeff(2500.0, sr)
+                time_coeff(900.0, sr)
             };
             self.noise_floor = smooth(self.noise_floor, self.bg_env, floor_c)
                 .clamp(db_to_linear(-80.0), db_to_linear(-20.0));
@@ -560,7 +579,7 @@ impl MicDspChain {
 
             x = self.apply_background_reduction(x, sr);
             x = self.apply_impact_reduction(x, sr);
-            x = self.apply_noise_gate(x, sr, effective_threshold_db);
+            x = self.apply_noise_gate(x, pre_suppression_abs, sr, effective_threshold_db);
             let (compressed, gr_db) = self.apply_compressor(x, sr);
             worst_gr_db = worst_gr_db.min(gr_db);
             x = compressed.clamp(-ceiling, ceiling);
@@ -913,5 +932,200 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize");
         let decoded: MicDspConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(cfg, decoded);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn measures_gate_compressor_and_nc_attenuation() {
+        // 1. Noise gate: quiet -46 dBFS noise vs manual -20 dB threshold, range -80 dB
+        let gate_cfg = MicDspConfig {
+            noise_cancellation: NoiseCancellationConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            background_reduction: BackgroundReductionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            impact_reduction: ImpactReductionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            noise_gate: NoiseGateConfig {
+                enabled: true,
+                auto_threshold: false,
+                threshold_db: -20.0,
+                range_db: -80.0,
+                hold_ms: 80.0,
+                release_ms: 90.0,
+                ..Default::default()
+            },
+            compressor: CompressorConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut gate_chain = MicDspChain::new(48_000, &gate_cfg).expect("gate chain");
+        let mut warmup = vec![0.005_f32; 48_000]; // 1s at -46 dBFS
+        gate_chain.process_buffer(&mut warmup);
+        let mut gate_buf = vec![0.005_f32; 4_800];
+        gate_chain.process_buffer(&mut gate_buf);
+        let gm = gate_chain.meters();
+        let gate_drop = gm.input_rms_db - gm.output_rms_db;
+        println!(
+            "MEASURE GATE: in={:.1} dBFS, out={:.1} dBFS, drop={:.1} dB, open={}",
+            gm.input_rms_db, gm.output_rms_db, gate_drop, gm.gate_open
+        );
+        assert!(!gm.gate_open);
+        assert!(
+            gate_drop > 40.0,
+            "expected >40 dB gate drop, got {gate_drop}"
+        );
+
+        // 2. Compressor: loud -2 dBFS tone with level=1.0 (ratio 12:1, thr -38 dB, makeup 0 dB)
+        let comp_cfg = MicDspConfig {
+            noise_cancellation: NoiseCancellationConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            background_reduction: BackgroundReductionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            impact_reduction: ImpactReductionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            noise_gate: NoiseGateConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            compressor: CompressorConfig {
+                enabled: true,
+                threshold_db: -38.0,
+                ratio: 12.0,
+                knee_db: 6.0,
+                attack_ms: 8.0,
+                release_ms: 110.0,
+                makeup_gain_db: 0.0,
+            },
+            ..Default::default()
+        };
+        let mut comp_chain = MicDspChain::new(48_000, &comp_cfg).expect("comp chain");
+        let mut comp_warm = sine_wave(300.0, 48_000, 24_000, 0.8);
+        comp_chain.process_buffer(&mut comp_warm);
+        let mut comp_buf = sine_wave(300.0, 48_000, 4_800, 0.8);
+        comp_chain.process_buffer(&mut comp_buf);
+        let cm = comp_chain.meters();
+        let comp_drop = cm.input_peak_db - cm.output_peak_db;
+        println!(
+            "MEASURE COMP: in_peak={:.1} dBFS, out_peak={:.1} dBFS, drop={:.1} dB, gr={:.1} dB",
+            cm.input_peak_db, cm.output_peak_db, comp_drop, cm.compressor_gain_reduction_db
+        );
+        assert!(
+            comp_drop > 20.0,
+            "expected >20 dB peak drop, got {comp_drop}"
+        );
+
+        // 3. Noise cancellation (strength=1.0 driving NC + background + impact)
+        let nc_cfg = MicDspConfig {
+            noise_cancellation: NoiseCancellationConfig {
+                enabled: true,
+                intensity: 1.0,
+            },
+            background_reduction: BackgroundReductionConfig {
+                enabled: true,
+                amount: 1.0,
+            },
+            impact_reduction: ImpactReductionConfig {
+                enabled: true,
+                amount: 1.0,
+                sensitivity: 0.5,
+            },
+            noise_gate: NoiseGateConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            compressor: CompressorConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut nc_chain = MicDspChain::new(48_000, &nc_cfg).expect("nc chain");
+        // Low-level steady noise at ~-40 dBFS
+        let mut nc_warm = sine_wave(120.0, 48_000, 48_000, 0.01);
+        nc_chain.process_buffer(&mut nc_warm);
+        let mut nc_buf = sine_wave(120.0, 48_000, 4_800, 0.01);
+        nc_chain.process_buffer(&mut nc_buf);
+        let nm = nc_chain.meters();
+        let nc_drop = nm.input_rms_db - nm.output_rms_db;
+        println!(
+            "MEASURE NC: in={:.1} dBFS, out={:.1} dBFS, drop={:.1} dB, floor={:.1} dBFS",
+            nm.input_rms_db, nm.output_rms_db, nc_drop, nm.noise_floor_db
+        );
+        assert!(nc_drop > 15.0, "expected >15 dB NC drop, got {nc_drop}");
+    }
+
+    #[test]
+    fn noise_gate_passes_speech_and_gates_silence_with_nc_on() {
+        let cfg = MicDspConfig {
+            noise_cancellation: NoiseCancellationConfig {
+                enabled: true,
+                intensity: 1.0,
+            },
+            background_reduction: BackgroundReductionConfig {
+                enabled: true,
+                amount: 1.0,
+            },
+            impact_reduction: ImpactReductionConfig {
+                enabled: true,
+                amount: 1.0,
+                sensitivity: 0.5,
+            },
+            noise_gate: NoiseGateConfig {
+                enabled: true,
+                auto_threshold: false,
+                threshold_db: -38.0,
+                range_db: -80.0,
+                hold_ms: 150.0,
+                release_ms: 120.0,
+                ..Default::default()
+            },
+            compressor: CompressorConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut chain = MicDspChain::new(48_000, &cfg).expect("chain");
+        // 1. Settle on quiet room noise (-55 dBFS) -> gate MUST close
+        let mut quiet_warm = vec![0.0018_f32; 48_000];
+        chain.process_buffer(&mut quiet_warm);
+        let mut quiet = vec![0.0018_f32; 4_800];
+        chain.process_buffer(&mut quiet);
+        let qm = chain.meters();
+        println!(
+            "GATE+NC SILENCE: in={:.1} dBFS, out={:.1} dBFS, open={}",
+            qm.input_rms_db, qm.output_rms_db, qm.gate_open
+        );
+        assert!(!qm.gate_open);
+        assert!(qm.output_rms_db < -85.0);
+
+        // 2. Normal speech (-22 dBFS peak -> ~-25 dBFS RMS) -> gate MUST open & pass cleanly
+        let mut speech = sine_wave(260.0, 48_000, 12_000, 0.08);
+        chain.process_buffer(&mut speech);
+        let sm = chain.meters();
+        println!(
+            "GATE+NC SPEECH: in={:.1} dBFS, out={:.1} dBFS, open={}",
+            sm.input_rms_db, sm.output_rms_db, sm.gate_open
+        );
+        assert!(sm.gate_open);
+        assert!(
+            sm.output_rms_db > -32.0,
+            "expected voice to pass cleanly, got {:.1} dBFS",
+            sm.output_rms_db
+        );
     }
 }

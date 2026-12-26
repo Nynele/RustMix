@@ -212,11 +212,7 @@ impl WasapiThread {
 
     /// Routes a running app (`pid`) to the specified virtual render endpoint
     /// (e.g. `"RustMix - Media"`) using Windows 11's `IAudioPolicyConfigFactory`.
-    pub fn route_app_to_channel(
-        &self,
-        pid: u32,
-        endpoint_name: &str,
-    ) -> Result<(), AudioError> {
+    pub fn route_app_to_channel(&self, pid: u32, endpoint_name: &str) -> Result<(), AudioError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(WorkerCommand::RouteAppToChannel {
             pid,

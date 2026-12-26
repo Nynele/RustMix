@@ -6,9 +6,25 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+fn trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTMIX_USBIP_TRACE").is_some())
+}
+
+fn trace_t0() -> Instant {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    *T0.get_or_init(Instant::now)
+}
+
+fn trace(msg: &str) {
+    if trace_enabled() {
+        eprintln!("[usbip +{:>6}ms] {msg}", trace_t0().elapsed().as_millis());
+    }
+}
 
 use crate::protocol::{
     CmdSubmit, IsoPacketDesc, OpRequest, USBIP_DIR_IN, USBIP_DIR_OUT, UsbIpCommand, read_command,
@@ -74,6 +90,7 @@ impl UsbIpServer {
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
+        trace(&format!("server listening on {addr}"));
 
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(AtomicStats::default());
@@ -139,6 +156,7 @@ fn accept_loop(
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_nonblocking(false);
                 stats.connections_accepted.fetch_add(1, Ordering::Relaxed);
+                trace("tcp accepted");
                 let devs = devices.to_vec();
                 let s = Arc::clone(stop);
                 let st = Arc::clone(stats);
@@ -152,7 +170,7 @@ fn accept_loop(
                 }
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(1));
             }
             Err(_) => break,
         }
@@ -196,12 +214,17 @@ fn handle_connection(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .exported_device();
+            trace(&format!(
+                "OP_REQ_IMPORT busid={busid} -> sending OP_REP_IMPORT"
+            ));
             write_op_rep_import(&mut stream, Some(&exported))?;
+            trace(&format!("OP_REP_IMPORT sent busid={busid}"));
             stats.devices_attached.fetch_add(1, Ordering::Relaxed);
 
             // Allow periodic shutdown checks during idle periods.
             let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
             let mut next_iso_deadline: Option<Instant> = None;
+            let mut logged_first_urb = false;
 
             while !stop.load(Ordering::Relaxed) {
                 let cmd = match read_command(&mut stream) {
@@ -223,6 +246,13 @@ fn handle_connection(
                     }
                     UsbIpCommand::Submit(submit) => {
                         stats.urbs_handled.fetch_add(1, Ordering::Relaxed);
+                        if !logged_first_urb {
+                            logged_first_urb = true;
+                            trace(&format!(
+                                "first URB busid={busid} ep={} bmReq=0x{:02x} bReq=0x{:02x}",
+                                submit.ep, submit.setup[0], submit.setup[1]
+                            ));
+                        }
                         if submit.ep == 0 {
                             handle_control_urb(&mut stream, dev_arc, &submit)?;
                         } else {

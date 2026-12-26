@@ -138,6 +138,7 @@ pub struct AudioCaptureStream {
 impl AudioCaptureStream {
     /// Opens a shared-mode capture stream on `device_id` (or the default console
     /// capture endpoint when `device_id` is `None`).
+    #[allow(clippy::too_many_lines)]
     pub fn open(device_id: Option<&str>) -> Result<Self, AudioError> {
         let requested = device_id.map(str::to_owned);
         let (init_tx, init_rx) = mpsc::channel::<Result<(PcmFormat, String), AudioError>>();
@@ -300,6 +301,7 @@ pub struct AudioRenderStream {
 impl AudioRenderStream {
     /// Opens a shared-mode render stream on `device_id` (or the default multimedia
     /// playback endpoint when `device_id` is `None`).
+    #[allow(clippy::too_many_lines)]
     pub fn open(device_id: Option<&str>) -> Result<Self, AudioError> {
         let requested = device_id.map(str::to_owned);
         let (init_tx, init_rx) = mpsc::channel::<Result<(PcmFormat, String), AudioError>>();

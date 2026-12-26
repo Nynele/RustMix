@@ -85,7 +85,8 @@ struct RustMixApp {
     audio: Option<WasapiThread>,
     virtual_host: Option<VirtualAudioHost>,
     _dsp_controls: Option<DspHookControls>,
-    virtual_host_rx: Option<std::sync::mpsc::Receiver<Result<(VirtualAudioHost, DspHookControls), String>>>,
+    virtual_host_rx:
+        Option<std::sync::mpsc::Receiver<Result<(VirtualAudioHost, DspHookControls), String>>>,
     audio_status: String,
     last_session_poll: Instant,
     audio_live: bool,
@@ -149,19 +150,20 @@ impl RustMixApp {
 
         let pages_state = ChannelPagesState::load();
 
-        let active_tab = std::env::args()
-            .skip_while(|a| a != "--tab")
-            .nth(1)
-            .map_or(AppTab::Mixer, |tab_arg| {
-                match tab_arg.to_ascii_lowercase().as_str() {
-                    "game" => AppTab::Game,
-                    "chat" => AppTab::Chat,
-                    "media" => AppTab::Media,
-                    "aux" => AppTab::Aux,
-                    "mic" => AppTab::Mic,
-                    _ => AppTab::Mixer,
-                }
-            });
+        let active_tab =
+            std::env::args()
+                .skip_while(|a| a != "--tab")
+                .nth(1)
+                .map_or(AppTab::Mixer, |tab_arg| {
+                    match tab_arg.to_ascii_lowercase().as_str() {
+                        "game" => AppTab::Game,
+                        "chat" => AppTab::Chat,
+                        "media" => AppTab::Media,
+                        "aux" => AppTab::Aux,
+                        "mic" => AppTab::Mic,
+                        _ => AppTab::Mixer,
+                    }
+                });
 
         let mut app = Self {
             audio,

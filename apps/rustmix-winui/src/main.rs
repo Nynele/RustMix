@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod updater;
 #[path = "../../rustmix/src/virtual_bridge.rs"]
 mod virtual_bridge;
 
@@ -13,8 +14,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustmix_audio::{
@@ -26,17 +26,20 @@ use rustmix_core::{
     ParametricEq, SpatialMode,
 };
 use rustmix_dsp::MicMeters;
-use rustmix_virtual::{RustMixChannel, VirtualAudioHost};
+use rustmix_virtual::{BridgeControlsState, RustMixChannel, VirtualAudioHost};
 use serde::{Deserialize, Serialize};
-use virtual_bridge::{DspHookControls, is_virtual_device, start_virtual_host_deferred};
+use virtual_bridge::{
+    DspHookControls, is_virtual_device, start_virtual_host_deferred_with_controls,
+};
 use windows_reactor::{
     App, Application, ApplicationContext, ApplicationView, ApplicationViewContext, Border, Button,
-    Canvas, Color, ComboBox, Component, ComponentContext, Ellipse, Grid, GridLength,
-    HorizontalAlignment, Key, LocalSender, Menu, MenuItem, NavigationView,
-    NavigationViewBackButtonVisible, NavigationViewItem, NavigationViewPaneDisplayMode, NotifyIcon,
-    Orientation, PointerEventInfo, Rectangle, ScreenPoint, ScrollBarVisibility, ScrollViewer,
-    Slider, StackPanel, Symbol, SystemBackdrop, TextBlock, ToggleSwitch, VerticalAlignment, View,
-    ViewContext, WindowTheme, WindowVisuals,
+    Canvas, Color, ComboBox, Component, ComponentContext, Ellipse, FontIcon, Grid, GridLength,
+    HorizontalAlignment, InputSystemCursorShape, Key, Line, LocalSender, Menu, MenuItem,
+    NavigationView, NavigationViewBackButtonVisible, NavigationViewItem,
+    NavigationViewPaneDisplayMode, NotifyIcon, Orientation, PointerEventInfo, Rectangle,
+    ScreenPoint, ScrollBarVisibility, ScrollViewer, Slider, StackPanel, Symbol, SystemBackdrop,
+    TextAlignment, TextBlock, TextBox, TextWrapping, TitleBar, ToggleSwitch, VerticalAlignment,
+    View, ViewContext, WindowTheme, WindowTitleBarHeight, WindowVisuals,
 };
 
 const DEFAULT_ACCENT: [u8; 3] = [245, 148, 66];
@@ -49,6 +52,14 @@ const ACCENT_PRESETS: [(&str, [u8; 3]); 6] = [
     ("Teal", [0, 168, 162]),
 ];
 const EQ_LABELS: [&str; 5] = ["80 Hz", "260 Hz", "1 kHz", "4 kHz", "12 kHz"];
+const EQ_PRESETS: [(&str, [f64; 5]); 6] = [
+    ("Flat", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("Bass Boost", [7.0, 4.5, 0.5, -0.5, 0.0]),
+    ("Vocal Clarity", [-2.0, 1.5, 4.5, 3.0, 1.0]),
+    ("FPS Footsteps", [-3.0, 0.0, 3.5, 5.5, 2.5]),
+    ("Warm", [3.5, 2.5, 0.5, -1.5, -2.5]),
+    ("Bright", [-1.0, -0.5, 1.0, 3.5, 5.5]),
+];
 
 fn log_line(msg: &str) {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -64,7 +75,6 @@ fn log_line(msg: &str) {
     }
 }
 
-const CHANNEL_PAGE_MAX_WIDTH: f64 = 1020.0;
 const CHANNEL_PAGE_PADDING: f64 = 24.0;
 const CHANNEL_PAGE_SPACING: f64 = 16.0;
 
@@ -188,6 +198,10 @@ struct WinUiConfig {
     cached_playback_names: Vec<String>,
     #[serde(default)]
     cached_capture_names: Vec<String>,
+    #[serde(default)]
+    update_channel: updater::UpdateChannel,
+    #[serde(default = "default_true")]
+    check_updates_on_startup: bool,
 }
 
 impl Default for WinUiConfig {
@@ -220,6 +234,8 @@ impl Default for WinUiConfig {
             minimize_to_tray: true,
             cached_playback_names: Vec::new(),
             cached_capture_names: Vec::new(),
+            update_channel: updater::UpdateChannel::Stable,
+            check_updates_on_startup: true,
         }
     }
 }
@@ -266,7 +282,7 @@ impl WinUiConfig {
         };
         for vol in cfg.channel_volumes.values_mut() {
             *vol = if vol.is_finite() {
-                vol.clamp(0.0, 1.0)
+                vol.clamp(0.0, 1.5)
             } else {
                 1.0
             };
@@ -294,7 +310,7 @@ impl WinUiConfig {
 
     fn capture_states(&mut self, states: &[ChannelState]) {
         for st in states {
-            self.channel_volumes.insert(st.id, st.volume());
+            self.channel_volumes.entry(st.id).or_insert(st.volume());
             self.channel_mutes.insert(st.id, st.muted);
         }
     }
@@ -314,10 +330,10 @@ impl WinUiConfig {
 const SESSION_HOLD_SECS: u64 = 3;
 /// Adaptive UI tick intervals so WinUI 3 animates meters at ~60 fps during
 /// audio playback and drops to low overhead while idle or on static pages.
-const TICK_ACTIVE_MS: u64 = 16; // ~60 fps when live meters / Mic waveform are moving
-const TICK_IDLE_MS: u64 = 400; // 2.5 Hz when Mixer is silent
+const TICK_ACTIVE_MS: u64 = 33; // ~30 fps smooth dt-interpolated meters (low UI thread load)
+const TICK_IDLE_MS: u64 = 450; // ~2.2 Hz when Mixer is silent
 const TICK_STATIC_PAGE_MS: u64 = 1500; // 0.67 Hz on Game/Chat/Media/Aux/Settings
-const SESSION_POLL_INTERVAL_MS: u64 = 2000;
+const SESSION_POLL_INTERVAL_MS: u64 = 4000;
 const METER_ATTACK_TAU_S: f32 = 0.018;
 const METER_DECAY_TAU_S: f32 = 0.22;
 const PEAK_HOLD_SECS: f32 = 0.65;
@@ -358,6 +374,34 @@ enum Msg {
         id: ChannelId,
         value: f64,
     },
+    StartEditVolume(ChannelId),
+    VolumeTextChanged {
+        id: ChannelId,
+        text: String,
+    },
+    CommitVolumeEdit(ChannelId),
+    FaderPointerDown {
+        id: ChannelId,
+        y: f64,
+    },
+    FaderPointerMove {
+        id: ChannelId,
+        y: f64,
+        pressed: bool,
+    },
+    FaderPointerUp,
+    EqGraphPointerDown {
+        id: ChannelId,
+        x: f64,
+        y: f64,
+    },
+    EqGraphPointerMove {
+        id: ChannelId,
+        x: f64,
+        y: f64,
+        pressed: bool,
+    },
+    EqGraphPointerUp,
     ToggleMute(ChannelId),
     SetChatMix(f64),
     ToggleDarkMode(bool),
@@ -378,6 +422,7 @@ enum Msg {
         band: usize,
         db: f64,
     },
+    ApplyEqPreset(ChannelId, usize),
     ResetEq(ChannelId),
     ToggleSpatial(ChannelId, bool),
     SetSpatialHeadphones(ChannelId, bool),
@@ -396,6 +441,11 @@ enum Msg {
     ToggleStartWithWindows(bool),
     ToggleStartInBackground(bool),
     ToggleMinimizeToTray(bool),
+    CheckForUpdates,
+    SetUpdateChannel(updater::UpdateChannel),
+    ToggleCheckUpdatesOnStartup(bool),
+    InstallUpdate,
+    DismissUpdate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,6 +474,7 @@ struct RustMixWinUi {
     session_hold: HashMap<String, (AudioSession, Instant)>,
     assignments: HashMap<String, ChannelId>,
     routed_pids: HashMap<u32, ChannelId>,
+    ring_origin: HashMap<String, ChannelId>,
     mic_waveform: Vec<f32>,
     mic_meters: MicMeters,
     display_peaks: [f32; 6],
@@ -434,17 +485,104 @@ struct RustMixWinUi {
     frame_time_samples: u32,
     last_session_poll: Instant,
     drag: Option<DragState>,
+    editing_vol: Option<ChannelId>,
+    editing_vol_text: String,
+    dragging_fader: Option<ChannelId>,
+    dragging_eq: Option<(ChannelId, usize)>,
     chat_mix: ChatMix,
     defaults: DefaultEndpointStatus,
     banner_note: Option<String>,
+    pending_auto_defaults_until: Option<Instant>,
+    last_defaults_retry: Option<Instant>,
     page: Page,
     config: WinUiConfig,
+    updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
+}
+
+#[derive(Clone, Debug)]
+struct UpdaterUiState {
+    busy: bool,
+    status: String,
+    last_checked: String,
+    progress_pct: Option<f64>,
+    available: Option<updater::AvailableUpdate>,
+    dismissed: bool,
+}
+
+impl Default for UpdaterUiState {
+    fn default() -> Self {
+        Self {
+            busy: false,
+            status: "Ready to check for updates.".to_owned(),
+            last_checked: "Never".to_owned(),
+            progress_pct: None,
+            available: None,
+            dismissed: false,
+        }
+    }
+}
+
+fn current_time_label() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let hh = (secs / 3600) % 24;
+    let mm = (secs / 60) % 60;
+    format!("{hh:02}:{mm:02} UTC")
 }
 
 impl RustMixWinUi {
     const fn accent_color(&self) -> Color {
         let [r, g, b] = self.config.accent_rgb;
         Color { a: 255, r, g, b }
+    }
+
+    fn spawn_update_check(&self) {
+        let channel = self.config.update_channel;
+        let st_arc = std::sync::Arc::clone(&self.updater_state);
+        if let Ok(mut st) = st_arc.lock() {
+            if st.busy {
+                return;
+            }
+            st.busy = true;
+            st.progress_pct = Some(15.0);
+            st.status = format!("Checking GitHub Releases ({} channel)…", channel.label());
+        }
+        let _ = std::thread::Builder::new()
+            .name("rustmix-update-check".to_owned())
+            .spawn(move || {
+                let current = env!("CARGO_PKG_VERSION");
+                let res = updater::check_for_update(current, channel);
+                let checked_at = current_time_label();
+                if let Ok(mut st) = st_arc.lock() {
+                    st.busy = false;
+                    st.progress_pct = None;
+                    st.last_checked = checked_at;
+                    match res {
+                        Ok(Some(info)) => {
+                            st.status = format!(
+                                "Update available: {} ({} channel, current v{}). Click Download & Install to update.",
+                                info.tag,
+                                channel.label(),
+                                current
+                            );
+                            st.dismissed = false;
+                            st.available = Some(info);
+                        }
+                        Ok(None) => {
+                            st.available = None;
+                            st.status = format!(
+                                "Up to date (v{}, {} channel).",
+                                current,
+                                channel.label()
+                            );
+                        }
+                        Err(err) => {
+                            st.status = format!("Update check skipped: {err}");
+                        }
+                    }
+                }
+            });
     }
 
     fn refresh_audio(&mut self) {
@@ -552,7 +690,12 @@ impl RustMixWinUi {
             let pid = s.pid;
             self.assignments.entry(s.id.clone()).or_insert(assigned);
             self.session_hold.insert(s.id.clone(), (s, now));
-            if self.routed_pids.get(&pid).copied() != Some(assigned)
+            let devices_ready = self
+                .virtual_host
+                .as_ref()
+                .is_some_and(|h| h.attached_count() >= 5);
+            if devices_ready
+                && self.routed_pids.get(&pid).copied() != Some(assigned)
                 && let Some(ep) = virtual_endpoint_name(assigned)
             {
                 match audio.route_app_to_channel(pid, ep) {
@@ -602,16 +745,35 @@ impl RustMixWinUi {
     }
 
     fn apply_channel_audio(&mut self, id: ChannelId) {
-        let (master_vol, master_muted) = self
+        let master_vol = self
+            .config
+            .channel_volumes
+            .get(&ChannelId::Master)
+            .copied()
+            .or_else(|| {
+                self.states
+                    .iter()
+                    .find(|s| s.id == ChannelId::Master)
+                    .map(ChannelState::volume)
+            })
+            .unwrap_or(1.0_f32)
+            .clamp(0.0, 1.5);
+        let master_muted = self
             .states
             .iter()
             .find(|s| s.id == ChannelId::Master)
-            .map_or((1.0_f32, false), |s| (s.volume(), s.muted));
+            .is_some_and(|s| s.muted);
 
         let Some(state) = self.states.iter().find(|s| s.id == id) else {
             return;
         };
-        let ch_vol = state.volume();
+        let ch_vol = self
+            .config
+            .channel_volumes
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| state.volume())
+            .clamp(0.0, 1.5);
         let ch_muted = state.muted;
 
         if let Some(host) = self.virtual_host.as_ref() {
@@ -952,13 +1114,16 @@ impl RustMixWinUi {
                                 .spacing(2.0)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .children((
-                                    TextBlock::new(stage).font_size(13.0).semi_bold(),
-                                    TextBlock::new("Window ready — virtual devices attach in parallel without blocking the UI.")
+                                    TextBlock::new()
+                                        .text(stage)
+                                        .text_wrapping(TextWrapping::Wrap)
+                                        .font_size(13.0),
+                                    TextBlock::new().text("Window ready — virtual devices attach in parallel without blocking the UI.")
                                         .font_size(11.5)
                                         .opacity(0.78),
                                 ))
                                 .grid_column(1),
-                            TextBlock::new(format!("{elapsed_ms} ms"))
+                            TextBlock::new().text(format!("{elapsed_ms} ms"))
                                 .font_size(11.5)
                                 .opacity(0.75)
                                 .vertical_alignment(VerticalAlignment::Center)
@@ -968,6 +1133,69 @@ impl RustMixWinUi {
                 .into();
         }
         if self.defaults.all_configured() {
+            // Show non-blocking update prompt banner only if an update was found
+            // and the user has not dismissed it. Never installs without user click.
+            let avail = self
+                .updater_state
+                .lock()
+                .ok()
+                .and_then(|st| (!st.dismissed).then(|| st.available.clone()).flatten());
+            if let Some(info) = avail {
+                let accent = self.accent_color();
+                let bar_bg = Color {
+                    a: if self.config.dark_mode { 40 } else { 26 },
+                    r: accent.r,
+                    g: accent.g,
+                    b: accent.b,
+                };
+                return Border::new()
+                    .background(bar_bg)
+                    .border_brush(accent)
+                    .border_thickness(1.0)
+                    .corner_radius(6.0)
+                    .padding(12.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .content(
+                        Grid::new()
+                            .columns([
+                                GridLength::Auto,
+                                GridLength::Star(1.0),
+                                GridLength::Auto,
+                                GridLength::Auto,
+                            ])
+                            .column_spacing(10.0)
+                            .children((
+                                Rectangle::new()
+                                    .width(4.0)
+                                    .height(24.0)
+                                    .radius_x(2.0)
+                                    .radius_y(2.0)
+                                    .fill(accent)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                                TextBlock::new()
+                                    .text(format!(
+                                        "Update available: {} ({} channel). Download, verify SHA-256, and install silently?",
+                                        info.tag,
+                                        self.config.update_channel.label()
+                                    ))
+                                    .text_wrapping(TextWrapping::Wrap)
+                                    .font_size(13.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(1),
+                                Button::new()
+                                    .content("Install update")
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .on_click(ctx.message(Msg::InstallUpdate))
+                                    .grid_column(2),
+                                Button::new()
+                                    .content("Dismiss")
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .on_click(ctx.message(Msg::DismissUpdate))
+                                    .grid_column(3),
+                            )),
+                    )
+                    .into();
+            }
             return StackPanel::new().into();
         }
         let mut msg =
@@ -1020,6 +1248,7 @@ impl RustMixWinUi {
                             .grid_column(0),
                         TextBlock::new()
                             .text(msg)
+                            .text_wrapping(TextWrapping::Wrap)
                             .font_size(13.0)
                             .vertical_alignment(VerticalAlignment::Center)
                             .grid_column(1),
@@ -1164,8 +1393,15 @@ impl RustMixWinUi {
                     StackPanel::new().spacing(4.0).children(apps).into()
                 };
 
+                let vol_f32 = self
+                    .config
+                    .channel_volumes
+                    .get(&ch_id)
+                    .copied()
+                    .unwrap_or_else(|| state.volume())
+                    .clamp(0.0, 1.5);
                 #[allow(clippy::cast_possible_truncation)]
-                let pct = (state.volume() * 100.0).round() as i32;
+                let pct = (vol_f32 * 100.0).round() as i32;
 
                 let is_drop_target = self.drag.as_ref().is_some_and(|d| {
                     d.target == ch_id
@@ -1179,11 +1415,19 @@ impl RustMixWinUi {
                     ChannelId::Game | ChannelId::Chat | ChannelId::Media | ChannelId::Aux
                 );
 
+                let meter_slot = match ch_id {
+                    ChannelId::Master => 0,
+                    ChannelId::Game => 1,
+                    ChannelId::Chat => 2,
+                    ChannelId::Media => 3,
+                    ChannelId::Aux => 4,
+                    ChannelId::Mic => 5,
+                };
                 let meter_peak = if state.muted {
                     0.0
                 } else {
                     self.display_peaks
-                        .get(idx)
+                        .get(meter_slot)
                         .copied()
                         .unwrap_or(0.0)
                         .clamp(0.0, 1.0)
@@ -1192,7 +1436,7 @@ impl RustMixWinUi {
                     0.0
                 } else {
                     self.peak_holds
-                        .get(idx)
+                        .get(meter_slot)
                         .copied()
                         .unwrap_or(0.0)
                         .clamp(0.0, 1.0)
@@ -1218,6 +1462,7 @@ impl RustMixWinUi {
                 } else {
                     ch_dot_color
                 };
+                // 100% nominal mark + subtle grey extension zone (100%–150%) on meter rail
                 let mut meter_children: Vec<View> = vec![
                     Rectangle::new()
                         .width(8.0)
@@ -1227,6 +1472,32 @@ impl RustMixWinUi {
                         .fill(self.subtle_surface())
                         .canvas_left(0.0)
                         .canvas_top(0.0)
+                        .into(),
+                    Rectangle::new()
+                        .width(8.0)
+                        .height(meter_h * (50.0 / 150.0))
+                        .radius_x(4.0)
+                        .radius_y(0.0)
+                        .fill(Color {
+                            a: 48,
+                            r: 160,
+                            g: 166,
+                            b: 178,
+                        })
+                        .canvas_left(0.0)
+                        .canvas_top(0.0)
+                        .into(),
+                    Rectangle::new()
+                        .width(10.0)
+                        .height(1.5)
+                        .fill(Color {
+                            a: 185,
+                            r: 220,
+                            g: 224,
+                            b: 232,
+                        })
+                        .canvas_left(-1.0)
+                        .canvas_top(meter_h * (50.0 / 150.0))
                         .into(),
                 ];
                 if meter_fill_h > 0.5 {
@@ -1266,27 +1537,142 @@ impl RustMixWinUi {
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_column(1)
                     .children(meter_children);
+                let fader_w = 34.0_f64;
+                let track_w = 6.0_f64;
+                let track_x = (fader_w - track_w) * 0.5;
+                let tick_y = fader_y_from_pct(100.0);
+                let thumb_y = fader_y_from_pct(f64::from(vol_f32) * 100.0);
+                let fill_top = thumb_y.max(tick_y);
+                let fill_h = (meter_h - fill_top).max(0.0);
+                // Follow the single user-selected accent color everywhere (logo, faders, EQ, tray).
+                let blue_fill = accent;
+                let boost_zone_bg = Color {
+                    a: 95,
+                    r: 138,
+                    g: 144,
+                    b: 158,
+                };
+                let base_track_bg = Color {
+                    a: 55,
+                    r: 160,
+                    g: 166,
+                    b: 178,
+                };
+                let tick_color = Color {
+                    a: 215,
+                    r: 225,
+                    g: 230,
+                    b: 238,
+                };
+                let mut fader_children: Vec<View> = vec![
+                    // Lower 0-100% track
+                    Rectangle::new()
+                        .width(track_w)
+                        .height(meter_h - tick_y)
+                        .radius_x(3.0)
+                        .radius_y(3.0)
+                        .fill(base_track_bg)
+                        .canvas_left(track_x)
+                        .canvas_top(tick_y)
+                        .into(),
+                    // Upper 100-150% grey extension zone
+                    Rectangle::new()
+                        .width(track_w)
+                        .height(tick_y)
+                        .radius_x(3.0)
+                        .radius_y(3.0)
+                        .fill(boost_zone_bg)
+                        .canvas_left(track_x)
+                        .canvas_top(0.0)
+                        .into(),
+                ];
+                if fill_h > 0.5 {
+                    fader_children.push(
+                        Rectangle::new()
+                            .width(track_w)
+                            .height(fill_h)
+                            .radius_x(3.0)
+                            .radius_y(3.0)
+                            .fill(blue_fill)
+                            .canvas_left(track_x)
+                            .canvas_top(fill_top)
+                            .into(),
+                    );
+                }
+                // Crisp tick mark at 100%
+                fader_children.push(
+                    Rectangle::new()
+                        .width(18.0)
+                        .height(1.5)
+                        .fill(tick_color)
+                        .canvas_left((fader_w - 18.0) * 0.5)
+                        .canvas_top(tick_y - 0.75)
+                        .into(),
+                );
+                // Draggable thumb knob
+                let thumb_size = 18.0_f64;
+                let thumb_stroke = if f64::from(vol_f32) > 1.005 {
+                    Color {
+                        a: 255,
+                        r: 185,
+                        g: 192,
+                        b: 205,
+                    }
+                } else {
+                    blue_fill
+                };
+                fader_children.push(
+                    Ellipse::new()
+                        .width(thumb_size)
+                        .height(thumb_size)
+                        .fill(Color {
+                            a: 255,
+                            r: 245,
+                            g: 247,
+                            b: 250,
+                        })
+                        .stroke(thumb_stroke)
+                        .stroke_thickness(2.5)
+                        .canvas_left((fader_w - thumb_size) * 0.5)
+                        .canvas_top((thumb_y - thumb_size * 0.5).clamp(0.0, meter_h - thumb_size))
+                        .into(),
+                );
+                let fader_canvas = Border::new()
+                    .background(Color {
+                        a: 1,
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                    })
+                    .width(fader_w)
+                    .height(meter_h)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
+                        Msg::FaderPointerDown { id: ch_id, y: ev.y }
+                    }))
+                    .on_pointer_moved(ctx.callback(move |ev: PointerEventInfo| {
+                        Msg::FaderPointerMove {
+                            id: ch_id,
+                            y: ev.y,
+                            pressed: ev.is_left_button_pressed,
+                        }
+                    }))
+                    .on_pointer_released(ctx.callback(|_: PointerEventInfo| Msg::FaderPointerUp))
+                    .grid_column(0)
+                    .content(
+                        Canvas::new()
+                            .width(fader_w)
+                            .height(meter_h)
+                            .children(fader_children),
+                    );
                 let fader_row = Grid::new()
                     .columns([GridLength::Auto, GridLength::Auto])
                     .column_spacing(10.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_row(2)
-                    .children((
-                        Slider::new()
-                            .orientation(Orientation::Vertical)
-                            .minimum(0.0)
-                            .maximum(100.0)
-                            .height(meter_h)
-                            .horizontal_alignment(HorizontalAlignment::Center)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .value(f64::from(state.volume()) * 100.0)
-                            .grid_column(0)
-                            .on_value_changed(
-                                ctx.callback(move |value| Msg::ChannelVolume { id: ch_id, value }),
-                            ),
-                        meter_bar,
-                    ));
+                    .children((fader_canvas, meter_bar));
 
                 Border::new()
                     .background(self.card_bg())
@@ -1352,6 +1738,7 @@ impl RustMixWinUi {
                                 ComboBox::new()
                                     .header("Device")
                                     .placeholder_text("Select device")
+                                    .is_editable(false)
                                     .horizontal_alignment(HorizontalAlignment::Stretch)
                                     .items_source(names)
                                     .selected_index(selected)
@@ -1364,19 +1751,82 @@ impl RustMixWinUi {
                                     })),
                                 fader_row,
                                 Grid::new()
-                                    .columns([GridLength::Star(1.0), GridLength::Auto])
-                                    .column_spacing(8.0)
+                                    .columns([
+                                        GridLength::Pixel(64.0),
+                                        GridLength::Star(1.0),
+                                        GridLength::Auto,
+                                    ])
+                                    .column_spacing(6.0)
+                                    .height(32.0)
                                     .grid_row(3)
                                     .children((
-                                        TextBlock::new()
-                                            .text(format!("{pct}%"))
-                                            .font_size(15.0)
-                                            .vertical_alignment(VerticalAlignment::Center)
-                                            .grid_column(0),
+                                        if self.editing_vol == Some(ch_id) {
+                                            View::from(
+                                                TextBox::new()
+                                                    .text(self.editing_vol_text.as_str())
+                                                    .placeholder_text("0-150")
+                                                    .width(64.0)
+                                                    .max_width(64.0)
+                                                    .height(30.0)
+                                                    .text_alignment(TextAlignment::Center)
+                                                    .vertical_alignment(VerticalAlignment::Center)
+                                                    .grid_column(0)
+                                                    .on_text_changed(ctx.callback(
+                                                        move |text: Rc<str>| {
+                                                            Msg::VolumeTextChanged {
+                                                                id: ch_id,
+                                                                text: text.to_string(),
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                        } else {
+                                            Border::new()
+                                                .background(Color {
+                                                    a: 1,
+                                                    r: 0,
+                                                    g: 0,
+                                                    b: 0,
+                                                })
+                                                .corner_radius(4.0)
+                                                .padding(2.0)
+                                                .horizontal_alignment(HorizontalAlignment::Left)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .on_pointer_pressed(ctx.callback(
+                                                    move |_: PointerEventInfo| {
+                                                        Msg::StartEditVolume(ch_id)
+                                                    },
+                                                ))
+                                                .content(
+                                                    TextBlock::new()
+                                                        .text(format!("{pct}%"))
+                                                        .font_size(15.0)
+                                                        .foreground(if pct > 100 {
+                                                            accent
+                                                        } else if self.config.dark_mode {
+                                                            Color {
+                                                                a: 255,
+                                                                r: 242,
+                                                                g: 244,
+                                                                b: 248,
+                                                            }
+                                                        } else {
+                                                            Color {
+                                                                a: 255,
+                                                                r: 24,
+                                                                g: 26,
+                                                                b: 32,
+                                                            }
+                                                        }),
+                                                )
+                                                .grid_column(0)
+                                                .into()
+                                        },
                                         Button::new()
                                             .content(if state.muted { "Muted" } else { "Mute" })
+                                            .vertical_alignment(VerticalAlignment::Center)
                                             .on_click(ctx.message(Msg::ToggleMute(ch_id)))
-                                            .grid_column(1),
+                                            .grid_column(2),
                                     )),
                                 Rectangle::new()
                                     .height(1.0)
@@ -1509,40 +1959,41 @@ impl RustMixWinUi {
             .unwrap_or_default();
         let accent = self.accent_color();
 
-        let eq_sliders: Vec<View> = EQ_LABELS
+        let eq_top_labels: Vec<View> = EQ_LABELS
             .iter()
             .enumerate()
             .map(|(band, label)| {
                 let db = page.eq_gains_db[band];
                 StackPanel::new()
-                    .spacing(6.0)
+                    .spacing(2.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .grid_column(i32::try_from(band).unwrap_or(0))
                     .children((
                         TextBlock::new()
-                            .text(format!("{db:+.1} dB"))
-                            .font_size(12.0)
-                            .width(56.0)
-                            .horizontal_alignment(HorizontalAlignment::Center),
-                        Slider::new()
-                            .orientation(Orientation::Vertical)
-                            .minimum(-12.0)
-                            .maximum(12.0)
-                            .step_frequency(0.5)
-                            .height(128.0)
-                            .is_enabled(page.eq_enabled)
-                            .horizontal_alignment(HorizontalAlignment::Center)
-                            .value(db)
-                            .on_value_changed(ctx.callback(move |v| Msg::SetEqBand {
-                                id,
-                                band,
-                                db: v,
-                            })),
-                        TextBlock::new()
                             .text(*label)
-                            .font_size(12.0)
-                            .width(48.0)
+                            .font_size(11.5)
                             .foreground(self.muted_text())
+                            .horizontal_alignment(HorizontalAlignment::Center),
+                        TextBlock::new()
+                            .text(format!("{db:+.1} dB"))
+                            .font_size(13.0)
+                            .foreground(if page.eq_enabled && db.abs() > 0.05 {
+                                accent
+                            } else if self.config.dark_mode {
+                                Color {
+                                    a: 255,
+                                    r: 242,
+                                    g: 244,
+                                    b: 248,
+                                }
+                            } else {
+                                Color {
+                                    a: 255,
+                                    r: 24,
+                                    g: 26,
+                                    b: 32,
+                                }
+                            })
                             .horizontal_alignment(HorizontalAlignment::Center),
                     ))
                     .into()
@@ -1555,41 +2006,81 @@ impl RustMixWinUi {
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .children((
                     Grid::new()
-                        .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto])
+                        .columns([
+                            GridLength::Star(1.0),
+                            GridLength::Auto,
+                            GridLength::Auto,
+                            GridLength::Auto,
+                        ])
                         .column_spacing(12.0)
                         .children((
                             StackPanel::new().spacing(2.0).grid_column(0).children((
                                 TextBlock::new().text("Parametric EQ").font_size(16.0),
                                 TextBlock::new()
-                                    .text("5-band live equalizer routed to this channel")
+                                    .text("Drag any point on the curve or pick a preset")
                                     .font_size(12.0)
                                     .foreground(self.muted_text()),
                             )),
+                            ComboBox::new()
+                                .placeholder_text("Preset")
+                                .is_editable(false)
+                                .width(148.0)
+                                .is_enabled(page.eq_enabled)
+                                .items_source(
+                                    EQ_PRESETS
+                                        .iter()
+                                        .map(|(n, _)| (*n).to_string())
+                                        .collect::<Vec<_>>(),
+                                )
+                                .selected_index(EQ_PRESETS.iter().position(|(_, vals)| {
+                                    vals.iter()
+                                        .zip(page.eq_gains_db.iter())
+                                        .all(|(a, b)| (a - b).abs() < 0.05)
+                                }))
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_selection_changed(ctx.callback(move |idx: Option<usize>| {
+                                    idx.map_or(Msg::Noop, |p| Msg::ApplyEqPreset(id, p))
+                                }))
+                                .grid_column(1),
                             ToggleSwitch::new()
                                 .on_content("On")
                                 .off_content("Off")
                                 .is_on(page.eq_enabled)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .on_toggled(ctx.callback(move |v| Msg::ToggleEq(id, v)))
-                                .grid_column(1),
+                                .grid_column(2),
                             Button::new()
                                 .content("Reset")
                                 .is_enabled(page.eq_enabled)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .on_click(ctx.message(Msg::ResetEq(id)))
-                                .grid_column(2),
+                                .grid_column(3),
                         )),
                     Border::new()
                         .background(self.subtle_surface())
-                        .corner_radius(6.0)
-                        .padding(12.0)
+                        .corner_radius(8.0)
+                        .padding(14.0)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .content(draw_eq_bars(&page.eq_gains_db, page.eq_enabled, accent)),
-                    Grid::new()
-                        .columns([GridLength::Star(1.0); 5])
-                        .column_spacing(8.0)
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .children(eq_sliders),
+                        .content(
+                            StackPanel::new()
+                                .spacing(8.0)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .children((
+                                    Grid::new()
+                                        .columns([GridLength::Star(1.0); 5])
+                                        .column_spacing(4.0)
+                                        .width(EQ_GRAPH_W)
+                                        .horizontal_alignment(HorizontalAlignment::Center)
+                                        .children(eq_top_labels),
+                                    draw_eq_bars(
+                                        id,
+                                        &page.eq_gains_db,
+                                        page.eq_enabled,
+                                        accent,
+                                        ctx,
+                                    ),
+                                )),
+                        ),
                 ))
                 .into(),
         );
@@ -1751,11 +2242,12 @@ impl RustMixWinUi {
         );
 
         ScrollViewer::new()
+            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .content(
                 Border::new()
                     .padding(CHANNEL_PAGE_PADDING)
-                    .max_width(CHANNEL_PAGE_MAX_WIDTH)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .content(
                         StackPanel::new()
@@ -1929,11 +2421,12 @@ impl RustMixWinUi {
         );
 
         ScrollViewer::new()
+            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .content(
                 Border::new()
                     .padding(CHANNEL_PAGE_PADDING)
-                    .max_width(CHANNEL_PAGE_MAX_WIDTH)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .content(
                         StackPanel::new()
@@ -2018,6 +2511,7 @@ impl RustMixWinUi {
 
         ScrollViewer::new()
             .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .content(
                 Border::new()
@@ -2197,6 +2691,154 @@ impl RustMixWinUi {
                                         ))
                                         .into(),
                                 ),
+                                self.settings_card(
+                                    StackPanel::new()
+                                        .spacing(12.0)
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .children({
+                                            let up = self
+                                                .updater_state
+                                                .lock()
+                                                .map(|s| s.clone())
+                                                .unwrap_or_default();
+                                            let cur_ch = self.config.update_channel;
+                                            let ch_btns: Vec<View> = updater::UpdateChannel::ALL
+                                                .into_iter()
+                                                .map(|ch| {
+                                                    let label = if ch == cur_ch {
+                                                        format!("• {} ({})", ch.label(), ch.branch_name())
+                                                    } else {
+                                                        format!("{} ({})", ch.label(), ch.branch_name())
+                                                    };
+                                                    Button::new()
+                                                        .content(label)
+                                                        .on_click(ctx.message(Msg::SetUpdateChannel(ch)))
+                                                        .into()
+                                                })
+                                                .collect();
+                                            let mut items: Vec<View> = vec![
+                                                Grid::new()
+                                                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                                                    .children((
+                                                        StackPanel::new()
+                                                            .spacing(2.0)
+                                                            .grid_column(0)
+                                                            .children((
+                                                                TextBlock::new()
+                                                                    .text("Updates")
+                                                                    .font_size(16.0),
+                                                                TextBlock::new()
+                                                                    .text("Checks GitHub Releases (Nynele/RustMix). Verifies SHA-256 and preserves config. Never installs without your consent.")
+                                                                    .text_wrapping(TextWrapping::Wrap)
+                                                                    .font_size(12.0)
+                                                                    .foreground(self.muted_text()),
+                                                            )),
+                                                        TextBlock::new()
+                                                            .text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                                            .font_size(13.0)
+                                                            .foreground(self.muted_text())
+                                                            .vertical_alignment(VerticalAlignment::Center)
+                                                            .grid_column(1),
+                                                    ))
+                                                    .into(),
+                                                StackPanel::new()
+                                                    .spacing(6.0)
+                                                    .children((
+                                                        TextBlock::new()
+                                                            .text("Release channel")
+                                                            .font_size(13.0),
+                                                        StackPanel::new()
+                                                            .orientation(Orientation::Horizontal)
+                                                            .spacing(8.0)
+                                                            .children(ch_btns),
+                                                    ))
+                                                    .into(),
+                                                ToggleSwitch::new()
+                                                    .header("Auto-check on startup")
+                                                    .on_content("On")
+                                                    .off_content("Off")
+                                                    .is_on(self.config.check_updates_on_startup)
+                                                    .on_toggled(
+                                                        ctx.callback(Msg::ToggleCheckUpdatesOnStartup),
+                                                    )
+                                                    .into(),
+                                                Grid::new()
+                                                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                                                    .children((
+                                                        TextBlock::new()
+                                                            .text(up.status)
+                                                            .text_wrapping(TextWrapping::Wrap)
+                                                            .font_size(12.0)
+                                                            .grid_column(0),
+                                                        TextBlock::new()
+                                                            .text(format!("Last checked: {}", up.last_checked))
+                                                            .font_size(11.0)
+                                                            .foreground(self.muted_text())
+                                                            .vertical_alignment(VerticalAlignment::Center)
+                                                            .grid_column(1),
+                                                    ))
+                                                    .into(),
+                                            ];
+                                            if let Some(pct) = up.progress_pct {
+                                                items.push(
+                                                    StackPanel::new()
+                                                        .spacing(4.0)
+                                                        .children((
+                                                            TextBlock::new()
+                                                                .text(format!("Progress: {pct:.0}%"))
+                                                                .font_size(11.0)
+                                                                .foreground(self.muted_text()),
+                                                            Slider::new()
+                                                                .minimum(0.0)
+                                                                .maximum(100.0)
+                                                                .value(pct)
+                                                                .is_enabled(false)
+                                                                .horizontal_alignment(HorizontalAlignment::Stretch),
+                                                        ))
+                                                        .into(),
+                                                );
+                                            }
+                                            let mut action_btns: Vec<View> = vec![
+                                                Button::new()
+                                                    .content(if up.busy {
+                                                        "Working…"
+                                                    } else {
+                                                        "Check now"
+                                                    })
+                                                    .is_enabled(!up.busy)
+                                                    .on_click(ctx.message(Msg::CheckForUpdates))
+                                                    .into(),
+                                            ];
+                                            if let Some(ref info) = up.available {
+                                                action_btns.push(
+                                                    Button::new()
+                                                        .content(format!(
+                                                            "Download & Install {}",
+                                                            info.tag
+                                                        ))
+                                                        .is_enabled(!up.busy)
+                                                        .on_click(ctx.message(Msg::InstallUpdate))
+                                                        .into(),
+                                                );
+                                                action_btns.push(
+                                                    Button::new()
+                                                        .content("Dismiss")
+                                                        .is_enabled(!up.busy)
+                                                        .on_click(ctx.message(Msg::DismissUpdate))
+                                                        .into(),
+                                                );
+                                            }
+                                            items.push(
+                                                StackPanel::new()
+                                                    .orientation(Orientation::Horizontal)
+                                                    .spacing(8.0)
+                                                    .children(action_btns)
+                                                    .into(),
+                                            );
+                                            items
+                                        })
+                                        .into(),
+                                ),
                             )),
                     ),
             )
@@ -2248,7 +2890,7 @@ impl Component for RustMixWinUi {
             )
         };
 
-        let (audio, virtual_host, dsp, virtual_status, status) = match runtime {
+        let (audio, virtual_host, dsp, virtual_status, engine_status) = match runtime {
             Some(rt) => (
                 rt.audio,
                 rt.virtual_host,
@@ -2272,7 +2914,7 @@ impl Component for RustMixWinUi {
             virtual_host,
             dsp,
             virtual_status,
-            status,
+            status: engine_status,
             channels,
             states,
             devices: Vec::new(),
@@ -2284,6 +2926,7 @@ impl Component for RustMixWinUi {
             session_hold: HashMap::new(),
             assignments: HashMap::new(),
             routed_pids: HashMap::new(),
+            ring_origin: HashMap::new(),
             mic_waveform: vec![0.0; 64],
             mic_meters: MicMeters::default(),
             display_peaks: [0.0; 6],
@@ -2294,12 +2937,22 @@ impl Component for RustMixWinUi {
             frame_time_samples: 0,
             last_session_poll: Instant::now(),
             drag: None,
+            editing_vol: None,
+            editing_vol_text: String::new(),
+            dragging_fader: None,
+            dragging_eq: None,
             chat_mix: ChatMix::new(config.chat_mix_balance),
             defaults: DefaultEndpointStatus::default(),
             banner_note: None,
+            pending_auto_defaults_until: None,
+            last_defaults_retry: None,
             page: Page::Mixer,
             config,
+            updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
         };
+        if app.config.check_updates_on_startup {
+            app.spawn_update_check();
+        }
         if app.audio.is_some() {
             app.sync_all_dsp();
             app.refresh_audio();
@@ -2324,38 +2977,126 @@ impl Component for RustMixWinUi {
         match msg {
             Msg::Noop => {}
             Msg::Tick => {
-                // Adopt background audio runtime once async parallel device attach finishes
-                if self.audio.is_none() {
-                    let startup_handle = std::sync::Arc::clone(&self.shared.borrow().startup);
-                    let taken = startup_handle.lock().ok().and_then(|mut st| {
-                        let stage = st.stage.clone();
-                        let rt = st.ready_runtime.take();
-                        let elapsed = st.started_at.elapsed().as_millis();
-                        Some((stage, rt, elapsed))
-                    });
-                    if let Some((stage, rt, elapsed)) = taken {
-                        self.virtual_status = stage;
-                        if let Some(rt) = rt {
-                            self.audio = rt.audio;
-                            self.virtual_host = rt.virtual_host;
-                            self.dsp = rt.dsp;
-                            self.virtual_status = rt.virtual_status;
-                            self.status = rt.status;
-                            self.sync_all_dsp();
-                            self.refresh_audio();
-                            self.config
-                                .cached_playback_names
-                                .clone_from(&self.cached_playback_names);
-                            self.config
-                                .cached_capture_names
-                                .clone_from(&self.cached_capture_names);
+                // Handle Enter (commit) and Esc (cancel) while editing inline channel %.
+                #[cfg(target_os = "windows")]
+                if let Some(edit_id) = self.editing_vol {
+                    if flyout_win32::escape_pressed() {
+                        self.editing_vol = None;
+                        self.editing_vol_text.clear();
+                    } else if flyout_win32::enter_pressed() {
+                        let cleaned: String = self
+                            .editing_vol_text
+                            .chars()
+                            .filter(|c| c.is_ascii_digit() || *c == '.')
+                            .collect();
+                        if let Ok(parsed) = cleaned.parse::<f64>() {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let vol = (parsed / 100.0).clamp(0.0, 1.5) as f32;
+                            if let Some(state) = self.states.iter_mut().find(|s| s.id == edit_id) {
+                                state.set_volume(vol.min(1.0));
+                            }
+                            self.config.channel_volumes.insert(edit_id, vol);
+                            self.apply_channel_audio(edit_id);
                             save_config = true;
                             sync_app = true;
-                            log_line(&format!(
-                                "[startup] ui_adopted_runtime={elapsed} ms ({})",
-                                self.virtual_status
-                            ));
                         }
+                        self.editing_vol = None;
+                        self.editing_vol_text.clear();
+                    }
+                }
+                // Keep header virtual_status synced with background attach progress
+                // even after the audio runtime itself has been adopted.
+                let (startup_stage, startup_in_progress, ready_rt, startup_elapsed) = {
+                    let startup_handle = std::sync::Arc::clone(&self.shared.borrow().startup);
+                    startup_handle.lock().ok().map_or_else(
+                        || (String::new(), false, None, 0u128),
+                        |mut st| {
+                            let stage = st.stage.clone();
+                            let in_prog = st.in_progress;
+                            let rt = if self.audio.is_none() {
+                                st.ready_runtime.take()
+                            } else {
+                                None
+                            };
+                            let elapsed = st.started_at.elapsed().as_millis();
+                            (stage, in_prog, rt, elapsed)
+                        },
+                    )
+                };
+                if !startup_stage.is_empty()
+                    && (startup_in_progress || self.virtual_status.contains("attaching"))
+                {
+                    self.virtual_status = startup_stage.clone();
+                }
+                // Adopt background audio runtime once ready
+                if let Some(rt) = ready_rt {
+                    self.audio = rt.audio;
+                    self.virtual_host = rt.virtual_host;
+                    self.dsp = rt.dsp;
+                    if !startup_in_progress && !startup_stage.is_empty() {
+                        self.virtual_status = startup_stage;
+                    } else if !self.virtual_status.contains("attached") {
+                        self.virtual_status = rt.virtual_status;
+                    }
+                    self.status = rt.status;
+                    self.sync_all_dsp();
+                    self.refresh_audio();
+                    self.config
+                        .cached_playback_names
+                        .clone_from(&self.cached_playback_names);
+                    self.config
+                        .cached_capture_names
+                        .clone_from(&self.cached_capture_names);
+                    save_config = true;
+                    sync_app = true;
+                    log_line(&format!(
+                        "[startup] ui_adopted_runtime={startup_elapsed} ms ({})",
+                        self.virtual_status
+                    ));
+                }
+                // Retry queued "auto set defaults" until RustMix - Game & Mic enumerate or timeout expires
+                if let Some(deadline) = self.pending_auto_defaults_until {
+                    let now = Instant::now();
+                    let due = self
+                        .last_defaults_retry
+                        .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(450));
+                    if due && let Some(audio) = self.audio.as_ref() {
+                        self.last_defaults_retry = Some(now);
+                        match audio.set_rustmix_defaults() {
+                            Ok(status) if status.all_configured() => {
+                                self.defaults = status;
+                                self.pending_auto_defaults_until = None;
+                                self.banner_note = None;
+                            }
+                            Ok(status) => {
+                                self.defaults = status;
+                                if now >= deadline {
+                                    self.pending_auto_defaults_until = None;
+                                    self.banner_note = Some(
+                                        "Defaults could not be verified as RustMix - Game / RustMix - Mic."
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                if now >= deadline {
+                                    self.pending_auto_defaults_until = None;
+                                    self.banner_note =
+                                        Some(format!("Could not set defaults: {err}"));
+                                } else {
+                                    self.banner_note = Some(
+                                        "Waiting for virtual devices (RustMix - Game / Mic) to finish enumerating…"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    } else if now >= deadline {
+                        self.pending_auto_defaults_until = None;
+                        self.banner_note = Some(
+                            "Timed out waiting for RustMix virtual devices to enumerate."
+                                .to_string(),
+                        );
                     }
                 }
                 // Apply any quick-volume/mute changes made from the system tray flyout
@@ -2388,7 +3129,7 @@ impl Component for RustMixWinUi {
                     && let Some(host) = self.virtual_host.as_ref()
                 {
                     let bs = host.bridge_stats();
-                    let raw = [
+                    let mut raw = [
                         bs.master_peak,
                         bs.channel_peaks[0],
                         bs.channel_peaks[1],
@@ -2396,6 +3137,55 @@ impl Component for RustMixWinUi {
                         bs.channel_peaks[3],
                         bs.channel_peaks[4],
                     ];
+                    // If an app was dragged to another channel while its existing
+                    // WASAPI stream is still physically feeding its original virtual
+                    // ring buffer (Windows only migrates streams on reopen), map that
+                    // vacated ring's live peak to the app's assigned meter column so
+                    // the visual meter follows the assignment instantly.
+                    let slot_of = |ch: ChannelId| -> Option<usize> {
+                        match ch {
+                            ChannelId::Game => Some(1),
+                            ChannelId::Chat => Some(2),
+                            ChannelId::Media => Some(3),
+                            ChannelId::Aux => Some(4),
+                            ChannelId::Master | ChannelId::Mic => None,
+                        }
+                    };
+                    let mut assigned_counts = [0usize; 5];
+                    for (s, _) in self.session_hold.values() {
+                        let key = clean_display_name(&s.display_name).to_ascii_lowercase();
+                        let ch = self
+                            .config
+                            .assignments
+                            .get(&key)
+                            .copied()
+                            .or_else(|| self.assignments.get(&s.id).copied())
+                            .unwrap_or_else(|| classify_session(s));
+                        if let Some(slot) = slot_of(ch) {
+                            assigned_counts[slot] = assigned_counts[slot].saturating_add(1);
+                        }
+                    }
+                    let mut moved_from = [false; 5];
+                    for (app_key, &origin_ch) in &self.ring_origin {
+                        let Some(src_slot) = slot_of(origin_ch) else {
+                            continue;
+                        };
+                        if assigned_counts[src_slot] > 0 || raw[src_slot] <= 0.004 {
+                            continue;
+                        }
+                        if let Some(&target_ch) = self.config.assignments.get(app_key)
+                            && target_ch != origin_ch
+                            && let Some(dst_slot) = slot_of(target_ch)
+                        {
+                            raw[dst_slot] = raw[dst_slot].max(raw[src_slot]);
+                            moved_from[src_slot] = true;
+                        }
+                    }
+                    for slot in 1..=4 {
+                        if moved_from[slot] {
+                            raw[slot] = 0.0;
+                        }
+                    }
                     let attack_alpha = 1.0 - (-dt_s / METER_ATTACK_TAU_S).exp();
                     let decay_factor = (-dt_s / METER_DECAY_TAU_S).exp();
                     let hold_decay_factor = (-dt_s / PEAK_DECAY_TAU_S).exp();
@@ -2505,6 +3295,9 @@ impl Component for RustMixWinUi {
                             ChannelId::Game | ChannelId::Chat | ChannelId::Media | ChannelId::Aux
                         )
                     {
+                        self.ring_origin
+                            .entry(drag.app_key.clone())
+                            .or_insert(drag.source);
                         self.config.assignments.insert(drag.app_key.clone(), target);
                         let mut pids_to_route = Vec::new();
                         for (s, _) in self.session_hold.values() {
@@ -2538,7 +3331,18 @@ impl Component for RustMixWinUi {
                                 }
                             }
                         }
+                        self.apply_channel_audio(drag.source);
                         self.apply_channel_audio(target);
+                        if let Some(src_idx) = match drag.source {
+                            ChannelId::Game => Some(1),
+                            ChannelId::Chat => Some(2),
+                            ChannelId::Media => Some(3),
+                            ChannelId::Aux => Some(4),
+                            _ => None,
+                        } {
+                            self.display_peaks[src_idx] = 0.0;
+                            self.peak_holds[src_idx] = 0.0;
+                        }
                         save_config = true;
                     }
                 }
@@ -2559,31 +3363,184 @@ impl Component for RustMixWinUi {
             }
             Msg::RefreshAudio => self.refresh_audio(),
             Msg::AutoSetDefaults => {
+                const AUTO_DEFAULTS_TIMEOUT_SECS: u64 = 30;
                 if let Some(audio) = self.audio.as_ref() {
                     match audio.set_rustmix_defaults() {
+                        Ok(status) if status.all_configured() => {
+                            self.defaults = status;
+                            self.pending_auto_defaults_until = None;
+                            self.banner_note = None;
+                        }
                         Ok(status) => {
                             self.defaults = status;
-                            self.banner_note = (!self.defaults.all_configured()).then(|| {
-                                "Defaults were not verified as RustMix - Game / RustMix - Mic."
-                                    .to_string()
-                            });
+                            self.pending_auto_defaults_until = Some(
+                                Instant::now() + Duration::from_secs(AUTO_DEFAULTS_TIMEOUT_SECS),
+                            );
+                            self.last_defaults_retry = Some(Instant::now());
+                            self.banner_note = Some(
+                                "Waiting for virtual devices (RustMix - Game / Mic) to finish enumerating…"
+                                    .to_string(),
+                            );
                         }
-                        Err(err) => {
-                            self.banner_note = Some(format!("Could not set defaults: {err}"));
+                        Err(_err) => {
+                            self.pending_auto_defaults_until = Some(
+                                Instant::now() + Duration::from_secs(AUTO_DEFAULTS_TIMEOUT_SECS),
+                            );
+                            self.last_defaults_retry = Some(Instant::now());
+                            self.banner_note = Some(
+                                "Waiting for virtual devices (RustMix - Game / Mic) to finish enumerating…"
+                                    .to_string(),
+                            );
                         }
                     }
+                } else {
+                    self.pending_auto_defaults_until =
+                        Some(Instant::now() + Duration::from_secs(AUTO_DEFAULTS_TIMEOUT_SECS));
+                    self.last_defaults_retry = None;
+                    self.banner_note = Some(
+                        "Waiting for audio engine and virtual devices to finish starting…"
+                            .to_string(),
+                    );
                 }
             }
             Msg::ChannelVolume { id, value } => {
+                #[allow(clippy::cast_possible_truncation)]
+                let vol = (value / 100.0).clamp(0.0, 1.5) as f32;
                 if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let vol = (value / 100.0) as f32;
-                    state.set_volume(vol);
-                    self.config.channel_volumes.insert(id, state.volume());
+                    state.set_volume(vol.min(1.0));
                 }
+                self.config.channel_volumes.insert(id, vol);
                 self.apply_channel_audio(id);
                 save_config = true;
                 sync_app = true;
+            }
+            Msg::StartEditVolume(id) => {
+                let current_pct = self
+                    .config
+                    .channel_volumes
+                    .get(&id)
+                    .copied()
+                    .or_else(|| {
+                        self.states
+                            .iter()
+                            .find(|s| s.id == id)
+                            .map(ChannelState::volume)
+                    })
+                    .unwrap_or(1.0)
+                    * 100.0;
+                self.editing_vol = Some(id);
+                self.editing_vol_text = format!("{current_pct:.0}");
+            }
+            Msg::VolumeTextChanged { id, text } => {
+                if text.contains('\n') || text.contains('\r') {
+                    let cleaned: String = text
+                        .chars()
+                        .filter(|c| c.is_ascii_digit() || *c == '.')
+                        .collect();
+                    if let Ok(parsed) = cleaned.parse::<f64>() {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let vol = (parsed / 100.0).clamp(0.0, 1.5) as f32;
+                        if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
+                            state.set_volume(vol.min(1.0));
+                        }
+                        self.config.channel_volumes.insert(id, vol);
+                        self.apply_channel_audio(id);
+                        save_config = true;
+                        sync_app = true;
+                    }
+                    self.editing_vol = None;
+                    self.editing_vol_text.clear();
+                } else {
+                    self.editing_vol_text = text;
+                }
+            }
+            Msg::CommitVolumeEdit(id) => {
+                if self.editing_vol == Some(id) {
+                    let cleaned: String = self
+                        .editing_vol_text
+                        .chars()
+                        .filter(|c| c.is_ascii_digit() || *c == '.')
+                        .collect();
+                    if let Ok(parsed) = cleaned.parse::<f64>() {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let vol = (parsed / 100.0).clamp(0.0, 1.5) as f32;
+                        if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
+                            state.set_volume(vol.min(1.0));
+                        }
+                        self.config.channel_volumes.insert(id, vol);
+                        self.apply_channel_audio(id);
+                        save_config = true;
+                        sync_app = true;
+                    }
+                    self.editing_vol = None;
+                    self.editing_vol_text.clear();
+                }
+            }
+            Msg::FaderPointerDown { id, y } => {
+                self.dragging_fader = Some(id);
+                let val = fader_y_to_pct(y);
+                #[allow(clippy::cast_possible_truncation)]
+                let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
+                if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
+                    state.set_volume(vol.min(1.0));
+                }
+                self.config.channel_volumes.insert(id, vol);
+                self.apply_channel_audio(id);
+                save_config = true;
+                sync_app = true;
+            }
+            Msg::FaderPointerMove { id, y, pressed } => {
+                if self.dragging_fader == Some(id) && pressed {
+                    let val = fader_y_to_pct(y);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
+                    if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
+                        state.set_volume(vol.min(1.0));
+                    }
+                    self.config.channel_volumes.insert(id, vol);
+                    self.apply_channel_audio(id);
+                    save_config = true;
+                    sync_app = true;
+                } else if !pressed && self.dragging_fader == Some(id) {
+                    self.dragging_fader = None;
+                }
+            }
+            Msg::FaderPointerUp => {
+                self.dragging_fader = None;
+            }
+            Msg::EqGraphPointerDown { id, x, y } => {
+                let page = self.config.playback_pages.entry(id).or_default();
+                if page.eq_enabled {
+                    let band = eq_x_to_band(x);
+                    let db = eq_y_to_db(y);
+                    self.dragging_eq = Some((id, band));
+                    page.eq_gains_db[band] = db;
+                    self.sync_channel_dsp(id);
+                    save_config = true;
+                }
+            }
+            Msg::EqGraphPointerMove {
+                id,
+                x: _,
+                y,
+                pressed,
+            } => {
+                if let Some((drag_id, band)) = self.dragging_eq
+                    && drag_id == id
+                    && pressed
+                {
+                    let page = self.config.playback_pages.entry(id).or_default();
+                    if page.eq_enabled {
+                        page.eq_gains_db[band] = eq_y_to_db(y);
+                        self.sync_channel_dsp(id);
+                        save_config = true;
+                    }
+                } else if !pressed {
+                    self.dragging_eq = None;
+                }
+            }
+            Msg::EqGraphPointerUp => {
+                self.dragging_eq = None;
             }
             Msg::ToggleMute(id) => {
                 if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
@@ -2664,6 +3621,94 @@ impl Component for RustMixWinUi {
                 save_config = true;
                 sync_app = true;
             }
+            Msg::CheckForUpdates => {
+                self.spawn_update_check();
+            }
+            Msg::SetUpdateChannel(ch) => {
+                self.config.update_channel = ch;
+                save_config = true;
+                self.spawn_update_check();
+            }
+            Msg::ToggleCheckUpdatesOnStartup(on) => {
+                self.config.check_updates_on_startup = on;
+                save_config = true;
+            }
+            Msg::DismissUpdate => {
+                if let Ok(mut st) = self.updater_state.lock() {
+                    st.dismissed = true;
+                }
+            }
+            Msg::InstallUpdate => {
+                let info_opt = self
+                    .updater_state
+                    .lock()
+                    .ok()
+                    .and_then(|s| (!s.busy).then(|| s.available.clone()).flatten());
+                if let Some(info) = info_opt {
+                    self.config.capture_states(&self.states);
+                    self.config.chat_mix_balance = self.chat_mix.balance();
+                    self.config.save();
+                    clear_config_dirty();
+                    let st_arc = std::sync::Arc::clone(&self.updater_state);
+                    let cfg_path = WinUiConfig::path();
+                    if let Ok(mut st) = st_arc.lock() {
+                        st.busy = true;
+                        st.progress_pct = Some(35.0);
+                        st.status = format!(
+                            "Downloading RustMix-Setup.exe {} and verifying SHA-256…",
+                            info.tag
+                        );
+                    }
+                    let _ = std::thread::Builder::new()
+                        .name("rustmix-update-install".to_owned())
+                        .spawn(move || {
+                            match updater::download_and_verify(&info, &updater::updates_dir()) {
+                                Ok(installer_path) => {
+                                    log_line(&format!(
+                                        "Updater verified SHA-256 for {}; launching silent installer",
+                                        info.tag
+                                    ));
+                                    let _ = std::fs::copy(
+                                        &cfg_path,
+                                        cfg_path.with_extension("json.bak"),
+                                    );
+                                    match updater::launch_silent_installer(&installer_path) {
+                                        Ok(()) => {
+                                            if let Ok(mut st) = st_arc.lock() {
+                                                st.progress_pct = Some(100.0);
+                                                st.status = format!(
+                                                    "Installing {}… RustMix will restart automatically.",
+                                                    info.tag
+                                                );
+                                            }
+                                            QUIT_REQUESTED.store(true, Ordering::Release);
+                                        }
+                                        Err(err) => {
+                                            let msg = format!(
+                                                "Failed launching updater: {err}. Rollback: keep current version; config backup at winui_config.json.bak"
+                                            );
+                                            log_line(&msg);
+                                            if let Ok(mut st) = st_arc.lock() {
+                                                st.busy = false;
+                                                st.status = msg;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = format!(
+                                        "{err} Rollback: current version untouched; config preserved."
+                                    );
+                                    log_line(&msg);
+                                    if let Ok(mut st) = st_arc.lock() {
+                                        st.busy = false;
+                                        st.status = msg;
+                                    }
+                                }
+                            }
+                        });
+                }
+            }
             Msg::SelectDevice { id, index } => {
                 self.selected_device_idx.insert(id, index);
                 let list = if id == ChannelId::Mic {
@@ -2697,6 +3742,14 @@ impl Component for RustMixWinUi {
                         .entry(id)
                         .or_default()
                         .eq_gains_db[band] = db.clamp(-12.0, 12.0);
+                    self.sync_channel_dsp(id);
+                    save_config = true;
+                }
+            }
+            Msg::ApplyEqPreset(id, preset_idx) => {
+                if let Some(&(_, gains)) = EQ_PRESETS.get(preset_idx) {
+                    let page = self.config.playback_pages.entry(id).or_default();
+                    page.eq_gains_db = gains;
                     self.sync_channel_dsp(id);
                     save_config = true;
                 }
@@ -2894,6 +3947,8 @@ impl Component for RustMixWinUi {
             visuals = visuals.icon(icon_path);
         }
         ctx.window_visuals(visuals);
+        #[cfg(target_os = "windows")]
+        flyout_win32::apply_main_dwm_border(self.config.effective_theme() != ThemeMode::Light);
         ctx.window_frame("RustMix", nav)
     }
 }
@@ -2902,6 +3957,17 @@ impl Component for RustMixWinUi {
 /// logo tinted by `accent_rgb`, so the window and taskbar icon follow the user's
 /// accent color with zero pre-baked PNGs per color.
 fn ensure_accent_ico(accent_rgb: [u8; 3]) -> Option<String> {
+    thread_local! {
+        static ICO_CACHE: RefCell<Option<([u8; 3], String)>> = const { RefCell::new(None) };
+    }
+    if let Some(cached) = ICO_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(rgb, _)| *rgb == accent_rgb)
+            .map(|(_, path)| path.clone())
+    }) {
+        return Some(cached);
+    }
     let [ar, ag, ab] = accent_rgb;
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("APPDATA"))
@@ -2917,7 +3983,13 @@ fn ensure_accent_ico(accent_rgb: [u8; 3]) -> Option<String> {
             return None;
         }
     }
-    path.to_str().map(str::to_owned)
+    let result = path.to_str().map(str::to_owned);
+    if let Some(ref s) = result {
+        ICO_CACHE.with(|c| {
+            *c.borrow_mut() = Some((accent_rgb, s.clone()));
+        });
+    }
+    result
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -3071,22 +4143,79 @@ fn draw_logo_mark(accent: Color, size: f64) -> View {
         .into()
 }
 
-/// Large 5-band parametric EQ response graph on a `WinUI` 3 `Canvas`.
-fn draw_eq_bars(gains: &[f64; 5], enabled: bool, accent: Color) -> View {
-    let w = 620.0_f64;
-    let h = 160.0_f64;
-    let mid_y = h * 0.5;
+const FADER_HEIGHT: f64 = 260.0;
+const EQ_GRAPH_W: f64 = 640.0;
+const EQ_GRAPH_H: f64 = 200.0;
+const EQ_PAD_TOP: f64 = 18.0;
+const EQ_PAD_BOTTOM: f64 = 18.0;
+
+fn fader_y_from_pct(pct: f64) -> f64 {
+    let clamped = pct.clamp(0.0, 150.0);
+    FADER_HEIGHT * (1.0 - clamped / 150.0)
+}
+
+fn fader_y_to_pct(y: f64) -> f64 {
+    let norm = (1.0 - y / FADER_HEIGHT).clamp(0.0, 1.0);
+    norm * 150.0
+}
+
+fn eq_x_to_band(x: f64) -> usize {
+    let band_xs: [f64; 5] = [
+        EQ_GRAPH_W * 0.10,
+        EQ_GRAPH_W * 0.30,
+        EQ_GRAPH_W * 0.50,
+        EQ_GRAPH_W * 0.70,
+        EQ_GRAPH_W * 0.90,
+    ];
+    let mut best = 0usize;
+    let mut best_dist = f64::MAX;
+    for (i, &bx) in band_xs.iter().enumerate() {
+        let d = (x - bx).abs();
+        if d < best_dist {
+            best_dist = d;
+            best = i;
+        }
+    }
+    best
+}
+
+fn eq_y_to_db(y: f64) -> f64 {
+    let usable = EQ_GRAPH_H - EQ_PAD_TOP - EQ_PAD_BOTTOM;
+    let mid_y = usable.mul_add(0.5, EQ_PAD_TOP);
+    let half = usable * 0.5;
+    let norm = ((mid_y - y) / half).clamp(-1.0, 1.0);
+    ((norm * 12.0) * 2.0).round() / 2.0
+}
+
+/// Interactive Sonar/Spotify-style 5-band parametric EQ curve on a `WinUI` 3 `Canvas`.
+fn draw_eq_bars(
+    id: ChannelId,
+    gains: &[f64; 5],
+    enabled: bool,
+    accent: Color,
+    ctx: &ViewContext<RustMixWinUi>,
+) -> View {
+    let w = EQ_GRAPH_W;
+    let h = EQ_GRAPH_H;
+    let usable = h - EQ_PAD_TOP - EQ_PAD_BOTTOM;
+    let mid_y = usable.mul_add(0.5, EQ_PAD_TOP);
     let grid_line = Color {
-        a: 38,
+        a: 34,
         r: 160,
         g: 166,
         b: 180,
     };
     let zero_line = Color {
-        a: 95,
-        r: 180,
-        g: 186,
-        b: 200,
+        a: 105,
+        r: 185,
+        g: 192,
+        b: 208,
+    };
+    let label_fg = Color {
+        a: 165,
+        r: 168,
+        g: 175,
+        b: 190,
     };
     let color = if enabled {
         accent
@@ -3099,75 +4228,183 @@ fn draw_eq_bars(gains: &[f64; 5], enabled: bool, accent: Color) -> View {
         }
     };
     let mut children: Vec<View> = Vec::new();
-    for frac in [0.1, 0.3, 0.5, 0.7, 0.9] {
-        let y = h * frac;
+    for (frac, lbl) in [
+        (0.0, "+12"),
+        (0.25, "+6"),
+        (0.5, "0"),
+        (0.75, "-6"),
+        (1.0, "-12"),
+    ] {
+        let y = usable.mul_add(frac, EQ_PAD_TOP);
         let is_zero = (frac - 0.5_f64).abs() < 0.01;
         children.push(
             Rectangle::new()
-                .width(w)
+                .width(w - 30.0)
                 .height(if is_zero { 1.5 } else { 1.0 })
                 .fill(if is_zero { zero_line } else { grid_line })
-                .canvas_left(0.0)
+                .canvas_left(28.0)
                 .canvas_top(y)
+                .into(),
+        );
+        children.push(
+            TextBlock::new()
+                .text(lbl)
+                .font_size(10.0)
+                .foreground(label_fg)
+                .canvas_left(0.0)
+                .canvas_top(y - 7.0)
                 .into(),
         );
     }
 
-    for (i, &db) in gains.iter().enumerate() {
-        #[allow(clippy::cast_precision_loss)]
-        let cx = (i as f64 + 0.5) * (w / 5.0);
-        let norm = (db / 12.0).clamp(-1.0, 1.0);
-        let node_y = norm.mul_add(-(h * 0.40), mid_y);
-        let bar_h = (mid_y - node_y).abs().max(2.0);
-        let top = node_y.min(mid_y);
+    let band_xs: [f64; 5] = [w * 0.10, w * 0.30, w * 0.50, w * 0.70, w * 0.90];
+    let point_y: [f64; 5] = std::array::from_fn(|i| {
+        let norm = (gains[i] / 12.0).clamp(-1.0, 1.0);
+        norm.mul_add(-(usable * 0.5), mid_y)
+    });
+
+    // Smooth cosine interpolation through the 5 band control points
+    let sample_y = |x: f64| -> f64 {
+        if x <= band_xs[0] {
+            return point_y[0];
+        }
+        if x >= band_xs[4] {
+            return point_y[4];
+        }
+        for i in 0..4 {
+            if x <= band_xs[i + 1] {
+                let t = (x - band_xs[i]) / (band_xs[i + 1] - band_xs[i]);
+                let s = (1.0 - (t * std::f64::consts::PI).cos()) * 0.5;
+                return (point_y[i + 1] - point_y[i]).mul_add(s, point_y[i]);
+            }
+        }
+        mid_y
+    };
+
+    // Vertical guide lines per band
+    for &cx in &band_xs {
         children.push(
             Rectangle::new()
-                .width(2.0)
-                .height(h * 0.80)
+                .width(1.0)
+                .height(usable)
                 .fill(grid_line)
-                .canvas_left(cx - 1.0)
-                .canvas_top(h * 0.10)
+                .canvas_left(cx - 0.5)
+                .canvas_top(EQ_PAD_TOP)
                 .into(),
         );
+    }
+
+    // Layered translucent filled area under the EQ curve (Sonar/Spotify style)
+    let base_y = EQ_PAD_TOP + usable;
+    let fill_color = Color {
+        a: if enabled { 56 } else { 20 },
+        r: color.r,
+        g: color.g,
+        b: color.b,
+    };
+    let steps = 96usize;
+    let start_x = band_xs[0];
+    let end_x = band_xs[4];
+    #[allow(clippy::cast_precision_loss)]
+    let strip_w = (end_x - start_x) / steps as f64;
+    let mut prev_x = start_x;
+    let mut prev_y = sample_y(prev_x);
+    for s in 0..=steps {
+        #[allow(clippy::cast_precision_loss)]
+        let x = (s as f64).mul_add(strip_w, start_x);
+        let y = sample_y(x);
+        let fill_top = y.min(base_y);
+        let fill_h = (base_y - fill_top).max(1.0);
         children.push(
             Rectangle::new()
-                .width(26.0)
-                .height(bar_h)
-                .radius_x(4.0)
-                .radius_y(4.0)
-                .fill(Color {
-                    a: if enabled { 170 } else { 70 },
-                    r: color.r,
-                    g: color.g,
-                    b: color.b,
-                })
-                .canvas_left(cx - 13.0)
-                .canvas_top(top)
+                .width(strip_w + 1.0)
+                .height(fill_h)
+                .fill(fill_color)
+                .canvas_left(x - strip_w * 0.5)
+                .canvas_top(fill_top)
                 .into(),
         );
+        if s > 0 {
+            children.push(
+                Line::new()
+                    .x1(prev_x)
+                    .y1(prev_y)
+                    .x2(x)
+                    .y2(y)
+                    .stroke(color)
+                    .stroke_thickness(if enabled { 2.8 } else { 1.5 })
+                    .into(),
+            );
+            prev_x = x;
+            prev_y = y;
+        }
+    }
+
+    // Outer subtle glow + crisp draggable circular band nodes
+    for i in 0..5 {
+        let cx = band_xs[i];
+        let node_y = point_y[i];
+        if enabled {
+            children.push(
+                Ellipse::new()
+                    .width(24.0)
+                    .height(24.0)
+                    .fill(Color {
+                        a: 48,
+                        r: color.r,
+                        g: color.g,
+                        b: color.b,
+                    })
+                    .canvas_left(cx - 12.0)
+                    .canvas_top(node_y - 12.0)
+                    .into(),
+            );
+        }
         children.push(
             Ellipse::new()
-                .width(14.0)
-                .height(14.0)
-                .fill(Color {
+                .width(15.0)
+                .height(15.0)
+                .fill(color)
+                .stroke(Color {
                     a: 255,
                     r: 245,
                     g: 247,
                     b: 250,
                 })
-                .stroke(color)
-                .stroke_thickness(2.5)
-                .canvas_left(cx - 7.0)
-                .canvas_top(node_y - 7.0)
+                .stroke_thickness(2.2)
+                .canvas_left(cx - 7.5)
+                .canvas_top(node_y - 7.5)
                 .into(),
         );
     }
 
-    Canvas::new()
+    Border::new()
+        .background(Color {
+            a: 1,
+            r: 0,
+            g: 0,
+            b: 0,
+        })
         .width(w)
         .height(h)
         .horizontal_alignment(HorizontalAlignment::Center)
-        .children(children)
+        .on_pointer_pressed(
+            ctx.callback(move |ev: PointerEventInfo| Msg::EqGraphPointerDown {
+                id,
+                x: ev.x,
+                y: ev.y,
+            }),
+        )
+        .on_pointer_moved(
+            ctx.callback(move |ev: PointerEventInfo| Msg::EqGraphPointerMove {
+                id,
+                x: ev.x,
+                y: ev.y,
+                pressed: ev.is_left_button_pressed,
+            }),
+        )
+        .on_pointer_released(ctx.callback(|_: PointerEventInfo| Msg::EqGraphPointerUp))
+        .content(Canvas::new().width(w).height(h).children(children))
         .into()
 }
 
@@ -3475,12 +4712,15 @@ struct SharedAudio {
 struct SharedWindowInput {
     shared: Rc<RefCell<SharedAudio>>,
     app_sender: LocalSender<AppMsg>,
+    flyout_anchor: Option<ScreenPoint>,
     rev: u64,
 }
 
 impl PartialEq for SharedWindowInput {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.shared, &other.shared) && self.rev == other.rev
+        Rc::ptr_eq(&self.shared, &other.shared)
+            && self.flyout_anchor == other.flyout_anchor
+            && self.rev == other.rev
     }
 }
 
@@ -3496,25 +4736,271 @@ enum AppMsg {
     Quit,
 }
 
-struct TrayFlyout;
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod flyout_win32 {
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    const VK_ESCAPE: i32 = 0x1B;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    const SW_SHOW: i32 = 5;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+        fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+        fn SetWindowPos(
+            hwnd: isize,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn EnumWindows(
+            callback: unsafe extern "system" fn(hwnd: isize, lparam: isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+    }
+
+    struct SearchCtx {
+        target_pid: u32,
+        found_hwnd: isize,
+    }
+
+    unsafe extern "system" fn enum_flyout_cb(hwnd: isize, lparam: isize) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+        }
+        if pid != ctx.target_pid {
+            return 1;
+        }
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 64];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), 64) };
+        if len <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        // Only match the tray flyout window — never touch the main "RustMix" window.
+        if title == "WinUI Desktop" || title == "RustMix Quick Mixer" {
+            ctx.found_hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    /// Find the tray flyout HWND belonging to the current process.
+    pub fn find_flyout_hwnd() -> isize {
+        let mut ctx = SearchCtx {
+            target_pid: std::process::id(),
+            found_hwnd: 0,
+        };
+        unsafe {
+            EnumWindows(enum_flyout_cb, (&raw mut ctx) as isize);
+        }
+        ctx.found_hwnd
+    }
+
+    pub fn foreground_hwnd() -> isize {
+        unsafe { GetForegroundWindow() }
+    }
+
+    pub fn focus_window(hwnd: isize) {
+        if hwnd != 0 {
+            unsafe {
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attr: u32,
+            value: *const core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    struct MainSearchCtx {
+        target_pid: u32,
+        found_hwnd: isize,
+    }
+
+    unsafe extern "system" fn enum_main_cb(hwnd: isize, lparam: isize) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut MainSearchCtx) };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+        }
+        if pid != ctx.target_pid || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 64];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), 64) };
+        if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "RustMix" {
+            ctx.found_hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    /// Set DWMWA_BORDER_COLOR on the main "RustMix" window so dark mode and
+    /// Alt-Tab thumbnails never show a crisp white hairline on the left edge.
+    pub fn apply_main_dwm_border(dark: bool) {
+        const DWMWA_BORDER_COLOR: u32 = 34;
+        const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+        // #1C1E26 in Win32 COLORREF (0x00BBGGRR)
+        const DARK_BORDER: u32 = 0x0026_1E1C;
+
+        let mut search = MainSearchCtx {
+            target_pid: std::process::id(),
+            found_hwnd: 0,
+        };
+        unsafe {
+            EnumWindows(enum_main_cb, (&raw mut search) as isize);
+        }
+        if search.found_hwnd == 0 {
+            return;
+        }
+        let color = if dark {
+            DARK_BORDER
+        } else {
+            DWMWA_COLOR_DEFAULT
+        };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                search.found_hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const color).cast(),
+                4,
+            );
+        }
+    }
+
+    pub fn escape_pressed() -> bool {
+        unsafe { (GetAsyncKeyState(VK_ESCAPE) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn enter_pressed() -> bool {
+        const VK_RETURN: i32 = 0x0D;
+        unsafe { (GetAsyncKeyState(VK_RETURN) as u16 & 0x8000) != 0 }
+    }
+
+    /// Convert the flyout into a true tool window and cycle SW_HIDE -> SW_SHOW
+    /// so Windows 11 removes its taskbar hover preview and Alt+Tab entry immediately.
+    pub fn hide_from_taskbar(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next = (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+            if next != ex {
+                ShowWindow(hwnd, SW_HIDE);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                ShowWindow(hwnd, SW_SHOW);
+            }
+        }
+    }
+}
+
+struct TrayFlyout {
+    opened_at: Instant,
+    hwnd: isize,
+    styled: bool,
+}
 
 #[derive(Clone, Debug)]
 enum FlyoutMsg {
-    Volume(ChannelId, f64),
-    ToggleMute(ChannelId),
-    OpenMain,
-    Quit,
+    CheckDismiss,
 }
 
 impl Component for TrayFlyout {
     type Input = SharedWindowInput;
     type Message = FlyoutMsg;
 
-    fn create(_input: &SharedWindowInput, _ctx: &ComponentContext<Self>) -> Self {
-        Self
+    fn create(_input: &SharedWindowInput, ctx: &ComponentContext<Self>) -> Self {
+        ctx.spawn_background(|_token| {
+            std::thread::sleep(Duration::from_millis(40));
+            FlyoutMsg::CheckDismiss
+        });
+        Self {
+            opened_at: Instant::now(),
+            hwnd: 0,
+            styled: false,
+        }
     }
 
-    fn update(&mut self, _msg: FlyoutMsg, _ctx: &ComponentContext<Self>) {}
+    fn update(&mut self, msg: FlyoutMsg, ctx: &ComponentContext<Self>) {
+        match msg {
+            FlyoutMsg::CheckDismiss => {
+                #[cfg(target_os = "windows")]
+                {
+                    if flyout_win32::escape_pressed() {
+                        let _ = ctx.close_window();
+                        return;
+                    }
+                    if !self.styled {
+                        let found = flyout_win32::find_flyout_hwnd();
+                        if found != 0 {
+                            self.hwnd = found;
+                            self.styled = true;
+                            flyout_win32::hide_from_taskbar(found);
+                            flyout_win32::focus_window(found);
+                            self.opened_at = Instant::now();
+                        }
+                    } else {
+                        let fg = flyout_win32::foreground_hwnd();
+                        if self.opened_at.elapsed() >= Duration::from_millis(220)
+                            && self.hwnd != 0
+                            && fg != 0
+                            && fg != self.hwnd
+                        {
+                            let _ = ctx.close_window();
+                            return;
+                        }
+                    }
+                }
+                let next_ms = if self.styled { 80 } else { 30 };
+                ctx.spawn_background(move |_token| {
+                    std::thread::sleep(Duration::from_millis(next_ms));
+                    FlyoutMsg::CheckDismiss
+                });
+            }
+        }
+    }
 
     fn view(&self, input: &SharedWindowInput, ctx: &mut ViewContext<Self>) -> View {
         let (channels, states, config) = {
@@ -3532,36 +5018,129 @@ impl Component for TrayFlyout {
             g: ag,
             b: ab,
         };
+        let is_dark = config.effective_theme() != ThemeMode::Light;
+        let panel_bg = if is_dark {
+            Color {
+                a: 180,
+                r: 26,
+                g: 28,
+                b: 36,
+            }
+        } else {
+            Color {
+                a: 205,
+                r: 248,
+                g: 248,
+                b: 252,
+            }
+        };
+        let _panel_border = if is_dark {
+            Color {
+                a: 58,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
+        } else {
+            Color {
+                a: 120,
+                r: 180,
+                g: 184,
+                b: 196,
+            }
+        };
+        let label_fg = if is_dark {
+            Color {
+                a: 255,
+                r: 156,
+                g: 163,
+                b: 175,
+            }
+        } else {
+            Color {
+                a: 255,
+                r: 82,
+                g: 88,
+                b: 100,
+            }
+        };
+        let value_fg = if is_dark {
+            Color {
+                a: 255,
+                r: 242,
+                g: 244,
+                b: 248,
+            }
+        } else {
+            Color {
+                a: 255,
+                r: 24,
+                g: 26,
+                b: 32,
+            }
+        };
+        let divider_bg = if is_dark {
+            Color {
+                a: 120,
+                r: 72,
+                g: 76,
+                b: 90,
+            }
+        } else {
+            Color {
+                a: 110,
+                r: 190,
+                g: 194,
+                b: 205,
+            }
+        };
+        let muted_fg = Color {
+            a: 255,
+            r: 236,
+            g: 83,
+            b: 86,
+        };
+
         let rows: Vec<View> = channels
             .iter()
             .map(|ch| {
                 let id = ch.id;
                 let state = states.iter().find(|s| s.id == id);
-                let vol_pct = state.map_or(100.0, |s| f64::from(s.volume()) * 100.0);
+                let vol_pct = config
+                    .channel_volumes
+                    .get(&id)
+                    .copied()
+                    .or_else(|| state.map(ChannelState::volume))
+                    .map_or(100.0, |v| f64::from(v.clamp(0.0, 1.5)) * 100.0);
                 let muted = state.is_some_and(|s| s.muted);
-                let mute_label = if muted { "Unmute" } else { "Mute" };
                 let app_tx_vol = input.app_sender.clone();
                 let app_tx_mute = input.app_sender.clone();
-                let _ = ctx;
+                let pct_text = if muted {
+                    "Mute".to_string()
+                } else {
+                    format!("{vol_pct:.0}%")
+                };
                 Grid::new()
                     .columns([
-                        GridLength::Pixel(56.0),
+                        GridLength::Pixel(54.0),
                         GridLength::Star(1.0),
                         GridLength::Pixel(38.0),
-                        GridLength::Pixel(64.0),
+                        GridLength::Pixel(32.0),
                     ])
                     .column_spacing(8.0)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
                         TextBlock::new()
                             .text(ch.label.clone())
-                            .font_size(13.0)
+                            .font_size(12.5)
+                            .foreground(label_fg)
                             .vertical_alignment(VerticalAlignment::Center)
                             .grid_column(0),
                         Slider::new()
                             .minimum(0.0)
-                            .maximum(100.0)
+                            .maximum(150.0)
                             .value(vol_pct)
+                            .is_enabled(!muted)
                             .horizontal_alignment(HorizontalAlignment::Stretch)
                             .vertical_alignment(VerticalAlignment::Center)
                             .on_value_changed(
@@ -3570,15 +5149,44 @@ impl Component for TrayFlyout {
                             )
                             .grid_column(1),
                         TextBlock::new()
-                            .text(format!("{vol_pct:.0}%"))
-                            .font_size(11.0)
+                            .text(pct_text)
+                            .font_size(11.5)
+                            .foreground(if muted { muted_fg } else { value_fg })
                             .horizontal_alignment(HorizontalAlignment::Right)
                             .vertical_alignment(VerticalAlignment::Center)
                             .grid_column(2),
-                        Button::new()
-                            .content(mute_label)
-                            .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .on_click(app_tx_mute.message(AppMsg::FlyoutToggleMute(id)))
+                        Border::new()
+                            .background(if muted {
+                                Color {
+                                    a: 42,
+                                    r: 236,
+                                    g: 83,
+                                    b: 86,
+                                }
+                            } else {
+                                Color {
+                                    a: 0,
+                                    r: 0,
+                                    g: 0,
+                                    b: 0,
+                                }
+                            })
+                            .corner_radius(6.0)
+                            .padding(4.0)
+                            .pointer_cursor(InputSystemCursorShape::Hand)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .on_pointer_pressed(
+                                app_tx_mute.callback(move |_: PointerEventInfo| {
+                                    AppMsg::FlyoutToggleMute(id)
+                                }),
+                            )
+                            .content(
+                                FontIcon::new()
+                                    .glyph(if muted { "\u{E74F}" } else { "\u{E767}" })
+                                    .font_size(14.0)
+                                    .foreground(if muted { muted_fg } else { label_fg }),
+                            )
                             .grid_column(3),
                     ))
                     .into()
@@ -3587,67 +5195,104 @@ impl Component for TrayFlyout {
 
         let header = Grid::new()
             .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-            .column_spacing(10.0)
+            .column_spacing(8.0)
             .children((
                 Border::new()
-                    .content(draw_logo_mark(accent, 24.0))
+                    .content(draw_logo_mark(accent, 20.0))
+                    .vertical_alignment(VerticalAlignment::Center)
                     .grid_column(0),
                 TextBlock::new()
                     .text("RustMix")
-                    .font_size(16.0)
+                    .font_size(14.0)
+                    .foreground(value_fg)
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_column(1),
-                Button::new()
-                    .content("Open")
-                    .on_click(input.app_sender.message(AppMsg::OpenMain))
+                Border::new()
+                    .background(Color {
+                        a: 28,
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                    })
+                    .corner_radius(6.0)
+                    .padding(6.0)
+                    .pointer_cursor(InputSystemCursorShape::Hand)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .on_pointer_pressed(
+                        input
+                            .app_sender
+                            .callback(|_: PointerEventInfo| AppMsg::OpenMain),
+                    )
+                    .content(
+                        TextBlock::new()
+                            .text("Open")
+                            .font_size(11.5)
+                            .foreground(value_fg),
+                    )
                     .grid_column(2),
             ));
 
-        let footer = Grid::new()
-            .columns([GridLength::Star(1.0), GridLength::Auto])
-            .children((
-                TextBlock::new()
-                    .text("Quick mixer")
-                    .font_size(11.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .grid_column(0),
-                Button::new()
-                    .content("Quit")
-                    .on_click(input.app_sender.message(AppMsg::Quit))
-                    .grid_column(1),
-            ));
-
-        let body = Border::new().padding(14.0).min_width(320.0).content(
-            StackPanel::new().spacing(10.0).children((
+        let _ = (panel_bg, divider_bg);
+        let footer = StackPanel::new().spacing(2.0).children((
+            TextBlock::new()
+                .text("Click: quick panel · Double-click: open window")
+                .font_size(11.0)
+                .foreground(label_fg),
+            TextBlock::new()
+                .text("Right-click tray: Open / Quit")
+                .font_size(11.0)
+                .foreground(label_fg),
+        ));
+        let body = Border::new()
+            .padding(14.0)
+            .pointer_cursor(InputSystemCursorShape::Arrow)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .content(StackPanel::new().spacing(8.0).children((
                 header,
-                StackPanel::new().spacing(8.0).children(rows),
+                StackPanel::new().spacing(4.0).children(rows),
                 footer,
-            )),
-        );
+            )));
 
-        let backdrop = match config.backdrop {
-            BackdropKind::Mica => SystemBackdrop::Mica,
-            BackdropKind::MicaAlt => SystemBackdrop::MicaAlt,
-            BackdropKind::Acrylic => SystemBackdrop::Acrylic,
-            BackdropKind::None => SystemBackdrop::None,
-        };
         let theme = match config.effective_theme() {
             ThemeMode::System => WindowTheme::System,
             ThemeMode::Light => WindowTheme::Light,
             ThemeMode::Dark => WindowTheme::Dark,
         };
-        let mut visuals = WindowVisuals::new().backdrop(backdrop).theme(theme);
+        let mut visuals = WindowVisuals::new()
+            .backdrop(SystemBackdrop::Acrylic)
+            .theme(theme)
+            .client_size(316.0, 296.0)
+            .always_on_top(true)
+            .minimizable(false)
+            .maximizable(false);
+        if let Some(pt) = input.flyout_anchor {
+            visuals = visuals
+                .initial_position(ScreenPoint::new((pt.x - 280).max(16), (pt.y - 320).max(16)));
+        }
         if let Some(icon_path) = ensure_accent_ico(config.accent_rgb) {
             visuals = visuals.icon(icon_path);
         }
         ctx.window_visuals(visuals);
-        ctx.window_frame("RustMix Quick Mixer", body)
+        // Collapsed TitleBar hides the native "WinUI Desktop" caption and X button
+        // while keeping ExtendsContentIntoTitleBar enabled for a clean Acrylic flyout.
+        Grid::new()
+            .rows([GridLength::Auto, GridLength::Star(1.0)])
+            .children((
+                TitleBar::new()
+                    .preferred_height(WindowTitleBarHeight::Collapsed)
+                    .height(0.0)
+                    .grid_row(0),
+                body.grid_row(1),
+            ))
+            .into()
     }
 }
 
 struct RustMixApp {
     shared: Rc<RefCell<SharedAudio>>,
     app_sender: LocalSender<AppMsg>,
+    flyout_anchor: Option<ScreenPoint>,
     rev: u64,
     last_tray_activate: Option<Instant>,
 }
@@ -3718,62 +5363,85 @@ impl Application for RustMixApp {
                             .selected_devices
                             .get(&ChannelId::Mic)
                             .map(String::as_str);
-                        let t_virt = Instant::now();
-                        match start_virtual_host_with_prefs(&render, &capture, pref_out, pref_mic) {
-                            Ok((host, controls)) => {
-                                let virt_ms = t_virt.elapsed().as_millis();
-                                let count = host.attached_ports().len();
-                                let msg = format!(
-                                    "Virtual devices: {count}/5 attached ({virt_ms} ms)"
-                                );
-                                log_line(&format!(
-                                    "[startup] usbip_attach_and_bridge={virt_ms} ms ({count}/5 attached)"
-                                ));
-                                let ctrl = host.controls();
-                                ctrl.set_chatmix_balance(config_bg.chat_mix_balance);
-                                for st in &states_bg {
-                                    match st.id {
-                                        ChannelId::Master => {
-                                            ctrl.set_master_gain(st.volume());
-                                            ctrl.set_master_mute(st.muted);
-                                        }
-                                        _ => {
-                                            if let Some(rv) = to_virtual_channel(st.id) {
-                                                ctrl.set_channel_gain(rv, st.volume());
-                                                ctrl.set_channel_mute(rv, st.muted);
-                                            }
-                                        }
-                                    }
+                        let mut initial_controls = BridgeControlsState {
+                            chatmix_balance: config_bg.chat_mix_balance.clamp(-1.0, 1.0),
+                            ..BridgeControlsState::default()
+                        };
+                        for st in &states_bg {
+                            match st.id {
+                                ChannelId::Master => {
+                                    initial_controls.master_gain = st.volume().clamp(0.0, 2.0);
+                                    initial_controls.master_muted = st.muted;
                                 }
+                                ChannelId::Game => {
+                                    initial_controls.channel_gains[0] = st.volume().clamp(0.0, 2.0);
+                                    initial_controls.channel_mutes[0] = st.muted;
+                                }
+                                ChannelId::Chat => {
+                                    initial_controls.channel_gains[1] = st.volume().clamp(0.0, 2.0);
+                                    initial_controls.channel_mutes[1] = st.muted;
+                                }
+                                ChannelId::Media => {
+                                    initial_controls.channel_gains[2] = st.volume().clamp(0.0, 2.0);
+                                    initial_controls.channel_mutes[2] = st.muted;
+                                }
+                                ChannelId::Aux => {
+                                    initial_controls.channel_gains[3] = st.volume().clamp(0.0, 2.0);
+                                    initial_controls.channel_mutes[3] = st.muted;
+                                }
+                                ChannelId::Mic => {
+                                    initial_controls.channel_gains[4] = st.volume().clamp(0.0, 2.0);
+                                    initial_controls.channel_mutes[4] = st.muted;
+                                }
+                            }
+                        }
+                        log_line(&format!(
+                            "[startup] initial_controls master={:.0}% game={:.0}% chat={:.0}% media={:.0}% aux={:.0}% mic={:.0}% (ramp_in=200ms)",
+                            initial_controls.master_gain * 100.0,
+                            initial_controls.channel_gains[0] * 100.0,
+                            initial_controls.channel_gains[1] * 100.0,
+                            initial_controls.channel_gains[2] * 100.0,
+                            initial_controls.channel_gains[3] * 100.0,
+                            initial_controls.channel_gains[4] * 100.0,
+                        ));
+                        let config_dsp = config_bg.clone();
+                        let mic_muted_init = states_bg
+                            .iter()
+                            .find(|s| s.id == ChannelId::Mic)
+                            .is_some_and(|s| s.muted);
+                        let t_virt = Instant::now();
+                        match start_virtual_host_deferred_with_controls(
+                            &render,
+                            &capture,
+                            pref_out,
+                            pref_mic,
+                            initial_controls,
+                            move |controls| {
                                 for id in [
                                     ChannelId::Game,
                                     ChannelId::Chat,
                                     ChannelId::Media,
                                     ChannelId::Aux,
                                 ] {
-                                    apply_channel_dsp(&controls, &config_bg, id);
+                                    apply_channel_dsp(controls, &config_dsp, id);
                                 }
                                 if let Ok(mut mcfg) = controls.mic_config.lock() {
-                                    if let Some(st) =
-                                        states_bg.iter().find(|s| s.id == ChannelId::Mic)
-                                    {
-                                        mcfg.muted = st.muted;
-                                    }
-                                    let nc_on = config_bg.mic_page.ai_nc_enabled;
+                                    mcfg.muted = mic_muted_init;
+                                    let nc_on = config_dsp.mic_page.ai_nc_enabled;
                                     #[allow(clippy::cast_possible_truncation)]
                                     let nc_strength =
-                                        config_bg.mic_page.ai_nc_strength.clamp(0.0, 1.0) as f32;
+                                        config_dsp.mic_page.ai_nc_strength.clamp(0.0, 1.0) as f32;
                                     mcfg.noise_cancellation.enabled = nc_on;
                                     mcfg.noise_cancellation.intensity = nc_strength;
                                     mcfg.background_reduction.enabled = nc_on;
                                     mcfg.background_reduction.amount = nc_strength;
                                     mcfg.impact_reduction.enabled = nc_on;
                                     mcfg.impact_reduction.amount = nc_strength;
-                                    mcfg.noise_gate.enabled = config_bg.mic_page.gate_enabled;
+                                    mcfg.noise_gate.enabled = config_dsp.mic_page.gate_enabled;
                                     mcfg.noise_gate.auto_threshold = false;
                                     #[allow(clippy::cast_possible_truncation)]
                                     {
-                                        mcfg.noise_gate.threshold_db = config_bg
+                                        mcfg.noise_gate.threshold_db = config_dsp
                                             .mic_page
                                             .gate_threshold_db
                                             .clamp(-80.0, -20.0)
@@ -3782,14 +5450,45 @@ impl Application for RustMixApp {
                                     mcfg.noise_gate.range_db = -80.0;
                                     mcfg.noise_gate.hold_ms = 80.0;
                                     mcfg.noise_gate.release_ms = 90.0;
-                                    mcfg.compressor.enabled = config_bg.mic_page.compressor_enabled;
+                                    mcfg.compressor.enabled =
+                                        config_dsp.mic_page.compressor_enabled;
                                     #[allow(clippy::cast_possible_truncation)]
                                     let comp_lvl =
-                                        config_bg.mic_page.compressor_level.clamp(0.0, 1.0) as f32;
+                                        config_dsp.mic_page.compressor_level.clamp(0.0, 1.0) as f32;
                                     mcfg.compressor.ratio = comp_lvl.mul_add(11.0, 1.0);
                                     mcfg.compressor.threshold_db = comp_lvl.mul_add(-32.0, -6.0);
                                     mcfg.compressor.makeup_gain_db = 0.0;
                                 }
+                            },
+                        ) {
+                            Ok((mut host, controls)) => {
+                                let virt_ms = t_virt.elapsed().as_millis();
+                                let startup_cb = std::sync::Arc::clone(&startup_bg);
+                                let t_attach_all = Instant::now();
+                                host.attach_all_in_background(move |done, total, name| {
+                                    let wall_ms = t_attach_all.elapsed().as_millis();
+                                    log_line(&format!(
+                                        "[startup] attach {done}/{total}: {name} [wall={wall_ms} ms]"
+                                    ));
+                                    if let Ok(mut st) = startup_cb.lock() {
+                                        if done >= total {
+                                            st.stage = format!(
+                                                "Virtual devices: {done}/{total} attached ({wall_ms} ms)"
+                                            );
+                                            st.in_progress = false;
+                                        } else {
+                                            st.stage = format!(
+                                                "Attaching virtual devices ({done}/{total}): {name}"
+                                            );
+                                        }
+                                    }
+                                });
+                                let msg = format!(
+                                    "Virtual host ready ({virt_ms} ms); attaching 5/5 devices..."
+                                );
+                                log_line(&format!(
+                                    "[startup] bridge_ready={virt_ms} ms (5 devices attaching in parallel)"
+                                ));
                                 (Some(host), Some(controls), msg)
                             }
                             Err(err) => {
@@ -3850,6 +5549,7 @@ impl Application for RustMixApp {
         Self {
             shared,
             app_sender: context.sender(),
+            flyout_anchor: None,
             rev: 0,
             last_tray_activate: None,
         }
@@ -3857,12 +5557,14 @@ impl Application for RustMixApp {
 
     fn update(&mut self, msg: AppMsg, context: &ApplicationContext<Self>) {
         match msg {
-            AppMsg::TrayActivate(_point) => {
+            AppMsg::TrayActivate(point) => {
                 let now = Instant::now();
                 let is_double = self
                     .last_tray_activate
                     .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(450));
                 self.last_tray_activate = Some(now);
+                self.flyout_anchor = Some(point);
+                self.rev = self.rev.wrapping_add(1);
                 if is_double {
                     context.show_window("main");
                 } else {
@@ -3887,10 +5589,10 @@ impl Application for RustMixApp {
             }
             AppMsg::FlyoutVolume { id, value } => {
                 #[allow(clippy::cast_possible_truncation)]
-                let vol = (value / 100.0).clamp(0.0, 1.0) as f32;
+                let vol = (value / 100.0).clamp(0.0, 1.5) as f32;
                 let mut shared = self.shared.borrow_mut();
                 if let Some(state) = shared.states.iter_mut().find(|s| s.id == id) {
-                    state.set_volume(vol);
+                    state.set_volume(vol.min(1.0));
                 }
                 shared.config.channel_volumes.insert(id, vol);
                 if let Some(rt) = shared.runtime.as_ref() {
@@ -3906,7 +5608,9 @@ impl Application for RustMixApp {
                         }
                     }
                 } else {
-                    shared.pending_flyout_changes.push((id, Some(vol), None));
+                    shared
+                        .pending_flyout_changes
+                        .push((id, Some(vol.min(1.0)), None));
                 }
                 mark_config_dirty();
                 self.rev = self.rev.wrapping_add(1);
@@ -3961,6 +5665,7 @@ impl Application for RustMixApp {
         let win_input = SharedWindowInput {
             shared: Rc::clone(&self.shared),
             app_sender: self.app_sender.clone(),
+            flyout_anchor: self.flyout_anchor,
             rev: self.rev,
         };
         let mut view = ApplicationView::new()
@@ -4002,6 +5707,7 @@ impl RustMixApp {
 // ---------------------------------------------------------------------------
 const CONFIG_DEBOUNCE_MS: u64 = 350;
 static SHOW_MAIN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -4133,6 +5839,13 @@ fn register_app_poll_timer(sender: LocalSender<AppMsg>) {
             APP_SENDER.with(|slot| {
                 if let Some(tx) = slot.borrow().as_ref() {
                     let _ = tx.send(AppMsg::OpenMain);
+                }
+            });
+        }
+        if QUIT_REQUESTED.swap(false, Ordering::AcqRel) {
+            APP_SENDER.with(|slot| {
+                if let Some(tx) = slot.borrow().as_ref() {
+                    let _ = tx.send(AppMsg::Quit);
                 }
             });
         }

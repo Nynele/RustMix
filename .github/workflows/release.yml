@@ -1,0 +1,77 @@
+name: Release Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-installer:
+    name: Build RustMix-Setup.exe (NSIS)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.version }}" -ne "") {
+            $ver = "${{ inputs.version }}"
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}" -replace '^v', ''
+          } else {
+            $ver = "0.1.0"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved version: $ver"
+
+      - name: Build RustMix-Setup.exe
+        shell: pwsh
+        run: |
+          .\installer\build-installer.ps1 -Version "${{ steps.version.outputs.version }}"
+          $hash = (Get-FileHash -Path "installer/out/RustMix-Setup.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  RustMix-Setup.exe" | Set-Content -Path "installer/out/RustMix-Setup.exe.sha256" -NoNewline
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustMix-Setup-${{ steps.version.outputs.version }}
+          path: |
+            installer/out/RustMix-Setup.exe
+            installer/out/RustMix-Setup.exe.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            installer/out/RustMix-Setup.exe
+            installer/out/RustMix-Setup.exe.sha256
+            THIRD_PARTY_NOTICES.md
+          generate_release_notes: true
