@@ -217,6 +217,8 @@ pub struct StreamStats {
     pub frames_processed: u64,
     pub peak_level: f32,
     pub underruns_or_drops: u64,
+    /// Estimated buffered latency in milliseconds (queue + WASAPI padding).
+    pub latency_ms: f32,
 }
 
 /// Returns `true` when an endpoint friendly name looks like a virtual audio
@@ -348,6 +350,7 @@ mod stub {
                 frames_processed: 0,
                 peak_level: 0.0,
                 underruns_or_drops: 0,
+                latency_ms: 0.0,
             }
         }
     }
@@ -385,6 +388,7 @@ mod stub {
                 frames_processed: 0,
                 peak_level: 0.0,
                 underruns_or_drops: 0,
+                latency_ms: 0.0,
             }
         }
     }

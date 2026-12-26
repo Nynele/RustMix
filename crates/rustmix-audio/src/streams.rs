@@ -20,12 +20,20 @@ use crate::{AudioError, PcmFormat, StreamStats, is_virtual_device_name};
 
 /// `WAVE_FORMAT_IEEE_FLOAT` constant (`0x0003`).
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-/// Shared-mode buffer duration in 100-nanosecond units (~50 ms).
-const BUFFER_DURATION_100NS: i64 = 500_000;
+/// Shared-mode buffer duration in 100-nanosecond units (20 ms, low-latency target).
+const BUFFER_DURATION_100NS: i64 = 200_000;
+/// Target jitter-buffer fill in milliseconds (keeps added latency well under 30 ms).
+const TARGET_BUFFER_MS: f32 = 12.0;
+/// Hard ceiling for queued render audio in milliseconds before gentle trimming.
+const MAX_BUFFER_MS: f32 = 28.0;
+/// Maximum drift-compensation playback rate adjustment (±0.5%).
+const MAX_RATE_ADJUST: f64 = 0.005;
+/// Smooth decay factor applied per sample during brief underruns to avoid clicks.
+const UNDERRUN_DECAY: f32 = 0.995;
 /// Bounded queue depth (in PCM chunks) for capture and render threads.
 const STREAM_QUEUE_CHUNKS: usize = 64;
-/// Sleep interval when polling shared-mode buffers.
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Sleep interval when polling shared-mode buffers (2 ms for <30 ms latency).
+const POLL_INTERVAL: Duration = Duration::from_millis(2);
 /// `PKEY_Device_FriendlyName` (`{a45c254e-df1c-4efd-8020-67d146a850e0}`, 14).
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c_254e_df1c_4efd_8020_67d1_46a8_50e0),
@@ -36,13 +44,16 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
 struct AtomicStats {
     frames: AtomicU64,
     peak_bits: AtomicU32,
+    latency_bits: AtomicU32,
     underruns_or_drops: AtomicU64,
 }
 
 impl AtomicStats {
-    fn record_chunk(&self, frames: u64, peak: f32) {
+    fn record_chunk(&self, frames: u64, peak: f32, latency_ms: f32) {
         self.frames.fetch_add(frames, Ordering::Relaxed);
         self.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+        self.latency_bits
+            .store(latency_ms.to_bits(), Ordering::Relaxed);
     }
 
     fn record_drop(&self, count: u64) {
@@ -54,7 +65,90 @@ impl AtomicStats {
             frames_processed: self.frames.load(Ordering::Relaxed),
             peak_level: f32::from_bits(self.peak_bits.load(Ordering::Relaxed)),
             underruns_or_drops: self.underruns_or_drops.load(Ordering::Relaxed),
+            latency_ms: f32::from_bits(self.latency_bits.load(Ordering::Relaxed)),
         }
+    }
+}
+
+/// Adaptive linear-interpolating resampler for clock-drift compensation between
+/// a producer (e.g. 1 ms USB isochronous pacing) and the physical WASAPI render clock.
+struct DriftResampler {
+    channels: usize,
+    target_frames: f64,
+    phase: f64,
+    prev_frame: Vec<f32>,
+    next_frame: Vec<f32>,
+    has_next: bool,
+    last_out: Vec<f32>,
+}
+
+impl DriftResampler {
+    fn new(channels: usize, sample_rate: u32) -> Self {
+        let target_frames =
+            (f64::from(sample_rate) * f64::from(TARGET_BUFFER_MS) / 1000.0).max(1.0);
+        Self {
+            channels: channels.max(1),
+            target_frames,
+            phase: 0.0,
+            prev_frame: vec![0.0; channels.max(1)],
+            next_frame: vec![0.0; channels.max(1)],
+            has_next: false,
+            last_out: vec![0.0; channels.max(1)],
+        }
+    }
+
+    /// Computes the gentle resampling ratio from current queued frames.
+    /// Returns `1.0` at target fill, slightly `> 1.0` when overfull, slightly `< 1.0` when low.
+    fn compute_ratio(&self, pending_frames: usize) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let error = (pending_frames as f64 - self.target_frames) / self.target_frames;
+        (error * 0.004).clamp(-MAX_RATE_ADJUST, MAX_RATE_ADJUST) + 1.0
+    }
+
+    fn pull_frame(&mut self, pending: &mut VecDeque<f32>, ratio: f64, out: &mut [f32]) -> bool {
+        if !self.has_next && !self.advance(pending) {
+            // Brief underrun: decay smoothly instead of jumping straight to zero.
+            for (dst, prev) in out.iter_mut().zip(self.last_out.iter_mut()) {
+                *prev *= UNDERRUN_DECAY;
+                *dst = *prev;
+            }
+            return false;
+        }
+
+        #[allow(clippy::while_float)]
+        while self.phase >= 1.0 {
+            self.phase -= 1.0;
+            if !self.advance(pending) {
+                self.phase = 0.0;
+                for (dst, prev) in out.iter_mut().zip(self.last_out.iter_mut()) {
+                    *prev *= UNDERRUN_DECAY;
+                    *dst = *prev;
+                }
+                return false;
+            }
+        }
+
+        #[allow(clippy::cast_possible_truncation)]
+        let t = self.phase as f32;
+        for (ch, dst) in out.iter_mut().enumerate().take(self.channels) {
+            let s = (self.next_frame[ch] - self.prev_frame[ch]).mul_add(t, self.prev_frame[ch]);
+            self.last_out[ch] = s;
+            *dst = s;
+        }
+        self.phase += ratio;
+        true
+    }
+
+    fn advance(&mut self, pending: &mut VecDeque<f32>) -> bool {
+        if pending.len() < self.channels {
+            return false;
+        }
+        std::mem::swap(&mut self.prev_frame, &mut self.next_frame);
+        for slot in &mut self.next_frame {
+            *slot = pending.pop_front().unwrap_or(0.0);
+        }
+        self.has_next = true;
+        true
     }
 }
 
@@ -397,7 +491,7 @@ fn run_capture_loop(
             };
 
             let _ = unsafe { capture.ReleaseBuffer(num_frames) };
-            stats.record_chunk(u64::from(num_frames), peak);
+            stats.record_chunk(u64::from(num_frames), peak, 0.0);
             if pcm_tx.try_send(chunk).is_err() {
                 stats.record_drop(1);
             }
@@ -484,12 +578,11 @@ impl AudioRenderStream {
                     }
                 };
                 let client_guard = ClientGuard { client };
-                let channels = usize::from(format.channels);
                 run_render_loop(
                     &client_guard.client,
                     &render,
                     buffer_frames,
-                    channels,
+                    format,
                     &stop_worker,
                     &pcm_rx,
                     &stats_worker,
@@ -569,23 +662,31 @@ fn run_render_loop(
     client: &IAudioClient,
     render: &IAudioRenderClient,
     buffer_frames: u32,
-    channels: usize,
+    format: PcmFormat,
     stop_worker: &AtomicBool,
     pcm_rx: &Receiver<Vec<f32>>,
     stats: &AtomicStats,
 ) {
+    let channels = usize::from(format.channels);
     let mut pending = VecDeque::<f32>::new();
-    let max_pending_samples = (buffer_frames as usize)
-        .saturating_mul(channels)
-        .saturating_mul(4);
+    let mut resampler = DriftResampler::new(channels, format.sample_rate);
+    let mut frame_buf = vec![0.0f32; channels.max(1)];
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let max_pending_frames =
+        ((format.sample_rate as f32 * MAX_BUFFER_MS / 1000.0) as usize).max(buffer_frames as usize);
+    let max_pending_samples = max_pending_frames.saturating_mul(channels);
 
     while !stop_worker.load(Ordering::Acquire) {
         while let Ok(chunk) = pcm_rx.try_recv() {
             pending.extend(chunk);
         }
         if pending.len() > max_pending_samples {
-            let excess = pending.len() - max_pending_samples;
-            pending.drain(..excess);
+            let excess_frames = (pending.len() - max_pending_samples) / channels.max(1);
+            pending.drain(..excess_frames.saturating_mul(channels));
             stats.record_drop(1);
         }
 
@@ -604,21 +705,73 @@ fn run_render_loop(
             continue;
         };
 
+        let pending_frames = pending.len() / channels.max(1);
+        let ratio = resampler.compute_ratio(pending_frames);
         let sample_count = (available_frames as usize).saturating_mul(channels);
         let out =
             unsafe { std::slice::from_raw_parts_mut(data_ptr, sample_count.saturating_mul(4)) };
         let mut peak = 0.0f32;
-        for slot in out.as_chunks_mut::<4>().0 {
-            let sample = pending.pop_front().unwrap_or(0.0);
-            let abs = sample.abs();
-            if abs > peak {
-                peak = abs;
+        let mut had_underrun = false;
+
+        for frame_out in out.as_chunks_mut::<4>().0.chunks_mut(channels.max(1)) {
+            if !resampler.pull_frame(&mut pending, ratio, &mut frame_buf) {
+                had_underrun = true;
             }
-            *slot = sample.to_le_bytes();
+            for (slot, &sample) in frame_out.iter_mut().zip(frame_buf.iter()) {
+                let abs = sample.abs();
+                if abs > peak {
+                    peak = abs;
+                }
+                *slot = sample.to_le_bytes();
+            }
+        }
+
+        if had_underrun {
+            stats.record_drop(1);
         }
 
         let _ = unsafe { render.ReleaseBuffer(available_frames, 0) };
-        stats.record_chunk(u64::from(available_frames), peak);
+        let queued_frames = pending.len() / channels.max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let latency_ms =
+            ((queued_frames + padding as usize) as f32 * 1000.0) / format.sample_rate.max(1) as f32;
+        stats.record_chunk(u64::from(available_frames), peak, latency_ms);
         thread::sleep(POLL_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drift_resampler_adjusts_ratio_gently_around_target() {
+        let r = DriftResampler::new(2, 48_000);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let target = r.target_frames as usize;
+        let at_target = r.compute_ratio(target);
+        assert!((at_target - 1.0).abs() < 1e-4);
+
+        let high = r.compute_ratio(target * 2);
+        assert!(high > 1.0 && high <= 1.0 + MAX_RATE_ADJUST);
+
+        let low = r.compute_ratio(0);
+        assert!((1.0 - MAX_RATE_ADJUST..1.0).contains(&low));
+    }
+
+    #[test]
+    fn drift_resampler_decays_smoothly_on_underrun() {
+        let mut r = DriftResampler::new(2, 48_000);
+        let mut pending = VecDeque::from(vec![0.8f32, -0.8, 0.8, -0.8]);
+        let mut out = [0.0f32; 2];
+
+        assert!(r.pull_frame(&mut pending, 1.0, &mut out));
+        assert!(r.pull_frame(&mut pending, 1.0, &mut out));
+        let first = out[0].abs();
+        assert!(first > 0.0);
+
+        pending.clear();
+        assert!(!r.pull_frame(&mut pending, 1.0, &mut out));
+        assert!(out[0].abs() > 0.0 && out[0].abs() < first);
     }
 }
