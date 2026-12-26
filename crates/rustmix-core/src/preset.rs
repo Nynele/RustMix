@@ -100,6 +100,7 @@ pub struct PresetLibrary {
 
 impl PresetLibrary {
     /// Library pre-populated with a minimal set of original, neutral starter presets.
+    #[allow(clippy::too_many_lines)]
     pub fn with_starter_presets() -> Self {
         let mut library = Self::default();
         for (channel, slug) in [
@@ -120,6 +121,49 @@ impl PresetLibrary {
             });
         }
 
+        // Game built-ins (original RustMix curves)
+        let mut footsteps_eq = ParametricEq::flat();
+        footsteps_eq.enabled = true;
+        footsteps_eq.set_band_gain_db(0, -3.5);
+        footsteps_eq.set_band_gain_db(1, -1.5);
+        footsteps_eq.set_band_gain_db(3, 2.5);
+        footsteps_eq.set_band_gain_db(4, 3.5);
+        footsteps_eq.set_band_gain_db(5, 1.5);
+        library.presets.push(ChannelPreset {
+            id: "builtin.game.detail_focus".to_owned(),
+            name: "Detail Focus".to_owned(),
+            channel: ChannelId::Game,
+            origin: PresetOrigin::BuiltIn,
+            eq: footsteps_eq,
+            effects: ChannelEffects::default(),
+            tags: vec![
+                "competitive".to_owned(),
+                "cues".to_owned(),
+                "fps".to_owned(),
+            ],
+        });
+
+        let mut cinematic_eq = ParametricEq::flat();
+        cinematic_eq.enabled = true;
+        cinematic_eq.set_band_gain_db(0, 3.5);
+        cinematic_eq.set_band_gain_db(1, 2.0);
+        cinematic_eq.set_band_gain_db(3, 0.5);
+        cinematic_eq.set_band_gain_db(5, 2.0);
+        let mut cinematic_fx = ChannelEffects::default();
+        cinematic_fx.spatial.enabled = true;
+        cinematic_fx.spatial.tuning = 0.65;
+        cinematic_fx.spatial.distance = 0.55;
+        library.presets.push(ChannelPreset {
+            id: "builtin.game.wide_cinema".to_owned(),
+            name: "Wide Cinema".to_owned(),
+            channel: ChannelId::Game,
+            origin: PresetOrigin::BuiltIn,
+            eq: cinematic_eq,
+            effects: cinematic_fx,
+            tags: vec!["story".to_owned(), "immersion".to_owned()],
+        });
+
+        // Media built-ins
         let mut warm_eq = ParametricEq::flat();
         warm_eq.enabled = true;
         warm_eq.set_band_gain_db(0, 2.5);
@@ -135,6 +179,27 @@ impl PresetLibrary {
             tags: vec!["warm".to_owned(), "music".to_owned()],
         });
 
+        let mut crisp_eq = ParametricEq::flat();
+        crisp_eq.enabled = true;
+        crisp_eq.set_band_gain_db(0, 1.5);
+        crisp_eq.set_band_gain_db(2, -1.0);
+        crisp_eq.set_band_gain_db(4, 2.0);
+        crisp_eq.set_band_gain_db(5, 3.0);
+        library.presets.push(ChannelPreset {
+            id: "builtin.media.crisp_air".to_owned(),
+            name: "Crisp Air".to_owned(),
+            channel: ChannelId::Media,
+            origin: PresetOrigin::BuiltIn,
+            eq: crisp_eq,
+            effects: ChannelEffects::default(),
+            tags: vec![
+                "bright".to_owned(),
+                "music".to_owned(),
+                "acoustic".to_owned(),
+            ],
+        });
+
+        // Chat built-ins
         let mut clarity_eq = ParametricEq::flat();
         clarity_eq.enabled = true;
         clarity_eq.set_band_gain_db(0, -3.0);
@@ -148,6 +213,40 @@ impl PresetLibrary {
             eq: clarity_eq,
             effects: ChannelEffects::default(),
             tags: vec!["voice".to_owned(), "speech".to_owned()],
+        });
+
+        let mut smooth_talk_eq = ParametricEq::flat();
+        smooth_talk_eq.enabled = true;
+        smooth_talk_eq.set_band_gain_db(0, -4.0);
+        smooth_talk_eq.set_band_gain_db(2, 1.5);
+        smooth_talk_eq.set_band_gain_db(5, -1.5);
+        let mut smooth_fx = ChannelEffects::default();
+        smooth_fx.smart_volume.enabled = true;
+        smooth_fx.smart_volume.amount = 0.45;
+        library.presets.push(ChannelPreset {
+            id: "builtin.chat.even_calls".to_owned(),
+            name: "Even Calls".to_owned(),
+            channel: ChannelId::Chat,
+            origin: PresetOrigin::BuiltIn,
+            eq: smooth_talk_eq,
+            effects: smooth_fx,
+            tags: vec!["calls".to_owned(), "level".to_owned()],
+        });
+
+        // Aux built-in
+        let mut ambient_eq = ParametricEq::flat();
+        ambient_eq.enabled = true;
+        ambient_eq.set_band_gain_db(0, -1.5);
+        ambient_eq.set_band_gain_db(3, -1.0);
+        ambient_eq.set_band_gain_db(5, 1.5);
+        library.presets.push(ChannelPreset {
+            id: "builtin.aux.gentle_bg".to_owned(),
+            name: "Gentle Background".to_owned(),
+            channel: ChannelId::Aux,
+            origin: PresetOrigin::BuiltIn,
+            eq: ambient_eq,
+            effects: ChannelEffects::default(),
+            tags: vec!["background".to_owned(), "subtle".to_owned()],
         });
 
         library
@@ -177,6 +276,40 @@ impl PresetLibrary {
             return Err(PresetError::DuplicateId(preset.id));
         }
         self.presets.push(preset);
+        Ok(())
+    }
+
+    /// Rename a custom preset by ID.
+    pub fn rename_custom(&mut self, id: &str, new_name: &str) -> Result<(), PresetError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(PresetError::EmptyName);
+        }
+        let Some(preset) = self.presets.iter_mut().find(|p| p.id == id) else {
+            return Err(PresetError::NotFound(id.to_owned()));
+        };
+        if preset.origin == PresetOrigin::BuiltIn {
+            return Err(PresetError::CannotDeleteBuiltIn(id.to_owned()));
+        }
+        trimmed.clone_into(&mut preset.name);
+        Ok(())
+    }
+
+    /// Update the EQ and effects of an existing custom preset.
+    pub fn update_custom(
+        &mut self,
+        id: &str,
+        eq: ParametricEq,
+        effects: ChannelEffects,
+    ) -> Result<(), PresetError> {
+        let Some(preset) = self.presets.iter_mut().find(|p| p.id == id) else {
+            return Err(PresetError::NotFound(id.to_owned()));
+        };
+        if preset.origin == PresetOrigin::BuiltIn {
+            return Err(PresetError::CannotDeleteBuiltIn(id.to_owned()));
+        }
+        preset.eq = eq;
+        preset.effects = effects;
         Ok(())
     }
 
@@ -258,9 +391,9 @@ mod tests {
     fn starter_library_supports_search() {
         let lib = PresetLibrary::with_starter_presets();
         let all_media = lib.search(ChannelId::Media, "");
-        assert_eq!(all_media.len(), 2);
+        assert_eq!(all_media.len(), 3);
 
-        let music = lib.search(ChannelId::Media, "MUSIC");
+        let music = lib.search(ChannelId::Media, "WARM");
         assert_eq!(music.len(), 1);
         assert_eq!(music[0].id, "builtin.media.warm");
     }

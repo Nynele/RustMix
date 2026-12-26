@@ -271,7 +271,7 @@ pub fn effective_volume(config: &MixerConfig, channel: ChannelId, session_volume
     }
 
     if channel == ChannelId::Master {
-        return (session_volume.clamp(0.0, 1.0) * master.volume()).clamp(0.0, 1.0);
+        return (session_volume.clamp(0.0, 1.0) * master.volume).clamp(0.0, 1.0);
     }
 
     let default_ch = ChannelState::new(channel);
@@ -281,7 +281,7 @@ pub fn effective_volume(config: &MixerConfig, channel: ChannelId, session_volume
     }
 
     let mix = config.chat_mix.factor_for(channel);
-    (session_volume.clamp(0.0, 1.0) * master.volume() * ch.volume() * mix).clamp(0.0, 1.0)
+    (session_volume.clamp(0.0, 1.0) * master.volume * ch.volume * mix).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -302,7 +302,7 @@ mod tests {
         let cfg = MixerConfig::default();
         for id in ChannelId::ALL {
             let ch = cfg.channel(id).expect("channel present");
-            assert!((ch.volume() - 1.0).abs() < f32::EPSILON);
+            assert!((ch.volume - 1.0).abs() < f32::EPSILON);
             assert!(!ch.muted);
         }
     }

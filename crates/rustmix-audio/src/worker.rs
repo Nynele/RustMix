@@ -11,30 +11,16 @@
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
-use rustmix_core::ChannelId;
-
 use crate::{
     AudioBackend, AudioCaptureStream, AudioDevice, AudioError, AudioRenderStream, AudioSession,
-    AudioSnapshot, DefaultEndpointStatus, SessionEvent, SessionPeak, WasapiBackend,
+    AudioSnapshot, DefaultEndpointStatus, SessionEvent, WasapiBackend,
 };
 
 enum WorkerCommand {
     Snapshot(Sender<Result<AudioSnapshot, AudioError>>),
-    CheckRustMixDefaults(Sender<Result<DefaultEndpointStatus, AudioError>>),
-    SetRustMixDefaults(Sender<Result<DefaultEndpointStatus, AudioError>>),
-    SetDefaultEndpoint {
-        device_id: String,
-        reply: Sender<Result<(), AudioError>>,
-    },
-    RouteAppToChannel {
-        pid: u32,
-        channel: ChannelId,
-        reply: Sender<Result<String, AudioError>>,
-    },
     ListDevices(Sender<Result<Vec<AudioDevice>, AudioError>>),
     ListCaptureDevices(Sender<Result<Vec<AudioDevice>, AudioError>>),
     ListSessions(Sender<Result<Vec<AudioSession>, AudioError>>),
-    ListSessionPeaks(Sender<Result<Vec<SessionPeak>, AudioError>>),
     SetSessionVolume {
         session_id: String,
         volume: f32,
@@ -47,6 +33,13 @@ enum WorkerCommand {
     },
     DrainEvents(Sender<Vec<SessionEvent>>),
     SyncSessionNotifications(Sender<Result<(), AudioError>>),
+    CheckRustMixDefaults(Sender<Result<DefaultEndpointStatus, AudioError>>),
+    SetRustMixDefaults(Sender<Result<DefaultEndpointStatus, AudioError>>),
+    RouteAppToChannel {
+        pid: u32,
+        endpoint_name: String,
+        reply: Sender<Result<(), AudioError>>,
+    },
     Shutdown,
 }
 
@@ -92,22 +85,6 @@ impl WasapiThread {
                             })();
                             let _ = reply.send(snapshot);
                         }
-                        WorkerCommand::CheckRustMixDefaults(reply) => {
-                            let _ = reply.send(check_defaults(&backend));
-                        }
-                        WorkerCommand::SetRustMixDefaults(reply) => {
-                            let _ = reply.send(set_defaults(&backend));
-                        }
-                        WorkerCommand::SetDefaultEndpoint { device_id, reply } => {
-                            let _ = reply.send(set_default_endpoint(&backend, &device_id));
-                        }
-                        WorkerCommand::RouteAppToChannel {
-                            pid,
-                            channel,
-                            reply,
-                        } => {
-                            let _ = reply.send(route_app_to_channel(&backend, pid, channel));
-                        }
                         WorkerCommand::ListDevices(reply) => {
                             let _ = reply.send(backend.list_devices());
                         }
@@ -116,9 +93,6 @@ impl WasapiThread {
                         }
                         WorkerCommand::ListSessions(reply) => {
                             let _ = reply.send(backend.list_sessions());
-                        }
-                        WorkerCommand::ListSessionPeaks(reply) => {
-                            let _ = reply.send(list_session_peaks(&backend));
                         }
                         WorkerCommand::SetSessionVolume {
                             session_id,
@@ -139,6 +113,30 @@ impl WasapiThread {
                         }
                         WorkerCommand::SyncSessionNotifications(reply) => {
                             let _ = reply.send(sync_notifications(&mut backend));
+                        }
+                        WorkerCommand::CheckRustMixDefaults(reply) => {
+                            let _ = reply.send(backend.check_rustmix_defaults());
+                        }
+                        WorkerCommand::SetRustMixDefaults(reply) => {
+                            let _ = reply.send(backend.set_rustmix_defaults());
+                        }
+                        WorkerCommand::RouteAppToChannel {
+                            pid,
+                            endpoint_name,
+                            reply,
+                        } => {
+                            let res = backend.list_devices().and_then(|devs| {
+                                let target = devs
+                                    .iter()
+                                    .find(|d| d.name.contains(&endpoint_name))
+                                    .ok_or_else(|| {
+                                        AudioError::NotFound(format!(
+                                            "endpoint '{endpoint_name}' not found"
+                                        ))
+                                    })?;
+                                crate::policy_config::set_app_render_endpoint(pid, &target.id)
+                            });
+                            let _ = reply.send(res);
                         }
                         WorkerCommand::Shutdown => break,
                     }
@@ -174,29 +172,6 @@ impl WasapiThread {
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 
-    /// Reads live instantaneous peak levels (`0.0..=1.0`) for all active non-system
-    /// render sessions across all active endpoints (including virtual `RustMix - *`
-    /// devices). Pair with [`crate::map_session_peaks_to_channels`] so channel meters
-    /// follow app drag-and-drop assignments instantaneously.
-    pub fn list_session_peaks(&self) -> Result<Vec<SessionPeak>, AudioError> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.send(WorkerCommand::ListSessionPeaks(reply_tx))?;
-        reply_rx.recv().map_err(|_| worker_stopped())?
-    }
-
-    /// Reroutes `pid` to the virtual endpoint for `channel` (`RustMix - Game`,
-    /// `Chat`, `Media`, `Aux`, or `Mic`) across all three roles so the app's
-    /// real rendering endpoint matches its assigned mixer channel.
-    pub fn route_app_to_channel(&self, pid: u32, channel: ChannelId) -> Result<String, AudioError> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.send(WorkerCommand::RouteAppToChannel {
-            pid,
-            channel,
-            reply: reply_tx,
-        })?;
-        reply_rx.recv().map_err(|_| worker_stopped())?
-    }
-
     /// Opens a dedicated MTA shared-mode microphone capture stream yielding
     /// interleaved `f32` PCM (`None` selects the default capture endpoint).
     pub fn open_capture_stream(
@@ -215,49 +190,46 @@ impl WasapiThread {
         AudioRenderStream::open(device_id)
     }
 
-    /// Checks whether Windows default playback (`RustMix - Game`) and recording
-    /// (`RustMix - Mic`) endpoints are configured across `eConsole`, `eMultimedia`,
-    /// and `eCommunications`.
+    /// Refreshes and registers per-session notifications on the MTA thread.
+    /// Call after receiving [`SessionEvent::Created`] from [`AudioBackend::drain_events`].
+    pub fn sync_session_notifications(&self) -> Result<(), AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::SyncSessionNotifications(reply_tx))?;
+        reply_rx.recv().map_err(|_| worker_stopped())?
+    }
+
     pub fn check_rustmix_defaults(&self) -> Result<DefaultEndpointStatus, AudioError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(WorkerCommand::CheckRustMixDefaults(reply_tx))?;
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 
-    /// Sets `RustMix - Game` (playback) and `RustMix - Mic` (recording) as
-    /// Windows defaults across all three roles and verifies they actually switched.
-    /// Designed for the UI setup banner click.
     pub fn set_rustmix_defaults(&self) -> Result<DefaultEndpointStatus, AudioError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(WorkerCommand::SetRustMixDefaults(reply_tx))?;
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 
-    /// Sets a specific `device_id` as the Windows default endpoint across all
-    /// three roles (`eConsole`, `eMultimedia`, `eCommunications`).
-    pub fn set_default_endpoint(&self, device_id: &str) -> Result<(), AudioError> {
+    /// Non-blocking variant of [`Self::set_rustmix_defaults`] so GUI threads never freeze
+    /// while Windows processes `IPolicyConfig::SetDefaultEndpoint` broadcasts.
+    pub fn set_rustmix_defaults_async(
+        &self,
+    ) -> Result<std::sync::mpsc::Receiver<Result<DefaultEndpointStatus, AudioError>>, AudioError>
+    {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.send(WorkerCommand::SetDefaultEndpoint {
-            device_id: device_id.to_owned(),
+        self.send(WorkerCommand::SetRustMixDefaults(reply_tx))?;
+        Ok(reply_rx)
+    }
+
+    /// Routes a running app (`pid`) to the specified virtual render endpoint
+    /// (e.g. `"RustMix - Media"`) using Windows 11's `IAudioPolicyConfigFactory`.
+    pub fn route_app_to_channel(&self, pid: u32, endpoint_name: &str) -> Result<(), AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::RouteAppToChannel {
+            pid,
+            endpoint_name: endpoint_name.to_owned(),
             reply: reply_tx,
         })?;
-        reply_rx.recv().map_err(|_| worker_stopped())?
-    }
-
-    /// Opens a dedicated MTA shared-mode render stream guaranteed NOT to target
-    /// a `RustMix` / `SteelSeries Sonar` / virtual loopback endpoint.
-    pub fn open_physical_render_stream(
-        &self,
-        preferred_device_id: Option<&str>,
-    ) -> Result<AudioRenderStream, AudioError> {
-        AudioRenderStream::open_physical(preferred_device_id)
-    }
-
-    /// Refreshes and registers per-session notifications on the MTA thread.
-    /// Call after receiving [`SessionEvent::Created`] from [`AudioBackend::drain_events`].
-    pub fn sync_session_notifications(&self) -> Result<(), AudioError> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.send(WorkerCommand::SyncSessionNotifications(reply_tx))?;
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 
@@ -334,66 +306,5 @@ fn sync_notifications(backend: &mut WasapiBackend) -> Result<(), AudioError> {
 
 #[cfg(not(windows))]
 const fn sync_notifications(_backend: &mut WasapiBackend) -> Result<(), AudioError> {
-    Err(AudioError::Unimplemented)
-}
-
-#[cfg(windows)]
-fn check_defaults(backend: &WasapiBackend) -> Result<DefaultEndpointStatus, AudioError> {
-    backend.check_rustmix_defaults()
-}
-
-#[cfg(not(windows))]
-const fn check_defaults(_backend: &WasapiBackend) -> Result<DefaultEndpointStatus, AudioError> {
-    Err(AudioError::Unimplemented)
-}
-
-#[cfg(windows)]
-fn set_defaults(backend: &WasapiBackend) -> Result<DefaultEndpointStatus, AudioError> {
-    backend.set_rustmix_defaults()
-}
-
-#[cfg(not(windows))]
-const fn set_defaults(_backend: &WasapiBackend) -> Result<DefaultEndpointStatus, AudioError> {
-    Err(AudioError::Unimplemented)
-}
-
-#[cfg(windows)]
-fn set_default_endpoint(backend: &WasapiBackend, device_id: &str) -> Result<(), AudioError> {
-    backend.set_default_endpoint(device_id)
-}
-
-#[cfg(not(windows))]
-const fn set_default_endpoint(
-    _backend: &WasapiBackend,
-    _device_id: &str,
-) -> Result<(), AudioError> {
-    Err(AudioError::Unimplemented)
-}
-
-#[cfg(windows)]
-fn list_session_peaks(backend: &WasapiBackend) -> Result<Vec<SessionPeak>, AudioError> {
-    backend.list_session_peaks()
-}
-
-#[cfg(not(windows))]
-const fn list_session_peaks(_backend: &WasapiBackend) -> Result<Vec<SessionPeak>, AudioError> {
-    Err(AudioError::Unimplemented)
-}
-
-#[cfg(windows)]
-fn route_app_to_channel(
-    backend: &WasapiBackend,
-    pid: u32,
-    channel: ChannelId,
-) -> Result<String, AudioError> {
-    backend.route_app_to_channel(pid, channel)
-}
-
-#[cfg(not(windows))]
-const fn route_app_to_channel(
-    _backend: &WasapiBackend,
-    _pid: u32,
-    _channel: ChannelId,
-) -> Result<String, AudioError> {
     Err(AudioError::Unimplemented)
 }
