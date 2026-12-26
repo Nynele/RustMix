@@ -1296,8 +1296,8 @@ fn draw_muted_speaker_icon(
     // Diagonal slash across speaker
     painter.line_segment(
         [
-            egui::pos2(center.x - half * 0.85, center.y - half * 0.85),
-            egui::pos2(center.x + half * 0.85, center.y + half * 0.85),
+            egui::pos2(half.mul_add(-0.85, center.x), half.mul_add(-0.85, center.y)),
+            egui::pos2(half.mul_add(0.85, center.x), half.mul_add(0.85, center.y)),
         ],
         egui::Stroke::new(2.0_f32, color),
     );
