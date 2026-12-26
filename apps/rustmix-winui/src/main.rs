@@ -15,10 +15,10 @@ use rustmix_core::{Channel, ChannelId, ChannelKind, ChannelState, ChatMix};
 use serde::{Deserialize, Serialize};
 use windows_reactor::{
     App, Border, Button, Canvas, Color, ComboBox, Component, ComponentContext, Ellipse, Expander,
-    Grid, GridLength, InfoBar, InfoBarSeverity, NavigationView, NavigationViewBackButtonVisible,
-    NavigationViewItem, NavigationViewPaneDisplayMode, Orientation, Rectangle, ScrollViewer,
-    Slider, StackPanel, Symbol, SystemBackdrop, TextBlock, ToggleSwitch, View, ViewContext,
-    WindowTheme, WindowVisuals,
+    FontWeight, Grid, GridLength, HorizontalAlignment, InfoBar, InfoBarSeverity, NavigationView,
+    NavigationViewBackButtonVisible, NavigationViewItem, NavigationViewPaneDisplayMode,
+    Orientation, Rectangle, ScrollViewer, Slider, StackPanel, Symbol, SystemBackdrop, TextBlock,
+    ToggleSwitch, VerticalAlignment, View, ViewContext, WindowTheme, WindowVisuals,
 };
 
 const DEFAULT_ACCENT: [u8; 3] = [245, 148, 66];
@@ -431,7 +431,6 @@ impl RustMixWinUi {
                         .orientation(Orientation::Horizontal)
                         .spacing(12.0)
                         .children((
-                            draw_logo_mark(self.accent_color(), 28.0),
                             TextBlock::new().text("Mixer").font_size(28.0),
                             TextBlock::new().text(&self.status).font_size(12.0),
                             Button::new()
@@ -973,7 +972,6 @@ impl Component for RustMixWinUi {
             .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
             .is_settings_visible(false)
             .open_pane_length(220.0)
-            .pane_title("RustMix")
             .on_selected_tag_changed(ctx.callback(Msg::Navigate))
             .menu_items((
                 self.nav_item("mixer", "Mixer", Symbol::Audio, Page::Mixer),
@@ -1011,6 +1009,31 @@ impl Component for RustMixWinUi {
             ),))
             .content(content);
 
+        let titlebar = Border::new()
+            .height(38.0)
+            .padding(12.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        draw_logo_mark(self.accent_color(), 18.0),
+                        TextBlock::new()
+                            .text("RustMix")
+                            .font_size(13.5)
+                            .font_weight(FontWeight::BOLD)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )),
+            );
+
+        let shell = Grid::new()
+            .rows([GridLength::Auto, GridLength::Star(1.0)])
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .children((titlebar.grid_row(0), nav.grid_row(1)));
+
         ctx.window_visuals(WindowVisuals::new().backdrop(SystemBackdrop::Mica).theme(
             if self.config.dark_mode {
                 WindowTheme::Dark
@@ -1018,7 +1041,7 @@ impl Component for RustMixWinUi {
                 WindowTheme::Light
             },
         ));
-        ctx.window_frame("RustMix", nav)
+        ctx.window_frame("RustMix", shell)
     }
 }
 
