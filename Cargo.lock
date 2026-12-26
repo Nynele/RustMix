@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "rustmix"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "eframe",
  "egui",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "rustmix-audio"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "rustmix-core",
  "thiserror 2.0.24",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "rustmix-core"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "rustmix-dsp"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "rustmix-core",
  "serde",
@@ -1755,11 +1755,11 @@ dependencies = [
 
 [[package]]
 name = "rustmix-virtual"
-version = "0.1.0"
+version = "0.1.3"
 
 [[package]]
 name = "rustmix-winui"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "rustmix-audio",
  "rustmix-core",
