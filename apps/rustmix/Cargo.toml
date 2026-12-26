@@ -1,0 +1,17 @@
+[package]
+name = "rustmix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "RustMix desktop app - per-app audio mixer for Windows."
+
+[dependencies]
+rustmix-core.workspace = true
+rustmix-audio.workspace = true
+rustmix-dsp.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
