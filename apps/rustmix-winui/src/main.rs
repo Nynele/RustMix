@@ -5442,9 +5442,15 @@ impl Application for RustMixApp {
                                 }
                             }
                         }
+                        let target_master_gain = initial_controls.master_gain;
+                        let target_master_muted = initial_controls.master_muted;
+                        // Start completely silent (0% + muted) until all virtual endpoints
+                        // are attached and saved gains are ready (closes #16).
+                        initial_controls.master_gain = 0.0;
+                        initial_controls.master_muted = true;
                         log_line(&format!(
-                            "[startup] initial_controls master={:.0}% game={:.0}% chat={:.0}% media={:.0}% aux={:.0}% mic={:.0}% (ramp_in=200ms)",
-                            initial_controls.master_gain * 100.0,
+                            "[startup] starting_muted=true (target master={:.0}% muted={target_master_muted}) game={:.0}% chat={:.0}% media={:.0}% aux={:.0}% mic={:.0}%",
+                            target_master_gain * 100.0,
                             initial_controls.channel_gains[0] * 100.0,
                             initial_controls.channel_gains[1] * 100.0,
                             initial_controls.channel_gains[2] * 100.0,
@@ -5511,12 +5517,21 @@ impl Application for RustMixApp {
                             Ok((mut host, controls)) => {
                                 let virt_ms = t_virt.elapsed().as_millis();
                                 let startup_cb = std::sync::Arc::clone(&startup_bg);
+                                let ctrl_cb = host.controls();
                                 let t_attach_all = Instant::now();
                                 host.attach_all_in_background(move |done, total, name| {
                                     let wall_ms = t_attach_all.elapsed().as_millis();
                                     log_line(&format!(
                                         "[startup] attach {done}/{total}: {name} [wall={wall_ms} ms]"
                                     ));
+                                    if done >= total {
+                                        ctrl_cb.set_master_gain(target_master_gain);
+                                        ctrl_cb.set_master_mute(target_master_muted);
+                                        log_line(&format!(
+                                            "[startup] unmuted_after_attach master={:.0}% muted={target_master_muted} [wall={wall_ms} ms]",
+                                            target_master_gain * 100.0
+                                        ));
+                                    }
                                     if let Ok(mut st) = startup_cb.lock() {
                                         if done >= total {
                                             st.stage = format!(
