@@ -71,16 +71,15 @@ impl Drop for ClientGuard {
 }
 
 fn device_friendly_name(device: &IMMDevice) -> String {
-    unsafe { device.OpenPropertyStore(STGM_READ) }
-        .ok()
-        .and_then(|store| unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }.ok())
-        .map(|prop| {
-            let s = unsafe { prop.Anonymous.Anonymous.Anonymous.pwszVal.to_string() }
-                .unwrap_or_default();
-            drop(prop);
-            s
-        })
-        .unwrap_or_default()
+    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
+        return String::new();
+    };
+    let Ok(prop) = (unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }) else {
+        return String::new();
+    };
+    let s = unsafe { prop.Anonymous.Anonymous.Anonymous.pwszVal.to_string() }.unwrap_or_default();
+    drop(prop);
+    s
 }
 
 fn open_endpoint(
