@@ -34,6 +34,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             None,
             None,
+            None,
+            None,
         )?;
         println!(
             "RustMix VirtualAudioHost listening on 127.0.0.1:{} (usbip_installed={}, attached_ports={:?})",
