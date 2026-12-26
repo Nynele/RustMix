@@ -1,0 +1,34 @@
+[package]
+name = "rustmix-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Windows GPUI + GPUI Kit frontend for RustMix."
+
+[dependencies]
+rustmix-core.workspace = true
+rustmix-audio.workspace = true
+rustmix-dsp.workspace = true
+rustmix-updater = { path = "../../crates/rustmix-updater" }
+gpui-kit = "1.1.0"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+image.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

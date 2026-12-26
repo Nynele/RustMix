@@ -1,0 +1,339 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use rustmix_audio::{
+    AudioBackend, AudioDevice, AudioSession, DefaultEndpointStatus, GroupedAppSession, SessionPeak,
+    WasapiThread, clean_display_name, group_sessions_by_app, is_system_session,
+    is_virtual_device_name, map_session_peaks_to_channels, should_show_session,
+};
+use rustmix_core::ChannelId;
+
+/// Startup linear gain ramp duration so saved volumes never blast on cold start.
+pub const STARTUP_RAMP_MS: u64 = 280;
+/// Peak-hold duration before a meter's peak indicator starts falling.
+const PEAK_HOLD_DURATION: Duration = Duration::from_millis(900);
+/// Meter decay rate per second (smooth exponential-ish release).
+const METER_DECAY_PER_SEC: f32 = 1.65;
+/// Peak-hold fall rate per second after hold expires.
+const PEAK_FALL_PER_SEC: f32 = 0.55;
+
+/// Live smoothed meter state for a single mixer channel.
+#[derive(Clone, Copy, Debug)]
+pub struct MeterState {
+    pub raw_target: f32,
+    pub display: f32,
+    pub peak_hold: f32,
+    pub peak_hold_at: Instant,
+}
+
+impl Default for MeterState {
+    fn default() -> Self {
+        Self {
+            raw_target: 0.0,
+            display: 0.0,
+            peak_hold: 0.0,
+            peak_hold_at: Instant::now(),
+        }
+    }
+}
+
+impl MeterState {
+    /// Steps the smoothed display level and peak-hold bar forward by `dt`.
+    pub fn step(&mut self, target: f32, dt: f32, now: Instant) {
+        let clamped = if target.is_finite() {
+            target.clamp(0.0, 1.5)
+        } else {
+            0.0
+        };
+        self.raw_target = clamped;
+
+        if clamped >= self.display {
+            // Fast attack for responsive metering.
+            let alpha = (dt * 28.0).clamp(0.0, 1.0);
+            self.display = (clamped - self.display).mul_add(alpha, self.display);
+        } else {
+            // Smooth decay so meters glide gracefully.
+            self.display = METER_DECAY_PER_SEC.mul_add(-dt, self.display).max(clamped);
+        }
+
+        if clamped >= self.peak_hold {
+            self.peak_hold = clamped;
+            self.peak_hold_at = now;
+        } else if now.saturating_duration_since(self.peak_hold_at) > PEAK_HOLD_DURATION {
+            self.peak_hold = PEAK_FALL_PER_SEC
+                .mul_add(-dt, self.peak_hold)
+                .max(self.display);
+        }
+    }
+}
+
+/// Snapshot of the live audio state passed to the UI without blocking.
+#[derive(Clone, Debug, Default)]
+pub struct LiveAudioState {
+    pub connected: bool,
+    pub devices: Vec<AudioDevice>,
+    pub capture_devices: Vec<AudioDevice>,
+    pub defaults: DefaultEndpointStatus,
+    pub grouped_apps: Vec<GroupedAppSession>,
+    pub sessions: Vec<AudioSession>,
+    pub peaks: Vec<SessionPeak>,
+    pub last_emitting: HashMap<String, Instant>,
+    pub startup_at: Option<Instant>,
+}
+
+impl LiveAudioState {
+    pub fn new() -> Self {
+        Self {
+            startup_at: Some(Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    /// Returns the startup ramp factor (`0.0..=1.0`) so initial renders ramp in smoothly.
+    pub fn ramp_factor(&self, now: Instant) -> f32 {
+        let Some(start) = self.startup_at else {
+            return 1.0;
+        };
+        let elapsed = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
+        (elapsed / STARTUP_RAMP_MS as f32).clamp(0.0, 1.0)
+    }
+
+    /// Returns active, non-system sessions that are currently emitting audio (with hold timer).
+    pub fn filter_emitting_sessions(
+        sessions: &[AudioSession],
+        peaks: &[SessionPeak],
+        last_emitting: &mut HashMap<String, Instant>,
+        now: Instant,
+    ) -> Vec<AudioSession> {
+        let peak_by_id: HashMap<&str, f32> = peaks
+            .iter()
+            .map(|p| (p.session_id.as_str(), p.peak))
+            .collect();
+        let mut out = Vec::new();
+        for s in sessions {
+            if s.pid == std::process::id() || is_system_session(s.pid, &s.app_path, &s.display_name)
+            {
+                continue;
+            }
+            let peak = peak_by_id.get(s.id.as_str()).copied();
+            if let Some(p) = peak
+                && p.is_finite()
+                && p > rustmix_audio::ACTIVE_PEAK_THRESHOLD
+            {
+                last_emitting.insert(s.id.clone(), now);
+            }
+            let last = last_emitting.get(&s.id).copied();
+            if should_show_session(true, peak, last, now) {
+                out.push(s.clone());
+            }
+        }
+        // Prune stale hold entries.
+        last_emitting.retain(|_, t| {
+            now.saturating_duration_since(*t)
+                <= Duration::from_millis(rustmix_audio::ACTIVE_HOLD_MS * 2)
+        });
+        out
+    }
+
+    /// Groups emitting sessions by app and attaches their resolved channel assignments.
+    pub fn compute_grouped_apps(
+        &self,
+        assignments: &HashMap<String, ChannelId>,
+    ) -> Vec<GroupedAppSession> {
+        let mut grouped = group_sessions_by_app(&self.sessions);
+        for app in &mut grouped {
+            let assigned = assignments
+                .get(&app.app_key)
+                .copied()
+                .or_else(|| {
+                    let short = app.display_name.trim().to_ascii_lowercase();
+                    assignments.get(&short).copied()
+                })
+                .unwrap_or_else(|| classify_app(&app.display_name, &app.app_path));
+            app.channel = Some(assigned);
+        }
+        grouped
+    }
+
+    /// Computes instantaneous target peak meters for `[Master, Game, Chat, Media, Aux, Mic]`.
+    pub fn compute_channel_targets(
+        &self,
+        assignments: &HashMap<String, ChannelId>,
+        volumes: &HashMap<ChannelId, f32>,
+        mutes: &HashMap<ChannelId, bool>,
+        chat_mix: f32,
+        mic_level: f32,
+    ) -> [f32; 6] {
+        let mut eff_assignments = HashMap::new();
+        for p in &self.peaks {
+            if let Some(&ch) = assignments.get(&p.app_key) {
+                eff_assignments.insert(p.app_key.clone(), ch);
+            } else {
+                let short = clean_display_name(&p.app_key).to_ascii_lowercase();
+                if let Some(&ch) = assignments.get(&short) {
+                    eff_assignments.insert(p.app_key.clone(), ch);
+                } else {
+                    eff_assignments.insert(p.app_key.clone(), classify_app(&p.app_key, ""));
+                }
+            }
+        }
+        let sub = map_session_peaks_to_channels(&self.peaks, &eff_assignments);
+        let master_muted = mutes.get(&ChannelId::Master).copied().unwrap_or(false);
+        let master_vol = volumes.get(&ChannelId::Master).copied().unwrap_or(1.0);
+        let (game_mix, chat_mix_gain) = rustmix_core::ChatMix::new(chat_mix).gains();
+
+        let scale = |id: ChannelId, raw: f32, mix: f32| {
+            let muted = master_muted || mutes.get(&id).copied().unwrap_or(false);
+            if muted {
+                0.0
+            } else {
+                let vol = volumes.get(&id).copied().unwrap_or(1.0);
+                (raw * vol * mix).clamp(0.0, 1.5)
+            }
+        };
+
+        let game = scale(ChannelId::Game, sub[0], game_mix);
+        let chat = scale(ChannelId::Chat, sub[1], chat_mix_gain);
+        let media = scale(ChannelId::Media, sub[2], 1.0);
+        let aux = scale(ChannelId::Aux, sub[3], 1.0);
+        let master = if master_muted {
+            0.0
+        } else {
+            (game.max(chat).max(media).max(aux) * master_vol).clamp(0.0, 1.5)
+        };
+        let mic = if mutes.get(&ChannelId::Mic).copied().unwrap_or(false) {
+            0.0
+        } else {
+            let vol = volumes.get(&ChannelId::Mic).copied().unwrap_or(1.0);
+            (mic_level * vol).clamp(0.0, 1.5)
+        };
+
+        [master, game, chat, media, aux, mic]
+    }
+}
+
+/// Heuristic default channel classification for a newly seen audio app.
+pub fn classify_app(display_name: &str, app_path: &str) -> ChannelId {
+    let text = format!("{display_name} {app_path}").to_ascii_lowercase();
+    if [
+        "discord",
+        "teams",
+        "zoom",
+        "slack",
+        "skype",
+        "mumble",
+        "ventrilo",
+        "teamspeak",
+    ]
+    .iter()
+    .any(|k| text.contains(k))
+    {
+        ChannelId::Chat
+    } else if [
+        "spotify", "music", "vlc", "chrome", "firefox", "msedge", "edge", "brave", "opera", "mpv",
+        "foobar", "tidal", "youtube",
+    ]
+    .iter()
+    .any(|k| text.contains(k))
+    {
+        ChannelId::Media
+    } else if [
+        "steam",
+        "epic",
+        "game",
+        "riot",
+        "valorant",
+        "counter",
+        "cs2",
+        "minecraft",
+    ]
+    .iter()
+    .any(|k| text.contains(k))
+    {
+        ChannelId::Game
+    } else {
+        ChannelId::Aux
+    }
+}
+
+/// Returns a compact friendly name for a Windows audio endpoint.
+pub fn compact_device_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if let Some((head, _)) = trimmed.split_once(" (") {
+        head.trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Returns physical (non-virtual) playback devices suitable for channel output dropdowns.
+pub fn physical_devices(devices: &[AudioDevice]) -> Vec<AudioDevice> {
+    devices
+        .iter()
+        .filter(|d| !is_virtual_device_name(&d.name))
+        .cloned()
+        .collect()
+}
+
+/// Helper to spawn and initialize the dedicated WASAPI thread.
+pub fn spawn_wasapi() -> Result<WasapiThread, String> {
+    WasapiThread::spawn().map_err(|e| e.to_string())
+}
+
+/// Applies the effective volume/mute for all sessions currently assigned to `channel`.
+pub fn apply_channel_to_sessions(
+    audio: &WasapiThread,
+    channel: ChannelId,
+    sessions: &[AudioSession],
+    assignments: &HashMap<String, ChannelId>,
+    volumes: &HashMap<ChannelId, f32>,
+    mutes: &HashMap<ChannelId, bool>,
+    chat_mix: f32,
+    ramp: f32,
+) {
+    let master_vol = volumes.get(&ChannelId::Master).copied().unwrap_or(1.0);
+    let master_muted = mutes.get(&ChannelId::Master).copied().unwrap_or(false);
+    let (game_mix, chat_mix_gain) = rustmix_core::ChatMix::new(chat_mix).gains();
+
+    let targets: &[ChannelId] = if channel == ChannelId::Master {
+        &[
+            ChannelId::Game,
+            ChannelId::Chat,
+            ChannelId::Media,
+            ChannelId::Aux,
+        ]
+    } else {
+        std::slice::from_ref(&channel)
+    };
+
+    for &ch in targets {
+        let ch_vol = volumes.get(&ch).copied().unwrap_or(1.0);
+        let ch_muted = master_muted || mutes.get(&ch).copied().unwrap_or(false);
+        let mix_gain = match ch {
+            ChannelId::Game => game_mix,
+            ChannelId::Chat => chat_mix_gain,
+            _ => 1.0,
+        };
+        let eff = (ch_vol * master_vol * mix_gain * ramp).clamp(0.0, 1.0);
+        let muted = ch_muted || mix_gain <= f32::EPSILON;
+        for s in sessions {
+            let key = if s.app_path.is_empty() {
+                s.display_name.trim().to_ascii_lowercase()
+            } else {
+                s.app_path.trim().to_ascii_lowercase()
+            };
+            let assigned = assignments
+                .get(&key)
+                .copied()
+                .or_else(|| {
+                    let short = clean_display_name(&s.display_name).to_ascii_lowercase();
+                    assignments.get(&short).copied()
+                })
+                .unwrap_or_else(|| classify_app(&s.display_name, &s.app_path));
+            if assigned == ch {
+                let _ = audio.set_session_volume(&s.id, eff);
+                let _ = audio.set_session_mute(&s.id, muted);
+            }
+        }
+    }
+}
