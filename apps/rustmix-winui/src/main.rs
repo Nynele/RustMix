@@ -26,9 +26,9 @@ use serde::{Deserialize, Serialize};
 use windows_reactor::{
     App, Border, Button, Canvas, Color, ComboBox, Component, ComponentContext, Ellipse, Grid,
     GridLength, HorizontalAlignment, NavigationView, NavigationViewBackButtonVisible,
-    NavigationViewItem, NavigationViewPaneDisplayMode, Orientation, Rectangle, ScrollViewer,
-    Slider, StackPanel, Symbol, SystemBackdrop, TextBlock, ToggleSwitch, VerticalAlignment, View,
-    ViewContext, WindowTheme, WindowVisuals,
+    NavigationViewItem, NavigationViewPaneDisplayMode, Orientation, PointerEventInfo, Rectangle,
+    ScrollViewer, Slider, StackPanel, Symbol, SystemBackdrop, TextBlock, ToggleSwitch,
+    VerticalAlignment, View, ViewContext, WindowTheme, WindowVisuals,
 };
 
 const DEFAULT_ACCENT: [u8; 3] = [245, 148, 66];
@@ -176,11 +176,34 @@ const TICK_MS: u64 = 80;
 const SESSION_POLL_EVERY_TICKS: u64 = 5;
 
 #[derive(Clone, Debug)]
+struct DragState {
+    app_key: String,
+    label: String,
+    source: ChannelId,
+    target: ChannelId,
+    x: f64,
+    y: f64,
+}
+
+#[derive(Clone, Debug)]
 enum Msg {
+    Noop,
     Tick,
     Navigate(Option<String>),
     OpenChannel(ChannelId),
-    CycleAppChannel(String),
+    StartDrag {
+        app_key: String,
+        label: String,
+        source: ChannelId,
+        x: f64,
+        y: f64,
+    },
+    MoveDrag {
+        x: f64,
+        y: f64,
+    },
+    HoverDragColumn(ChannelId),
+    EndDrag(Option<ChannelId>),
     RefreshAudio,
     AutoSetDefaults,
     ChannelVolume { id: ChannelId, value: f64 },
@@ -231,6 +254,7 @@ struct RustMixWinUi {
     mic_waveform: Vec<f32>,
     mic_meters: MicMeters,
     tick_count: u64,
+    drag: Option<DragState>,
     chat_mix: ChatMix,
     defaults: DefaultEndpointStatus,
     banner_note: Option<String>,
@@ -308,6 +332,7 @@ impl RustMixWinUi {
         let now = Instant::now();
         let hold = Duration::from_secs(SESSION_HOLD_SECS);
         let my_pid = std::process::id();
+        let mut newly_added_channels: Vec<ChannelId> = Vec::new();
 
         for s in sessions {
             if s.pid == my_pid || is_system_session(s.pid, &s.app_path, &s.display_name) {
@@ -320,8 +345,12 @@ impl RustMixWinUi {
                 .get(&app_key)
                 .copied()
                 .unwrap_or_else(|| classify_session(&s));
+            let is_new = !self.session_hold.contains_key(&s.id);
             self.assignments.entry(s.id.clone()).or_insert(assigned);
             self.session_hold.insert(s.id.clone(), (s, now));
+            if is_new && !newly_added_channels.contains(&assigned) {
+                newly_added_channels.push(assigned);
+            }
         }
 
         self.session_hold
@@ -345,56 +374,101 @@ impl RustMixWinUi {
             "WASAPI live · {count} active app{}",
             if count == 1 { "" } else { "s" }
         );
+        // Immediately enforce channel volume/mute on newly detected WASAPI sessions.
+        for ch_id in newly_added_channels {
+            self.apply_channel_audio(ch_id);
+        }
     }
 
     fn apply_channel_audio(&mut self, id: ChannelId) {
-        let Some(audio) = self.audio.as_ref() else {
-            return;
-        };
-        if let Some(state) = self.states.iter().find(|s| s.id == id) {
-            if let Some(host) = self.virtual_host.as_ref() {
-                let ctrl = host.controls();
-                match id {
-                    ChannelId::Master => {
-                        ctrl.set_master_gain(state.volume());
-                        ctrl.set_master_mute(state.muted);
-                    }
-                    _ => {
-                        if let Some(rv) = to_virtual_channel(id) {
-                            ctrl.set_channel_gain(rv, state.volume());
-                            ctrl.set_channel_mute(rv, state.muted);
-                        }
-                    }
-                }
-            }
-            if id == ChannelId::Mic
-                && let Some(dsp) = self.dsp.as_ref()
-                && let Ok(mut cfg) = dsp.mic_config.lock()
-            {
-                cfg.muted = state.muted;
-            }
-        }
+        let (master_vol, master_muted) = self
+            .states
+            .iter()
+            .find(|s| s.id == ChannelId::Master)
+            .map_or((1.0_f32, false), |s| (s.volume(), s.muted));
+
         let Some(state) = self.states.iter().find(|s| s.id == id) else {
             return;
         };
-        let (game_gain, chat_gain) = self.chat_mix.gains();
-        let mix_gain = match id {
-            ChannelId::Game => game_gain,
-            ChannelId::Chat => chat_gain,
-            _ => 1.0,
-        };
-        let vol = (state.volume() * mix_gain).clamp(0.0, 1.0);
-        let muted = state.muted || mix_gain <= f32::EPSILON;
+        let ch_vol = state.volume();
+        let ch_muted = state.muted;
 
-        for s in &mut self.sessions {
-            if self.assignments.get(&s.id).copied() != Some(id) {
+        if let Some(host) = self.virtual_host.as_ref() {
+            let ctrl = host.controls();
+            match id {
+                ChannelId::Master => {
+                    ctrl.set_master_gain(master_vol);
+                    ctrl.set_master_mute(master_muted);
+                }
+                _ => {
+                    if let Some(rv) = to_virtual_channel(id) {
+                        ctrl.set_channel_gain(rv, ch_vol);
+                        ctrl.set_channel_mute(rv, ch_muted);
+                    }
+                }
+            }
+        }
+        if id == ChannelId::Mic
+            && let Some(dsp) = self.dsp.as_ref()
+            && let Ok(mut cfg) = dsp.mic_config.lock()
+        {
+            cfg.muted = ch_muted;
+        }
+
+        let Some(audio) = self.audio.as_ref() else {
+            return;
+        };
+
+        // Apply per-channel volume/mute to EVERY matching WASAPI session in
+        // `session_hold` (not just the deduplicated UI chip list) so multi-session
+        // apps like Spotify/Discord go truly silent at 0% or Mute.
+        let targets: Vec<ChannelId> = if id == ChannelId::Master {
+            vec![
+                ChannelId::Game,
+                ChannelId::Chat,
+                ChannelId::Media,
+                ChannelId::Aux,
+            ]
+        } else if matches!(
+            id,
+            ChannelId::Game | ChannelId::Chat | ChannelId::Media | ChannelId::Aux
+        ) {
+            vec![id]
+        } else {
+            return;
+        };
+
+        let (game_gain, chat_gain) = self.chat_mix.gains();
+        for target_id in targets {
+            let Some(st) = self.states.iter().find(|s| s.id == target_id) else {
                 continue;
-            }
-            if audio.set_session_volume(&s.id, vol).is_ok() {
-                s.volume = vol;
-            }
-            if audio.set_session_mute(&s.id, muted).is_ok() {
-                s.muted = muted;
+            };
+            let mix_gain = match target_id {
+                ChannelId::Game => game_gain,
+                ChannelId::Chat => chat_gain,
+                _ => 1.0,
+            };
+            let effective_vol = (st.volume() * master_vol * mix_gain).clamp(0.0, 1.0);
+            let effective_muted = master_muted || st.muted || effective_vol <= f32::EPSILON;
+
+            for (s, _) in self.session_hold.values_mut() {
+                let app_key = clean_display_name(&s.display_name).to_ascii_lowercase();
+                let assigned = self
+                    .config
+                    .assignments
+                    .get(&app_key)
+                    .copied()
+                    .or_else(|| self.assignments.get(&s.id).copied())
+                    .unwrap_or_else(|| classify_session(s));
+                if assigned != target_id {
+                    continue;
+                }
+                if audio.set_session_volume(&s.id, effective_vol).is_ok() {
+                    s.volume = effective_vol;
+                }
+                if audio.set_session_mute(&s.id, effective_muted).is_ok() {
+                    s.muted = effective_muted;
+                }
             }
         }
     }
@@ -705,10 +779,42 @@ impl RustMixWinUi {
                                 name
                             };
                             let app_key = display.to_ascii_lowercase();
-                            Button::new()
-                                .content(format!("{display} →"))
+                            let is_dragged_source = self
+                                .drag
+                                .as_ref()
+                                .is_some_and(|d| d.app_key == app_key);
+                            let label_clone = display.clone();
+                            Border::new()
+                                .background(if is_dragged_source {
+                                    self.subtle_surface()
+                                } else {
+                                    self.card_bg()
+                                })
+                                .border_brush(if is_dragged_source {
+                                    accent
+                                } else {
+                                    self.card_border()
+                                })
+                                .border_thickness(1.0)
+                                .corner_radius(6.0)
+                                .padding(8.0)
+                                .opacity(if is_dragged_source { 0.45 } else { 1.0 })
                                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                                .on_click(ctx.message(Msg::CycleAppChannel(app_key)))
+                                .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
+                                    Msg::StartDrag {
+                                        app_key: app_key.clone(),
+                                        label: label_clone.clone(),
+                                        source: ch_id,
+                                        x: ev.window_x,
+                                        y: ev.window_y,
+                                    }
+                                }))
+                                .content(
+                                    TextBlock::new()
+                                        .text(display)
+                                        .font_size(12.0)
+                                        .horizontal_alignment(HorizontalAlignment::Center),
+                                )
                                 .into()
                         })
                         .collect();
@@ -733,15 +839,44 @@ impl RustMixWinUi {
                     #[allow(clippy::cast_possible_truncation)]
                     let pct = (state.volume() * 100.0).round() as i32;
 
+                    let is_drop_target = self.drag.as_ref().is_some_and(|d| {
+                        d.target == ch_id
+                            && matches!(
+                                ch_id,
+                                ChannelId::Game
+                                    | ChannelId::Chat
+                                    | ChannelId::Media
+                                    | ChannelId::Aux
+                            )
+                    });
+                    let drop_zone_enabled = matches!(
+                        ch_id,
+                        ChannelId::Game | ChannelId::Chat | ChannelId::Media | ChannelId::Aux
+                    );
+
                     Border::new()
                         .background(self.card_bg())
-                        .border_brush(self.card_border())
-                        .border_thickness(1.0)
+                        .border_brush(if is_drop_target {
+                            accent
+                        } else {
+                            self.card_border()
+                        })
+                        .border_thickness(if is_drop_target { 2.0 } else { 1.0 })
                         .corner_radius(8.0)
                         .padding(12.0)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .vertical_alignment(VerticalAlignment::Stretch)
                         .grid_column(i32::try_from(idx).unwrap_or(0))
+                        .on_pointer_entered(ctx.callback(move |_ev: PointerEventInfo| {
+                            if drop_zone_enabled {
+                                Msg::HoverDragColumn(ch_id)
+                            } else {
+                                Msg::Noop
+                            }
+                        }))
+                        .on_pointer_released(ctx.callback(move |_ev: PointerEventInfo| {
+                            Msg::EndDrag(drop_zone_enabled.then_some(ch_id))
+                        }))
                         .content(
                             Grid::new()
                                 .rows([
@@ -784,8 +919,9 @@ impl RustMixWinUi {
                                         .grid_row(1)
                                         .on_selection_changed(ctx.callback(
                                             move |i: Option<usize>| {
-                                                i.map_or(Msg::RefreshAudio, |index| {
-                                                    Msg::SelectDevice { id: ch_id, index }
+                                                i.map_or(Msg::Noop, |index| Msg::SelectDevice {
+                                                    id: ch_id,
+                                                    index,
                                                 })
                                             },
                                         )),
@@ -842,10 +978,15 @@ impl RustMixWinUi {
 
         let status_summary = format!("{} · {}", self.status, self.virtual_status);
 
-        Border::new()
+        let mixer_root = Border::new()
             .padding(20.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
+            .on_pointer_moved(ctx.callback(|ev: PointerEventInfo| Msg::MoveDrag {
+                x: ev.window_x,
+                y: ev.window_y,
+            }))
+            .on_pointer_released(ctx.callback(|_ev: PointerEventInfo| Msg::EndDrag(None)))
             .content(
                 Grid::new()
                     .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0)])
@@ -889,8 +1030,39 @@ impl RustMixWinUi {
                             .grid_row(2)
                             .children(columns),
                     )),
-            )
-            .into()
+            );
+
+        if let Some(drag) = &self.drag {
+            let ghost_left = (drag.x - 270.0).max(0.0);
+            let ghost_top = (drag.y - 18.0).max(0.0);
+            let ghost = Border::new()
+                .background(accent)
+                .corner_radius(6.0)
+                .padding(8.0)
+                .opacity(0.92)
+                .is_hit_test_visible(false)
+                .canvas_left(ghost_left)
+                .canvas_top(ghost_top)
+                .content(
+                    TextBlock::new()
+                        .text(&drag.label)
+                        .font_size(12.0)
+                        .foreground(Color {
+                            a: 255,
+                            r: 20,
+                            g: 22,
+                            b: 28,
+                        }),
+                );
+            let overlay = Canvas::new()
+                .is_hit_test_visible(false)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .children((ghost,));
+            Grid::new().children((mixer_root, overlay)).into()
+        } else {
+            mixer_root.into()
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1475,6 +1647,7 @@ impl Component for RustMixWinUi {
             mic_waveform: vec![0.0; 64],
             mic_meters: MicMeters::default(),
             tick_count: 0,
+            drag: None,
             chat_mix: ChatMix::default(),
             defaults: DefaultEndpointStatus::default(),
             banner_note: None,
@@ -1495,6 +1668,7 @@ impl Component for RustMixWinUi {
     fn update(&mut self, msg: Msg, context: &ComponentContext<Self>) {
         let mut save_config = false;
         match msg {
+            Msg::Noop => {}
             Msg::Tick => {
                 self.tick_count = self.tick_count.wrapping_add(1);
                 if let Some(dsp) = self.dsp.as_ref()
@@ -1517,40 +1691,57 @@ impl Component for RustMixWinUi {
                     self.page = Page::Channel(id);
                 }
             }
-            Msg::CycleAppChannel(app_key) => {
-                let order = [
-                    ChannelId::Game,
-                    ChannelId::Chat,
-                    ChannelId::Media,
-                    ChannelId::Aux,
-                ];
-                let current = self
-                    .config
-                    .assignments
-                    .get(&app_key)
-                    .copied()
-                    .or_else(|| {
-                        self.sessions
-                            .iter()
-                            .find(|s| {
-                                clean_display_name(&s.display_name).to_ascii_lowercase() == app_key
-                            })
-                            .and_then(|s| self.assignments.get(&s.id).copied())
-                    })
-                    .unwrap_or(ChannelId::Game);
-                let next_idx = order
-                    .iter()
-                    .position(|&c| c == current)
-                    .map_or(0, |i| (i + 1) % order.len());
-                let next = order[next_idx];
-                self.config.assignments.insert(app_key.clone(), next);
-                for s in &self.sessions {
-                    if clean_display_name(&s.display_name).to_ascii_lowercase() == app_key {
-                        self.assignments.insert(s.id.clone(), next);
+            Msg::StartDrag {
+                app_key,
+                label,
+                source,
+                x,
+                y,
+            } => {
+                self.drag = Some(DragState {
+                    app_key,
+                    label,
+                    source,
+                    target: source,
+                    x,
+                    y,
+                });
+            }
+            Msg::MoveDrag { x, y } => {
+                if let Some(drag) = &mut self.drag {
+                    drag.x = x;
+                    drag.y = y;
+                }
+            }
+            Msg::HoverDragColumn(ch_id) => {
+                if let Some(drag) = &mut self.drag {
+                    drag.target = ch_id;
+                }
+            }
+            Msg::EndDrag(explicit_target) => {
+                if let Some(drag) = self.drag.take() {
+                    let target = explicit_target.unwrap_or(drag.target);
+                    if target != drag.source
+                        && matches!(
+                            target,
+                            ChannelId::Game
+                                | ChannelId::Chat
+                                | ChannelId::Media
+                                | ChannelId::Aux
+                        )
+                    {
+                        self.config.assignments.insert(drag.app_key.clone(), target);
+                        for (s, _) in self.session_hold.values() {
+                            if clean_display_name(&s.display_name).to_ascii_lowercase()
+                                == drag.app_key
+                            {
+                                self.assignments.insert(s.id.clone(), target);
+                            }
+                        }
+                        self.apply_channel_audio(target);
+                        save_config = true;
                     }
                 }
-                self.apply_channel_audio(next);
-                save_config = true;
             }
             Msg::Navigate(tag) => {
                 if let Some(tag) = tag {
