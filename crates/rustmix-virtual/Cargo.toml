@@ -1,0 +1,12 @@
+[package]
+name = "rustmix-virtual"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "User-mode USB/IP Audio Class 1.0 server and zero-unsafe PCM bridge traits for RustMix virtual audio endpoints via unmodified usbip-win2."
+
+[dependencies]
+
+[lints]
+workspace = true

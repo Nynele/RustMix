@@ -1745,6 +1745,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustmix-virtual"
+version = "0.1.0"
+
+[[package]]
 name = "rustmix-winui"
 version = "0.1.0"
 dependencies = [
