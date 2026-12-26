@@ -162,6 +162,31 @@ pub enum SessionEvent {
     },
 }
 
+/// Display name prefix/substring for the virtual playback endpoint.
+pub const VIRTUAL_GAME_DEVICE_NAME: &str = "RustMix - Game";
+/// Display name prefix/substring for the virtual recording endpoint.
+pub const VIRTUAL_MIC_DEVICE_NAME: &str = "RustMix - Mic";
+
+/// Snapshot of whether Windows default playback/recording endpoints point to
+/// the `RustMix` virtual devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultEndpointStatus {
+    pub playback_default_id: Option<String>,
+    pub playback_default_name: Option<String>,
+    pub playback_is_rustmix_game: bool,
+    pub capture_default_id: Option<String>,
+    pub capture_default_name: Option<String>,
+    pub capture_is_rustmix_mic: bool,
+}
+
+impl DefaultEndpointStatus {
+    /// Returns `true` when both playback (`RustMix - Game`) and capture
+    /// (`RustMix - Mic`) default endpoints point to `RustMix`.
+    pub const fn all_configured(&self) -> bool {
+        self.playback_is_rustmix_game && self.capture_is_rustmix_mic
+    }
+}
+
 /// Combined snapshot of active endpoints and per-app sessions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AudioSnapshot {
@@ -214,6 +239,9 @@ impl AudioBackend for StubAudioBackend {
     }
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code, clippy::ref_as_ptr, clippy::inline_always)]
+mod policy_config;
 #[cfg(windows)]
 #[allow(unsafe_code, clippy::ref_as_ptr, clippy::inline_always)]
 mod streams;
