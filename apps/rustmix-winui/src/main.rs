@@ -5292,13 +5292,6 @@ impl Component for RustMixWinUi {
         match msg {
             Msg::Noop => {}
             Msg::Tick => {
-                // Smooth eased sidebar expand/collapse (zero idle CPU once settled).
-                let target_w = if self.pane_open { 200.0 } else { 52.0 };
-                if (target_w - self.pane_w_anim).abs() > 0.8 {
-                    self.pane_w_anim += (target_w - self.pane_w_anim) * 0.38;
-                } else {
-                    self.pane_w_anim = target_w;
-                }
                 // Poll non-blocking Auto-set defaults reply without freezing the UI thread.
                 if let Some(rx) = self.pending_defaults_rx.take() {
                     match rx.try_recv() {
@@ -6044,6 +6037,7 @@ impl Component for RustMixWinUi {
             }
             Msg::ToggleSidebar => {
                 self.pane_open = !self.pane_open;
+                self.pane_w_anim = if self.pane_open { 200.0 } else { 52.0 };
             }
             Msg::ToggleColorWheel => {
                 self.show_color_wheel = !self.show_color_wheel;
@@ -6536,24 +6530,25 @@ impl Component for RustMixWinUi {
                     })
                     .opacity(if selected || hovered { 1.0 } else { 0.85 })
                     .vertical_alignment(VerticalAlignment::Center);
+                let label_node = Border::new()
+                    .opacity(if show_labels {
+                        if selected || hovered { 1.0 } else { 0.84 }
+                    } else {
+                        0.0
+                    })
+                    .opacity_transition(Duration::from_millis(160))
+                    .translation(if show_labels { 0.0 } else { -12.0 }, 0.0)
+                    .translation_transition(Duration::from_millis(190))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(
+                        TextBlock::new()
+                            .text(label)
+                            .font_size(13.5)
+                            .foreground(nav_fg)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    );
                 let row_children: Vec<View> = if show_labels {
-                    vec![
-                        icon.into(),
-                        Border::new()
-                            .opacity(if selected || hovered { 1.0 } else { 0.84 })
-                            .opacity_transition(Duration::from_millis(150))
-                            .translation(0.0, 0.0)
-                            .translation_transition(Duration::from_millis(180))
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .content(
-                                TextBlock::new()
-                                    .text(label)
-                                    .font_size(13.5)
-                                    .foreground(nav_fg)
-                                    .vertical_alignment(VerticalAlignment::Center),
-                            )
-                            .into(),
-                    ]
+                    vec![icon.into(), label_node.into()]
                 } else {
                     vec![icon.into()]
                 };
