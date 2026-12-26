@@ -32,7 +32,7 @@ use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR, Ref, implement};
 use crate::policy_config::{ALL_ROLES, set_default_endpoint_all_roles};
 use crate::{
     AudioBackend, AudioDevice, AudioError, AudioSession, DefaultEndpointStatus, SessionEvent,
-    VIRTUAL_GAME_DEVICE_NAME, VIRTUAL_MIC_DEVICE_NAME,
+    VIRTUAL_GAME_DEVICE_NAME, VIRTUAL_MIC_DEVICE_NAME, clean_display_name, is_system_session,
 };
 
 /// Maximum queued live session events before dropping excess notifications.
@@ -237,13 +237,13 @@ impl WasapiBackend {
         let game =
             find_device_by_name(&render_devices, VIRTUAL_GAME_DEVICE_NAME).ok_or_else(|| {
                 AudioError::NotFound(format!(
-                    "virtual playback endpoint '{VIRTUAL_GAME_DEVICE_NAME}' not found"
+                    "Could not find '{VIRTUAL_GAME_DEVICE_NAME}' in Windows playback devices. Start/attach the RustMix virtual audio server or driver, then click Refresh."
                 ))
             })?;
         let mic =
             find_device_by_name(&capture_devices, VIRTUAL_MIC_DEVICE_NAME).ok_or_else(|| {
                 AudioError::NotFound(format!(
-                    "virtual recording endpoint '{VIRTUAL_MIC_DEVICE_NAME}' not found"
+                    "Could not find '{VIRTUAL_MIC_DEVICE_NAME}' in Windows recording devices. Start/attach the RustMix virtual audio server or driver, then click Refresh."
                 ))
             })?;
 
@@ -475,6 +475,9 @@ fn read_session(control: &IAudioSessionControl) -> Option<AudioSession> {
     }
     let display = pwstr_to_string_lossy(unsafe { control.GetDisplayName() });
     let (app_path, display_name) = resolve_identity(pid, &display);
+    if is_system_session(pid, &app_path, &display_name) {
+        return None;
+    }
 
     let simple: ISimpleAudioVolume = control.cast().ok()?;
     let volume = unsafe { simple.GetMasterVolume() }.ok()?;
@@ -493,12 +496,13 @@ fn read_session(control: &IAudioSessionControl) -> Option<AudioSession> {
 
 fn resolve_identity(pid: u32, display: &str) -> (String, String) {
     let path = process_path(pid);
-    let display_name = if !display.is_empty() {
-        display.to_owned()
+    let cleaned_display = clean_display_name(display);
+    let display_name = if !cleaned_display.is_empty() {
+        cleaned_display
     } else if let Some(p) = &path {
         p.file_name().map_or_else(
             || format!("PID {pid}"),
-            |n| n.to_string_lossy().into_owned(),
+            |n| clean_display_name(&n.to_string_lossy()),
         )
     } else if pid == 0 {
         "System Sounds".to_owned()
