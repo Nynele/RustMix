@@ -1745,13 +1745,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustmix-updater"
+name = "rustmix-virtual"
 version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.24",
-]
 
 [[package]]
 name = "rustmix-winui"
