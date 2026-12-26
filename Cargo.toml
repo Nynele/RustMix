@@ -15,7 +15,7 @@ version = "0.2.0"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/Nynele/RustMix"
-authors = ["Hector De Galdo Munoz"]
+authors = ["Nynele"]
 
 [workspace.dependencies]
 rustmix-core = { path = "crates/rustmix-core" }

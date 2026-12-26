@@ -29,7 +29,7 @@ Unicode true
 !endif
 
 !define APP_NAME "RustMix"
-!define APP_PUBLISHER "Hector De Galdo Munoz"
+!define APP_PUBLISHER "Nynele"
 !define APP_URL "https://github.com/Nynele/RustMix"
 !define APP_EXE "rustmix-winui.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustMix"
