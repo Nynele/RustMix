@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="RustMix logo" style="color: #353842">
+  <title>RustMix</title>
+  <!-- Background (override with CSS variable: --rustmix-bg) -->
+  <rect x="0" y="0" width="1024" height="1024" rx="192" ry="192" fill="var(--rustmix-bg, #0d0c0e)" />
+
+  <!-- Clip each track to its rounded vertical capsule -->
+  <defs>
+    <clipPath id="track-1">
+      <rect x="255" y="206" width="66" height="612" rx="33" ry="33" />
+    </clipPath>
+    <clipPath id="track-2">
+      <rect x="479" y="206" width="66" height="612" rx="33" ry="33" />
+    </clipPath>
+    <clipPath id="track-3">
+      <rect x="703" y="206" width="66" height="612" rx="33" ry="33" />
+    </clipPath>
+  </defs>
+
+  <!-- Fader 1 (high) -->
+  <g clip-path="url(#track-1)">
+    <rect x="255" y="206" width="66" height="612" fill="currentColor" />
+    <rect x="255" y="384" width="66" height="434" fill="var(--rustmix-accent, #d65922)" />
+  </g>
+  <rect x="204" y="342" width="168" height="84" rx="42" ry="42" fill="var(--rustmix-knob, #fd8831)" />
+
+  <!-- Fader 2 (low) -->
+  <g clip-path="url(#track-2)">
+    <rect x="479" y="206" width="66" height="612" fill="currentColor" />
+    <rect x="479" y="640" width="66" height="178" fill="var(--rustmix-accent, #d65922)" />
+  </g>
+  <rect x="428" y="598" width="168" height="84" rx="42" ry="42" fill="var(--rustmix-knob, #fd8831)" />
+
+  <!-- Fader 3 (medium-high) -->
+  <g clip-path="url(#track-3)">
+    <rect x="703" y="206" width="66" height="612" fill="currentColor" />
+    <rect x="703" y="472" width="66" height="346" fill="var(--rustmix-accent, #d65922)" />
+  </g>
+  <rect x="652" y="430" width="168" height="84" rx="42" ry="42" fill="var(--rustmix-knob, #fd8831)" />
+</svg>

@@ -1,0 +1,44 @@
+name: Feature Request
+description: Suggest an improvement or new capability for RustMix
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an idea for **RustMix**! Please note that driverless **Phase 1** features cannot expose virtual endpoints or insert EQ into third-party output streams without a signed virtual audio driver (planned for **Phase 2**).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe how you would like this to work.
+    validations:
+      required: true
+  - type: dropdown
+    id: phase
+    attributes:
+      label: Target Phase
+      options:
+        - Phase 1 (driverless / WASAPI)
+        - Phase 2 (virtual audio driver / DSP)
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows Version
+      placeholder: e.g. Windows 11 24H2
+  - type: textarea
+    id: logs
+    attributes:
+      label: Additional Context / Logs
+      description: Any alternatives considered, screenshots, mockups, or relevant logs.
+      render: shell
