@@ -631,3 +631,43 @@ pub fn apply_channel_to_sessions(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_dsp_hook_measurably_boosts_1khz_sine_when_eq_enabled() {
+        let mut cfg = GpuiConfig::default();
+        let game = cfg.playback_pages.entry(ChannelId::Game).or_default();
+        game.eq_enabled = true;
+        game.bands[2].freq_hz = 1_000.0;
+        game.bands[2].gain_db = 9.0;
+        game.bands[2].q = 1.0;
+
+        let handle = LiveDspHandle::from_config(&cfg);
+        let mut hook = make_channel_dsp_hook(handle);
+
+        // Generate 4800 stereo frames (100 ms) of 1 kHz sine at 0.1 amplitude.
+        let frames = 4_800_usize;
+        let mut dry = vec![0.0_f32; frames * 2];
+        for i in 0..frames {
+            let s = 0.1 * (2.0 * std::f32::consts::PI * 1_000.0 * i as f32 / 48_000.0).sin();
+            dry[i * 2] = s;
+            dry[i * 2 + 1] = s;
+        }
+        let mut wet = dry.clone();
+        hook(RustMixChannel::Game, &mut wet);
+
+        // Measure steady-state RMS over the second half.
+        let rms = |buf: &[f32]| -> f32 {
+            let half = &buf[buf.len() / 2..];
+            (half.iter().map(|x| x * x).sum::<f32>() / half.len() as f32).sqrt()
+        };
+        let ratio = rms(&wet) / rms(&dry);
+        assert!(
+            ratio > 2.2,
+            "expected +9 dB EQ boost (~2.8x RMS), got ratio {ratio:.2}x"
+        );
+    }
+}

@@ -95,10 +95,10 @@ impl Palette {
         if dark {
             Self {
                 dark: true,
-                window_bg: rgba_u8(20, 21, 24, bg_alpha),
-                nav_bg: rgba_u8(16, 17, 20, 250),
-                card_bg: rgba_u8(32, 34, 39, 242),
-                card_bg_alt: rgba_u8(38, 41, 47, 246),
+                window_bg: rgba_u8(28, 30, 36, bg_alpha),
+                nav_bg: rgba_u8(12, 13, 16, 255),
+                card_bg: rgba_u8(38, 41, 48, 250),
+                card_bg_alt: rgba_u8(46, 50, 58, 252),
                 control_bg: rgba_u8(46, 49, 56, 240),
                 control_hover: rgba_u8(58, 62, 71, 245),
                 border: rgba_u8(255, 255, 255, 28),

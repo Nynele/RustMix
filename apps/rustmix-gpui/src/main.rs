@@ -266,6 +266,19 @@ impl SharedAppState {
                 self.config.chat_mix,
             );
         }
+        // Push live audible volume to WASAPI sessions on this channel immediately.
+        if let Some(audio) = self.audio.as_ref() {
+            apply_channel_to_sessions(
+                audio,
+                id,
+                &self.live.sessions,
+                &self.config.assignments,
+                &self.config.volumes,
+                &self.config.mutes,
+                self.config.chat_mix,
+                1.0,
+            );
+        }
     }
 
     fn flush_config(&mut self) {
@@ -595,44 +608,43 @@ impl MainView {
             .flex_col()
             .bg(palette.nav_bg)
             .border_r_1()
-            .border_color(palette.border_subtle)
+            .border_color(palette.border)
             .p(px(if collapsed { 8.0 } else { 12.0 }))
             .gap(px(5.0))
             .child(
                 div()
                     .id("nav-toggle")
                     .w_full()
-                    .px(px(if collapsed { 0.0 } else { 10.0 }))
+                    .px(px(if collapsed { 0.0 } else { 8.0 }))
                     .py(px(8.0))
+                    .mb(px(4.0))
                     .rounded(px(CONTROL_RADIUS))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(palette.control_hover))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.nav_collapsed = !this.nav_collapsed;
                         cx.notify();
                     }))
-                    .child(lucide_icon(
-                        if collapsed {
-                            "icons/chevron-right.svg"
-                        } else {
-                            "icons/chevron-left.svg"
-                        },
-                        16.0,
-                        palette.text_secondary,
-                    ))
+                    .child(logo_mark(24.0, palette))
                     .when(!collapsed, |d| {
                         d.child(
                             div()
                                 .flex_1()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("Collapse"),
+                                .text_lg()
+                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child("RustMix"),
                         )
+                        .child(lucide_icon(
+                            "icons/chevron-left.svg",
+                            14.0,
+                            palette.text_muted,
+                        ))
                     }),
             );
 
@@ -3111,11 +3123,11 @@ impl Render for MainView {
                                     start_native_window_drag();
                                 }
                             })
-                            .child(logo_mark(20.0, palette))
+                            .child(logo_mark(18.0, palette))
                             .child(
                                 div()
                                     .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
                                     .text_color(palette.text_primary)
                                     .child("RustMix"),
                             ),
