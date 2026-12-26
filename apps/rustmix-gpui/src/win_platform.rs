@@ -107,6 +107,7 @@ mod win_impl {
     };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Controls::MARGINS;
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, Shell_NotifyIconW,
@@ -114,11 +115,11 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-        GetIconInfo, HICON, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, LoadCursorW, MF_STRING, MSG,
-        PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+        GetIconInfo, HICON, HTCAPTION, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, LoadCursorW,
+        MF_STRING, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
         SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-        TranslateMessage, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WNDCLASSW,
-        WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        TranslateMessage, WM_APP, WM_LBUTTONUP, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETICON,
+        WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{PCWSTR, w};
 
@@ -484,6 +485,23 @@ mod win_impl {
         }
     }
 
+    /// Initiates a native Windows drag on the main window so moving works reliably with Aero Snap.
+    pub fn start_native_window_drag() {
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(None, w!("RustMix"))
+                && !hwnd.is_invalid()
+            {
+                let _ = ReleaseCapture();
+                SendMessageW(
+                    hwnd,
+                    WM_NCLBUTTONDOWN,
+                    Some(WPARAM(HTCAPTION as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+    }
+
     /// Applies native Windows 11 DWM Mica / Acrylic / Opaque backdrop, dark/light titlebar,
     /// rounded corners, and extends the glass frame into the client area.
     pub fn apply_dwm_backdrop(dark: bool, material: crate::config::MaterialKind) {
@@ -676,6 +694,8 @@ mod win_impl {
 
     pub const fn set_main_window_icon(_accent_rgb: [u8; 3]) {}
 
+    pub const fn start_native_window_drag() {}
+
     pub const fn apply_dwm_backdrop(_dark: bool, _material: crate::config::MaterialKind) {}
 
     pub fn spawn_tray(_initial_accent: [u8; 3]) -> TrayHandle {
@@ -690,4 +710,5 @@ mod win_impl {
 pub use win_impl::{
     acquire_single_instance, apply_dwm_backdrop, extract_exe_icon_png, read_system_accent_rgb,
     read_system_dark_mode, set_autostart_enabled, set_main_window_icon, spawn_tray,
+    start_native_window_drag,
 };

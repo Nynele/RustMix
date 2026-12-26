@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustmix_audio::{
@@ -7,10 +8,21 @@ use rustmix_audio::{
     group_sessions_by_app, is_system_session, is_virtual_device_name,
     map_session_peaks_to_channels, should_show_session,
 };
-use rustmix_core::ChannelId;
-use rustmix_virtual::{HostConfig, PcmSink, PcmSource, RustMixChannel, VirtualAudioHost};
+use rustmix_core::{
+    ChannelId, EqBand, FilterKind, ParametricEq, SmartVolume, SpatialAudio, SpatialMode,
+    VolumeBoost,
+};
+use rustmix_dsp::{
+    MicDspChain, MicDspConfig, ParametricEqProcessor, SmartVolumeProcessor, SpatialProcessor,
+    apply_volume_boost,
+};
+use rustmix_virtual::{
+    ChannelDspHook, HostConfig, MicDspHook, PcmSink, PcmSource, RustMixChannel, VirtualAudioHost,
+};
 
-use crate::config::normalize_app_key;
+use crate::config::{
+    ChannelPageConfig, GpuiConfig, MicPageConfig, SpatialTarget, normalize_app_key,
+};
 
 /// Startup linear gain ramp duration so saved volumes never blast on cold start.
 pub const STARTUP_RAMP_MS: u64 = 280;
@@ -295,14 +307,213 @@ impl PcmSource for AudioCaptureSource {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct LiveDspParams {
+    pub playback: [ChannelPageConfig; 4],
+    pub mic: MicPageConfig,
+    pub revision: u64,
+}
+
+/// Shared handle to push live EQ / Spatial / Boost / Smart Volume / Mic DSP updates
+/// directly to the real-time audio bridge threads with zero UI blocking.
+#[derive(Clone)]
+pub struct LiveDspHandle {
+    inner: Arc<Mutex<LiveDspParams>>,
+}
+
+impl LiveDspHandle {
+    pub fn from_config(config: &GpuiConfig) -> Self {
+        let params = LiveDspParams {
+            playback: [
+                config
+                    .playback_pages
+                    .get(&ChannelId::Game)
+                    .cloned()
+                    .unwrap_or_default(),
+                config
+                    .playback_pages
+                    .get(&ChannelId::Chat)
+                    .cloned()
+                    .unwrap_or_default(),
+                config
+                    .playback_pages
+                    .get(&ChannelId::Media)
+                    .cloned()
+                    .unwrap_or_default(),
+                config
+                    .playback_pages
+                    .get(&ChannelId::Aux)
+                    .cloned()
+                    .unwrap_or_default(),
+            ],
+            mic: config.mic_page.clone(),
+            revision: 1,
+        };
+        Self {
+            inner: Arc::new(Mutex::new(params)),
+        }
+    }
+
+    pub fn sync_from_config(&self, config: &GpuiConfig) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.playback[0] = config
+                .playback_pages
+                .get(&ChannelId::Game)
+                .cloned()
+                .unwrap_or_default();
+            g.playback[1] = config
+                .playback_pages
+                .get(&ChannelId::Chat)
+                .cloned()
+                .unwrap_or_default();
+            g.playback[2] = config
+                .playback_pages
+                .get(&ChannelId::Media)
+                .cloned()
+                .unwrap_or_default();
+            g.playback[3] = config
+                .playback_pages
+                .get(&ChannelId::Aux)
+                .cloned()
+                .unwrap_or_default();
+            g.mic = config.mic_page.clone();
+            g.revision = g.revision.wrapping_add(1);
+        }
+    }
+}
+
+fn to_parametric_eq(cfg: &ChannelPageConfig) -> ParametricEq {
+    let mut bands = Vec::with_capacity(5);
+    for (i, b) in cfg.bands.iter().enumerate() {
+        let kind = match i {
+            0 => FilterKind::LowShelf,
+            4 => FilterKind::HighShelf,
+            _ => FilterKind::Peaking,
+        };
+        bands.push(EqBand::new(i as u8, kind, b.freq_hz, b.gain_db, b.q));
+    }
+    ParametricEq {
+        enabled: cfg.eq_enabled,
+        bands,
+        ..ParametricEq::default()
+    }
+}
+
+fn to_mic_dsp_config(cfg: &MicPageConfig) -> MicDspConfig {
+    let mut out = MicDspConfig::default();
+    out.noise_cancellation.enabled = cfg.nc_enabled;
+    out.noise_cancellation.intensity = cfg.nc_strength;
+    out.noise_gate.enabled = cfg.gate_enabled;
+    out.noise_gate.threshold_db = cfg.gate_threshold_db;
+    out.compressor.enabled = cfg.compressor_enabled;
+    out.compressor.threshold_db = -6.0 - cfg.compressor_level.clamp(0.0, 1.0) * 30.0;
+    out.compressor.ratio = 1.5 + cfg.compressor_level.clamp(0.0, 1.0) * 6.5;
+    out
+}
+
+fn make_channel_dsp_hook(handle: LiveDspHandle) -> ChannelDspHook {
+    let mut eq_procs = [
+        ParametricEqProcessor::new(48_000, 2).ok(),
+        ParametricEqProcessor::new(48_000, 2).ok(),
+        ParametricEqProcessor::new(48_000, 2).ok(),
+        ParametricEqProcessor::new(48_000, 2).ok(),
+    ];
+    let mut spatial_procs = [
+        SpatialProcessor::new(),
+        SpatialProcessor::new(),
+        SpatialProcessor::new(),
+        SpatialProcessor::new(),
+    ];
+    let mut smart_procs = [
+        SmartVolumeProcessor::new(48_000),
+        SmartVolumeProcessor::new(48_000),
+        SmartVolumeProcessor::new(48_000),
+        SmartVolumeProcessor::new(48_000),
+    ];
+    let mut cached = LiveDspParams::default();
+    let mut last_rev = 0_u64;
+
+    Box::new(move |vch: RustMixChannel, samples: &mut [f32]| {
+        let slot = match vch {
+            RustMixChannel::Game => 0,
+            RustMixChannel::Chat => 1,
+            RustMixChannel::Media => 2,
+            RustMixChannel::Aux => 3,
+            RustMixChannel::Mic => return,
+        };
+        if let Ok(guard) = handle.inner.try_lock()
+            && guard.revision != last_rev
+        {
+            cached = guard.clone();
+            last_rev = guard.revision;
+            for (i, proc_opt) in eq_procs.iter_mut().enumerate() {
+                if let Some(p) = proc_opt.as_mut() {
+                    p.update_params(&to_parametric_eq(&cached.playback[i]));
+                }
+            }
+        }
+        let cfg = &cached.playback[slot];
+        if cfg.eq_enabled
+            && let Some(p) = eq_procs[slot].as_mut()
+        {
+            p.process_interleaved(samples);
+        }
+        if cfg.spatial_enabled {
+            let sp = SpatialAudio {
+                enabled: true,
+                mode: match cfg.spatial_target {
+                    SpatialTarget::Headphones => SpatialMode::Headphone,
+                    SpatialTarget::Speakers => SpatialMode::Speaker,
+                },
+                tuning: cfg.spatial_immersion,
+                distance: cfg.spatial_distance,
+            };
+            spatial_procs[slot].process_stereo(samples, &sp);
+        }
+        if cfg.boost_enabled && cfg.boost_db > 0.01 {
+            let boost = VolumeBoost {
+                enabled: true,
+                gain_db: cfg.boost_db,
+            };
+            apply_volume_boost(samples, &boost);
+        }
+        if cfg.smart_vol_enabled {
+            let sv = SmartVolume {
+                enabled: true,
+                amount: cfg.smart_vol_level,
+                ..SmartVolume::default()
+            };
+            smart_procs[slot].process(samples, &sv);
+        }
+    })
+}
+
+fn make_mic_dsp_hook(handle: LiveDspHandle) -> MicDspHook {
+    let mut chain = MicDspChain::new(48_000, &MicDspConfig::default()).ok();
+    let mut last_rev = 0_u64;
+
+    Box::new(move |samples: &mut [f32]| {
+        if let Ok(guard) = handle.inner.try_lock()
+            && guard.revision != last_rev
+        {
+            last_rev = guard.revision;
+            chain = MicDspChain::new(48_000, &to_mic_dsp_config(&guard.mic)).ok();
+        }
+        if let Some(c) = chain.as_mut() {
+            c.process_buffer(samples);
+        }
+    })
+}
+
 /// Starts the loopback USB/IP virtual audio host and attaches the 5 `RustMix` virtual devices
-/// (`Game`, `Chat`, `Media`, `Aux`, `Mic`), applying saved gains BEFORE rendering begins.
+/// (`Game`, `Chat`, `Media`, `Aux`, `Mic`), applying saved gains AND live DSP hooks BEFORE rendering begins.
 pub fn start_virtual_host(
     volumes: &HashMap<ChannelId, f32>,
     mutes: &HashMap<ChannelId, bool>,
     chat_mix: f32,
     preferred_output_id: Option<&str>,
     preferred_mic_id: Option<&str>,
+    dsp_handle: LiveDspHandle,
 ) -> Result<VirtualAudioHost, String> {
     let sink = AudioRenderStream::open_physical(preferred_output_id)
         .ok()
@@ -311,8 +522,17 @@ pub fn start_virtual_host(
         .ok()
         .map(|s| Box::new(AudioCaptureSource(s)) as Box<dyn PcmSource>);
 
-    let host = VirtualAudioHost::start(HostConfig::default(), sink, source, None, None)
-        .map_err(|e| e.to_string())?;
+    let ch_hook = make_channel_dsp_hook(dsp_handle.clone());
+    let mic_hook = make_mic_dsp_hook(dsp_handle);
+
+    let host = VirtualAudioHost::start(
+        HostConfig::default(),
+        sink,
+        source,
+        Some(ch_hook),
+        Some(mic_hook),
+    )
+    .map_err(|e| e.to_string())?;
     sync_virtual_host_gains(&host, volumes, mutes, chat_mix);
     Ok(host)
 }

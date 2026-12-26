@@ -52,8 +52,8 @@ use rustmix_core::ChannelId;
 use rustmix_updater::{AvailableUpdate, UpdateChannel};
 
 use crate::audio_bridge::{
-    LiveAudioState, MeterState, apply_channel_to_sessions, compact_device_name, physical_devices,
-    spawn_wasapi, start_virtual_host, sync_virtual_host_gains,
+    LiveAudioState, LiveDspHandle, MeterState, apply_channel_to_sessions, compact_device_name,
+    physical_devices, spawn_wasapi, start_virtual_host, sync_virtual_host_gains,
 };
 use crate::config::{
     ACCENT_PRESETS, ChannelPageConfig, GpuiConfig, MAX_VOLUME, MaterialKind, PresetItem,
@@ -72,7 +72,7 @@ use crate::widgets::{card, eq_curve_graph, lucide_icon, pill_button, spatial_rin
 use crate::win_platform::{
     AppIconCache, TrayEvent, TrayHandle, acquire_single_instance, apply_dwm_backdrop,
     read_system_accent_rgb, read_system_dark_mode, set_autostart_enabled, set_main_window_icon,
-    spawn_tray,
+    spawn_tray, start_native_window_drag,
 };
 use rustmix_virtual::VirtualAudioHost;
 
@@ -144,6 +144,8 @@ struct SharedAppState {
     config: GpuiConfig,
     audio: Option<WasapiThread>,
     virtual_host: Option<VirtualAudioHost>,
+    dsp_handle: LiveDspHandle,
+    config_dirty: bool,
     live: LiveAudioState,
     meters: [MeterState; 6],
     last_frame: Instant,
@@ -245,6 +247,33 @@ impl SharedAppState {
                 self.config.chat_mix,
                 ramp,
             );
+        }
+    }
+
+    fn set_channel_volume_fast(&mut self, id: ChannelId, vol: f32) {
+        let clamped = if vol.is_finite() {
+            vol.clamp(0.0, MAX_VOLUME)
+        } else {
+            1.0
+        };
+        self.config.volumes.insert(id, clamped);
+        self.config_dirty = true;
+        if let Some(host) = self.virtual_host.as_ref() {
+            sync_virtual_host_gains(
+                host,
+                &self.config.volumes,
+                &self.config.mutes,
+                self.config.chat_mix,
+            );
+        }
+    }
+
+    fn flush_config(&mut self) {
+        if self.config_dirty {
+            self.config_dirty = false;
+            self.config.save();
+            self.dsp_handle.sync_from_config(&self.config);
+            self.apply_all_gains();
         }
     }
 
@@ -488,7 +517,7 @@ impl MainView {
             return;
         }
         let shared = self.shared.clone();
-        let bounds = Bounds::centered(None, size(px(340.0), px(390.0)), cx);
+        let bounds = Bounds::centered(None, size(px(372.0), px(340.0)), cx);
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             kind: WindowKind::PopUp,
@@ -2985,7 +3014,7 @@ impl Render for MainView {
                         let rel = (f32::from(b.origin.y) + h - f32::from(ev.position.y)) / h;
                         let next = rel.clamp(0.0, 1.0) * MAX_VOLUME;
                         this.shared.update(cx, |s, _| {
-                            s.set_channel_volume(ch_id, next);
+                            s.set_channel_volume_fast(ch_id, next);
                         });
                         cx.notify();
                     }
@@ -3009,7 +3038,8 @@ impl Render for MainView {
                         p.bands[band_idx].freq_hz = next_freq;
                         p.bands[band_idx].gain_db = next_db;
                         "Custom".clone_into(&mut p.active_preset);
-                        s.config.save();
+                        s.dsp_handle.sync_from_config(&s.config);
+                        s.config_dirty = true;
                     });
                     cx.notify();
                 }
@@ -3020,6 +3050,9 @@ impl Render for MainView {
                     if this.fader_drag.is_some() || this.eq_drag_band.is_some() {
                         this.fader_drag = None;
                         this.eq_drag_band = None;
+                        this.shared.update(cx, |s, _| {
+                            s.flush_config();
+                        });
                         cx.notify();
                     }
                 }),
@@ -3075,7 +3108,7 @@ impl Render for MainView {
                                 if ev.click_count >= 2 {
                                     window.zoom_window();
                                 } else {
-                                    window.start_window_move();
+                                    start_native_window_drag();
                                 }
                             })
                             .child(logo_mark(20.0, palette))
@@ -3294,6 +3327,7 @@ fn main() {
         config.accent_rgb
     };
     let tray = spawn_tray(initial_accent);
+    let dsp_handle = LiveDspHandle::from_config(&config);
     let virtual_host = start_virtual_host(
         &config.volumes,
         &config.mutes,
@@ -3306,6 +3340,7 @@ fn main() {
             .selected_devices
             .get(&ChannelId::Mic)
             .map(String::as_str),
+        dsp_handle.clone(),
     )
     .ok();
     let audio = spawn_wasapi().ok();
@@ -3333,6 +3368,8 @@ fn main() {
                 config,
                 audio,
                 virtual_host,
+                dsp_handle,
+                config_dirty: false,
                 live,
                 meters: [MeterState::default(); 6],
                 last_frame: Instant::now(),
@@ -3352,6 +3389,7 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1280.0), px(760.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(1060.0), px(620.0))),
                 titlebar: None,
                 window_decorations: Some(gpui_kit::WindowDecorations::Client),
                 window_background: WindowBackgroundAppearance::Blurred,
