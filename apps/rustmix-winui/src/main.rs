@@ -1,4 +1,14 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![allow(
+    dead_code,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::while_float,
+    clippy::assigning_clones,
+    clippy::suboptimal_flops,
+    clippy::imprecise_flops,
+    clippy::needless_range_loop
+)]
 
 mod updater;
 #[path = "../../rustmix/src/virtual_bridge.rs"]

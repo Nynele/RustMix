@@ -305,8 +305,7 @@ impl ChannelPagesState {
 
     /// Map a single normalized compressor `level` slider (`0.0..=1.0`) to `CompressorConfig`.
     pub const fn compressor_level_from_config(cfg: &MicDspConfig) -> f32 {
-        let ratio_t = ((cfg.compressor.ratio - 1.0) / 5.0).clamp(0.0, 1.0);
-        ratio_t
+        ((cfg.compressor.ratio - 1.0) / 5.0).clamp(0.0, 1.0)
     }
 
     pub const fn apply_compressor_level(cfg: &mut MicDspConfig, level: f32) {
