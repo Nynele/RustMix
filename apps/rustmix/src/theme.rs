@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -47,12 +48,16 @@ pub const ACCENT_PRESETS: &[AccentPreset] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiConfig {
     pub accent_rgb: [u8; 3],
+    /// Saved per-app channel assignments keyed by normalized app name.
+    #[serde(default)]
+    pub assignments: HashMap<String, ChannelId>,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             accent_rgb: DEFAULT_ACCENT,
+            assignments: HashMap::new(),
         }
     }
 }
@@ -151,20 +156,23 @@ pub fn session_chip_color(session_id: &str) -> egui::Color32 {
 }
 
 /// Draws the vectorial three-fader `RustMix` logo mark tinted with the active accent color.
+///
+/// Uses slim vertical tracks and horizontal pill fader caps so it stays crisp at 24px and up.
 pub fn draw_logo_mark(ui: &mut egui::Ui, accent: egui::Color32, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let painter = ui.painter_at(rect);
 
-    let track_w = (size * 0.14).max(2.0);
-    let knob_r = (size * 0.13).max(2.5);
-    let top = size.mul_add(0.14, rect.top());
-    let bottom = size.mul_add(-0.14, rect.bottom());
-    let track_h = bottom - top;
+    let track_w = (size * 0.085).clamp(1.5, 3.5);
+    let cap_w = (size * 0.22).max(4.0);
+    let cap_h = (size * 0.12).max(2.5);
+    let top = size.mul_add(0.12, rect.top());
+    let bottom = size.mul_add(-0.12, rect.bottom());
+    let track_h = (bottom - top).max(1.0);
 
     let columns: [(f32, f32); 3] = [
-        (0.20, 0.34), // left fader knob position (0 = top, 1 = bottom)
-        (0.50, 0.68), // middle fader knob position
-        (0.80, 0.24), // right fader knob position
+        (0.20, 0.32), // left fader cap position (0 = top, 1 = bottom)
+        (0.50, 0.66), // middle fader cap position
+        (0.80, 0.24), // right fader cap position
     ];
 
     for (x_frac, knob_frac) in columns {
@@ -175,18 +183,17 @@ pub fn draw_logo_mark(ui: &mut egui::Ui, accent: egui::Color32, size: f32) {
         );
         painter.rect_filled(track_rect, track_w * 0.5, Palette::PANEL_ALT);
 
-        let knob_y = track_h.mul_add(knob_frac, top);
+        let cap_y = track_h.mul_add(knob_frac, top);
         let fill_rect = egui::Rect::from_min_max(
-            egui::pos2(track_rect.left(), knob_y),
+            egui::pos2(track_rect.left(), cap_y),
             egui::pos2(track_rect.right(), bottom),
         );
         painter.rect_filled(fill_rect, track_w * 0.5, accent);
-        painter.circle_filled(egui::pos2(cx, knob_y), knob_r, Palette::TEXT);
-        painter.circle_stroke(
-            egui::pos2(cx, knob_y),
-            knob_r,
-            egui::Stroke::new(1.5_f32, accent),
-        );
+
+        let cap_rect =
+            egui::Rect::from_center_size(egui::pos2(cx, cap_y), egui::vec2(cap_w, cap_h));
+        painter.rect_filled(cap_rect, cap_h * 0.45, Palette::TEXT);
+        painter.rect_stroke(cap_rect, cap_h * 0.45, egui::Stroke::new(1.0_f32, accent));
     }
 }
 
@@ -234,8 +241,11 @@ mod tests {
 
     #[test]
     fn ui_config_roundtrips_json() {
+        let mut assignments = HashMap::new();
+        assignments.insert("discord".to_string(), ChannelId::Chat);
         let cfg = UiConfig {
             accent_rgb: [86, 176, 255],
+            assignments,
         };
         let raw = serde_json::to_string(&cfg).expect("serialize");
         let parsed: UiConfig = serde_json::from_str(&raw).expect("deserialize");

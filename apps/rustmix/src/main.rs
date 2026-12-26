@@ -5,7 +5,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use eframe::egui;
-use rustmix_audio::{AudioBackend, AudioDevice, AudioSession, SessionEvent, WasapiThread};
+use rustmix_audio::{
+    AudioBackend, AudioDevice, AudioSession, DefaultEndpointStatus, SessionEvent, WasapiThread,
+    clean_display_name, is_system_session,
+};
 use rustmix_core::{Channel, ChannelId, ChannelKind, ChannelState, ChatMix};
 use theme::{
     ACCENT_PRESETS, DEFAULT_ACCENT, Palette, UiConfig, accent_color, accent_dim, apply_theme,
@@ -19,20 +22,8 @@ const SP_LG: f32 = 12.0;
 const SP_XL: f32 = 16.0;
 
 const DEFAULT_PRESET: &str = "Flat";
-const TARGET_PLAYBACK_DEVICE: &str = "RustMix - Game";
-const TARGET_CAPTURE_DEVICE: &str = "RustMix - Mic";
 const BANNER_BADGE_RED: egui::Color32 = egui::Color32::from_rgb(236, 83, 86);
 const BANNER_BG: egui::Color32 = egui::Color32::from_rgb(35, 39, 46);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DefaultDeviceStatus {
-    /// `RustMix - Game` is the active default playback endpoint.
-    DefaultsCorrect,
-    /// `RustMix` virtual devices exist, but Windows defaults point elsewhere.
-    DevicesNotDefault,
-    /// `RustMix` virtual devices are not installed/enumerated yet.
-    DevicesNotInstalled,
-}
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
@@ -72,6 +63,14 @@ struct AppGroup {
     muted: bool,
 }
 
+#[derive(Debug, Clone)]
+struct DragPayload {
+    key: String,
+    label: String,
+    session_ids: Vec<String>,
+    source_channel: ChannelId,
+}
+
 struct RustMixApp {
     audio: Option<WasapiThread>,
     audio_status: String,
@@ -85,7 +84,8 @@ struct RustMixApp {
     chat_mix: ChatMix,
     config: UiConfig,
     show_settings: bool,
-    default_status: DefaultDeviceStatus,
+    default_status: DefaultEndpointStatus,
+    dragging_app: Option<DragPayload>,
     banner_message: Option<String>,
     last_error: Option<String>,
 }
@@ -113,7 +113,8 @@ impl RustMixApp {
             chat_mix: ChatMix::default(),
             config,
             show_settings: false,
-            default_status: DefaultDeviceStatus::DevicesNotInstalled,
+            default_status: DefaultEndpointStatus::default(),
+            dragging_app: None,
             banner_message: None,
             last_error: None,
         };
@@ -135,10 +136,6 @@ impl RustMixApp {
                             .or_insert_with(|| default_dev.id.clone());
                     }
                 }
-                self.default_status = check_default_devices(&devices);
-                if self.default_status == DefaultDeviceStatus::DefaultsCorrect {
-                    self.banner_message = None;
-                }
                 self.devices = devices;
             }
             Err(err) => {
@@ -146,15 +143,29 @@ impl RustMixApp {
             }
         }
 
+        if let Ok(status) = audio.check_rustmix_defaults() {
+            self.default_status = status;
+            if self.default_status.all_configured() {
+                self.banner_message = None;
+            }
+        }
+
         let mut newly_assigned: Vec<ChannelId> = Vec::new();
         match audio.list_sessions() {
             Ok(sessions) => {
                 for session in &sessions {
-                    if is_system_process(session) {
+                    if is_system_session(session.pid, &session.app_path, &session.display_name) {
                         continue;
                     }
                     if !self.assignments.contains_key(&session.id) {
-                        let ch = classify_session(session);
+                        let key = friendly_session_name(session).to_lowercase();
+                        let ch = self
+                            .config
+                            .assignments
+                            .get(&key)
+                            .copied()
+                            .filter(|c| c.kind() == ChannelKind::Playback)
+                            .unwrap_or_else(|| classify_session(session));
                         self.assignments.insert(session.id.clone(), ch);
                         newly_assigned.push(ch);
                     }
@@ -352,7 +363,7 @@ impl RustMixApp {
     }
 
     fn draw_default_device_banner(&mut self, ctx: &egui::Context) {
-        if self.default_status == DefaultDeviceStatus::DefaultsCorrect {
+        if self.default_status.all_configured() {
             return;
         }
 
@@ -447,24 +458,26 @@ impl RustMixApp {
     }
 
     fn try_auto_set_defaults(&mut self) {
-        // Re-check live endpoints first so the banner clears immediately if user changed them.
-        self.refresh_audio();
-        if self.default_status == DefaultDeviceStatus::DefaultsCorrect {
-            self.banner_message = None;
+        let Some(audio) = self.audio.as_ref() else {
+            self.banner_message = Some("Audio backend is not available.".to_string());
             return;
-        }
-
-        // Honest reporting: do not simulate success or hide the banner until defaults actually change.
-        self.banner_message = match self.default_status {
-            DefaultDeviceStatus::DefaultsCorrect => None,
-            DefaultDeviceStatus::DevicesNotInstalled => Some(format!(
-                "{TARGET_PLAYBACK_DEVICE} / {TARGET_CAPTURE_DEVICE} are not attached yet. Start the RustMix virtual device host (rustmix-virtual) and click Refresh."
-            )),
-            DefaultDeviceStatus::DevicesNotDefault => Some(
-                "Unable to switch Windows defaults automatically (policy-config endpoint setter is not yet implemented in rustmix-audio)."
-                    .to_string(),
-            ),
         };
+
+        match audio.set_rustmix_defaults() {
+            Ok(status) => {
+                self.default_status = status;
+                if self.default_status.all_configured() {
+                    self.banner_message = None;
+                } else {
+                    self.banner_message = Some(
+                        "Defaults were not verified as RustMix - Game / RustMix - Mic.".to_string(),
+                    );
+                }
+            }
+            Err(err) => {
+                self.banner_message = Some(format!("Could not set defaults: {err}"));
+            }
+        }
     }
 
     fn draw_settings_window(&mut self, ctx: &egui::Context) {
@@ -618,8 +631,12 @@ impl RustMixApp {
 
     fn draw_mixer_columns(&mut self, ctx: &egui::Context) {
         let mut dirty_channels: Vec<ChannelId> = Vec::new();
-        let mut reassignments: Vec<(Vec<String>, ChannelId)> = Vec::new();
+        let mut reassignments: Vec<(String, Vec<String>, ChannelId)> = Vec::new();
+        let mut started_drag: Option<DragPayload> = None;
         let theme_accent = accent_color(self.config.accent_rgb);
+        let active_drag = self.dragging_app.clone();
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+        let pointer_released = ctx.input(|i| i.pointer.any_released());
 
         egui::CentralPanel::default()
             .frame(
@@ -651,8 +668,11 @@ impl RustMixApp {
                             .filter(|s| self.assignments.get(&s.id) == Some(&channel.id))
                             .collect();
                         let groups = group_sessions(&assigned_sessions);
+                        let is_drop_target = active_drag.as_ref().is_some_and(|d| {
+                            channel.kind == ChannelKind::Playback && d.source_channel != channel.id
+                        });
 
-                        let change = draw_channel_strip(
+                        let (change, card_rect) = draw_channel_strip(
                             ui,
                             channel,
                             state,
@@ -663,6 +683,13 @@ impl RustMixApp {
                             theme_accent,
                             col_width,
                             avail_h,
+                            is_drop_target
+                                && pointer_pos.is_some_and(|p| {
+                                    // We check containment inside draw_channel_strip below as well
+                                    let _ = p;
+                                    true
+                                }),
+                            pointer_pos,
                         );
 
                         if change.audio_dirty {
@@ -671,20 +698,85 @@ impl RustMixApp {
                         if let Some(move_req) = change.reassign {
                             reassignments.push(move_req);
                         }
+                        if let Some(drag) = change.started_drag {
+                            started_drag = Some(drag);
+                        }
+                        if pointer_released
+                            && is_drop_target
+                            && let Some(drag) = &active_drag
+                            && pointer_pos.is_some_and(|p| card_rect.contains(p))
+                        {
+                            reassignments.push((
+                                drag.key.clone(),
+                                drag.session_ids.clone(),
+                                channel.id,
+                            ));
+                        }
                     }
                 });
             });
 
-        for (session_ids, target_channel) in reassignments {
+        if let Some(drag) = started_drag {
+            self.dragging_app = Some(drag);
+        }
+        self.draw_drag_ghost(ctx, pointer_pos, theme_accent);
+        if pointer_released {
+            self.dragging_app = None;
+        }
+        self.apply_reassignments(reassignments, &mut dirty_channels);
+    }
+
+    fn draw_drag_ghost(
+        &self,
+        ctx: &egui::Context,
+        pointer_pos: Option<egui::Pos2>,
+        accent: egui::Color32,
+    ) {
+        if let (Some(drag), Some(pos)) = (&self.dragging_app, pointer_pos) {
+            egui::Area::new(egui::Id::new("drag_app_ghost"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pos + egui::vec2(12.0, -10.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(Palette::PANEL_ALT)
+                        .stroke(egui::Stroke::new(1.5_f32, accent))
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(SP_MD, SP_SM))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(&drag.label)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Palette::TEXT),
+                            );
+                        });
+                });
+        }
+    }
+
+    fn apply_reassignments(
+        &mut self,
+        reassignments: Vec<(String, Vec<String>, ChannelId)>,
+        dirty_channels: &mut Vec<ChannelId>,
+    ) {
+        let mut config_dirty = false;
+        for (app_key, session_ids, target_channel) in reassignments {
             for session_id in session_ids {
                 self.assignments.insert(session_id, target_channel);
             }
+            self.config.assignments.insert(app_key, target_channel);
+            config_dirty = true;
             dirty_channels.push(target_channel);
+        }
+        if config_dirty && let Err(err) = self.config.save() {
+            self.last_error = Some(err);
         }
 
         dirty_channels.sort_by_key(|id| *id as u8);
         dirty_channels.dedup();
-        for ch_id in dirty_channels {
+        let to_apply = std::mem::take(dirty_channels);
+        for ch_id in to_apply {
             self.apply_channel_audio(ch_id);
         }
     }
@@ -706,7 +798,8 @@ impl eframe::App for RustMixApp {
 #[derive(Default)]
 struct StripChange {
     audio_dirty: bool,
-    reassign: Option<(Vec<String>, ChannelId)>,
+    reassign: Option<(String, Vec<String>, ChannelId)>,
+    started_drag: Option<DragPayload>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -721,7 +814,9 @@ fn draw_channel_strip(
     theme_accent: egui::Color32,
     col_width: f32,
     avail_height: f32,
-) -> StripChange {
+    can_accept_drop: bool,
+    pointer_pos: Option<egui::Pos2>,
+) -> (StripChange, egui::Rect) {
     let mut change = StripChange::default();
     let accent = channel_accent(channel.id);
     let inner_pad = SP_LG;
@@ -733,13 +828,21 @@ fn draw_channel_strip(
     let header_and_controls_est = 166.0_f32;
     let fader_height = (content_height - apps_height - header_and_controls_est).clamp(140.0, 320.0);
 
+    let est_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(col_width, card_height));
+    let drop_hover = can_accept_drop && pointer_pos.is_some_and(|p| est_rect.contains(p));
+    let border_stroke = if drop_hover {
+        egui::Stroke::new(2.0_f32, theme_accent)
+    } else {
+        egui::Stroke::new(1.0_f32, Palette::BORDER)
+    };
+
     let frame = egui::Frame::none()
         .fill(Palette::PANEL)
-        .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER))
+        .stroke(border_stroke)
         .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::same(inner_pad));
 
-    frame.show(ui, |ui| {
+    let resp = frame.show(ui, |ui| {
         ui.allocate_ui_with_layout(
             egui::vec2(inner_width, content_height),
             egui::Layout::top_down(egui::Align::LEFT),
@@ -769,16 +872,15 @@ fn draw_channel_strip(
 
                 ui.separator();
                 ui.add_space(SP_SM);
-                if let Some(req) =
-                    draw_assigned_apps(ui, channel, groups, all_channels, apps_height)
-                {
-                    change.reassign = Some(req);
-                }
+                let (reassign, drag) =
+                    draw_assigned_apps(ui, channel, groups, all_channels, apps_height);
+                change.reassign = reassign;
+                change.started_drag = drag;
             },
         );
     });
 
-    change
+    (change, resp.response.rect)
 }
 
 fn draw_strip_header(ui: &mut egui::Ui, channel: &Channel, muted: bool, accent: egui::Color32) {
@@ -1074,13 +1176,18 @@ fn draw_volume_and_mute(ui: &mut egui::Ui, state: &mut ChannelState) -> bool {
     changed
 }
 
+type AssignedAppsResult = (
+    Option<(String, Vec<String>, ChannelId)>,
+    Option<DragPayload>,
+);
+
 fn draw_assigned_apps(
     ui: &mut egui::Ui,
     channel: &Channel,
     groups: &[AppGroup],
     all_channels: &[Channel],
     apps_height: f32,
-) -> Option<(Vec<String>, ChannelId)> {
+) -> AssignedAppsResult {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("ASSIGNED APPS")
@@ -1099,7 +1206,8 @@ fn draw_assigned_apps(
     });
     ui.add_space(SP_SM);
 
-    let mut reassign: Option<(Vec<String>, ChannelId)> = None;
+    let mut reassign: Option<(String, Vec<String>, ChannelId)> = None;
+    let mut started_drag: Option<DragPayload> = None;
     let well_frame = egui::Frame::none()
         .fill(Palette::INPUT_BG)
         .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER))
@@ -1116,7 +1224,7 @@ fn draw_assigned_apps(
                 if groups.is_empty() {
                     let msg = match channel.kind {
                         ChannelKind::Capture => "No active capture input",
-                        ChannelKind::Playback => "No apps routed here",
+                        ChannelKind::Playback => "Drop an app here",
                     };
                     ui.vertical_centered(|ui| {
                         ui.add_space((well_h - 18.0).max(0.0) * 0.5);
@@ -1132,14 +1240,23 @@ fn draw_assigned_apps(
 
                 ui.spacing_mut().item_spacing.y = SP_SM;
                 for group in groups {
-                    if let Some(target) = draw_app_group_row(ui, channel.id, group, all_channels) {
-                        reassign = Some((group.session_ids.clone(), target));
+                    let (target, dragged) = draw_app_group_row(ui, channel.id, group, all_channels);
+                    if let Some(target_ch) = target {
+                        reassign = Some((group.key.clone(), group.session_ids.clone(), target_ch));
+                    }
+                    if dragged {
+                        started_drag = Some(DragPayload {
+                            key: group.key.clone(),
+                            label: group.label.clone(),
+                            session_ids: group.session_ids.clone(),
+                            source_channel: channel.id,
+                        });
                     }
                 }
             });
     });
 
-    reassign
+    (reassign, started_drag)
 }
 
 fn draw_app_group_row(
@@ -1147,12 +1264,14 @@ fn draw_app_group_row(
     current_channel: ChannelId,
     group: &AppGroup,
     all_channels: &[Channel],
-) -> Option<ChannelId> {
+) -> (Option<ChannelId>, bool) {
     let mut target_channel = None;
+    let mut drag_started = false;
     ui.horizontal(|ui| {
         // Rounded initial badge (replaces plain square until Win32 .exe icon extraction lands in rustmix-audio).
         let chip_color = session_chip_color(&group.key);
-        let (badge_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        let (badge_rect, badge_resp) =
+            ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click_and_drag());
         ui.painter().rect_filled(badge_rect, 4.0, chip_color);
         let initial = group
             .label
@@ -1179,10 +1298,17 @@ fn draw_app_group_row(
                     .size(11.5)
                     .color(Palette::TEXT),
             )
-            .truncate(),
+            .truncate()
+            .sense(egui::Sense::click_and_drag()),
         );
+        if resp.drag_started() || badge_resp.drag_started() {
+            drag_started = true;
+        }
+        if resp.hovered() || badge_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
         resp.on_hover_text(format!(
-            "{}\nSessions: {}\nPIDs: {}\nVolume: {}%{}",
+            "{}\nDrag onto another channel or click arrow\nSessions: {}\nPIDs: {}\nVolume: {}%{}",
             group.label,
             group.session_ids.len(),
             group
@@ -1241,60 +1367,27 @@ fn draw_app_group_row(
             );
         });
     });
-    target_channel
-}
-
-/// Returns `true` for internal Windows audio/shell processes that should not clutter the mixer.
-fn is_system_process(session: &AudioSession) -> bool {
-    let name = session.display_name.to_lowercase();
-    let path = session.app_path.to_lowercase();
-    [
-        "audiodg.exe",
-        "svchost.exe",
-        "conhost.exe",
-        "csrss.exe",
-        "wininit.exe",
-        "winlogon.exe",
-        "dwm.exe",
-    ]
-    .iter()
-    .any(|proc_name| name == *proc_name || path.ends_with(proc_name))
+    (target_channel, drag_started)
 }
 
 /// Cleans raw Windows resource strings and strips `.exe` extensions for readable app labels.
 fn friendly_session_name(session: &AudioSession) -> String {
-    let raw = session.display_name.trim();
-    let lower = raw.to_lowercase();
-    let path_lower = session.app_path.to_lowercase();
-
-    if lower.contains("audiosrv.dll,-202")
-        || lower.contains("systemsoundsservice")
-        || lower.starts_with("@%systemroot%")
-        || path_lower.contains("systemsoundsservice")
-    {
-        return "System Sounds".to_string();
+    let cleaned = clean_display_name(&session.display_name);
+    if !cleaned.is_empty() {
+        return cleaned.replace('.', " ");
     }
 
-    let base = if !raw.is_empty() && !raw.starts_with('@') {
-        raw.to_string()
-    } else if !session.app_path.trim().is_empty()
+    if !session.app_path.trim().is_empty()
         && let Some(file_name) = Path::new(&session.app_path).file_name()
     {
-        file_name.to_string_lossy().into_owned()
-    } else {
-        return format!("PID {}", session.pid);
-    };
+        let raw = file_name.to_string_lossy();
+        let cleaned_file = clean_display_name(&raw);
+        if !cleaned_file.is_empty() {
+            return cleaned_file.replace('.', " ");
+        }
+    }
 
-    clean_exe_label(&base)
-}
-
-/// Turns e.g. `Discord.exe` → `Discord`, `Flow.Launcher.exe` → `Flow Launcher`.
-fn clean_exe_label(raw: &str) -> String {
-    let stripped = raw
-        .strip_suffix(".exe")
-        .or_else(|| raw.strip_suffix(".EXE"))
-        .unwrap_or(raw);
-    stripped.replace('.', " ")
+    format!("PID {}", session.pid)
 }
 
 /// Produces a concise device label for narrow columns; full name stays in hover tooltip & menu.
@@ -1325,7 +1418,7 @@ fn compact_device_name(name: &str) -> &str {
 fn group_sessions(sessions: &[&AudioSession]) -> Vec<AppGroup> {
     let mut map: BTreeMap<String, AppGroup> = BTreeMap::new();
     for session in sessions {
-        if is_system_process(session) {
+        if is_system_session(session.pid, &session.app_path, &session.display_name) {
             continue;
         }
         let label = friendly_session_name(session);
@@ -1351,17 +1444,6 @@ fn group_count(sessions: &[AudioSession]) -> usize {
     group_sessions(&refs).len()
 }
 
-fn check_default_devices(devices: &[AudioDevice]) -> DefaultDeviceStatus {
-    let target = devices
-        .iter()
-        .find(|d| d.name.eq_ignore_ascii_case(TARGET_PLAYBACK_DEVICE));
-    match target {
-        Some(dev) if dev.is_default => DefaultDeviceStatus::DefaultsCorrect,
-        Some(_) => DefaultDeviceStatus::DevicesNotDefault,
-        None => DefaultDeviceStatus::DevicesNotInstalled,
-    }
-}
-
 /// Vector-drawn white muted-speaker icon for the default-device banner badge.
 fn draw_muted_speaker_icon(
     painter: &egui::Painter,
@@ -1383,7 +1465,6 @@ fn draw_muted_speaker_icon(
         color,
         egui::Stroke::NONE,
     ));
-    // Diagonal slash across speaker
     painter.line_segment(
         [
             egui::pos2(half.mul_add(-0.85, center.x), half.mul_add(-0.85, center.y)),
@@ -1454,9 +1535,9 @@ mod tests {
     }
 
     #[test]
-    fn friendly_name_cleans_system_sounds() {
-        let s = mk_session("sys", r"@%SystemRoot%\System32\AudioSrv.Dll,-202", 0);
-        assert_eq!(friendly_session_name(&s), "System Sounds");
+    fn friendly_name_falls_back_to_pid_for_resource_strings() {
+        let s = mk_session("sys", r"@%SystemRoot%\System32\AudioSrv.Dll,-202", 42);
+        assert_eq!(friendly_session_name(&s), "PID 42");
     }
 
     #[test]
@@ -1482,33 +1563,6 @@ mod tests {
         assert_eq!(
             compact_device_name("Speakers (HyperX Cloud II)"),
             "HyperX Cloud II"
-        );
-    }
-
-    #[test]
-    fn check_default_devices_handles_all_states() {
-        let mk_dev = |name: &str, is_default: bool| AudioDevice {
-            id: name.to_string(),
-            name: name.to_string(),
-            is_default,
-        };
-        assert_eq!(
-            check_default_devices(&[mk_dev("Speakers", true)]),
-            DefaultDeviceStatus::DevicesNotInstalled
-        );
-        assert_eq!(
-            check_default_devices(&[
-                mk_dev("Speakers", true),
-                mk_dev(TARGET_PLAYBACK_DEVICE, false),
-            ]),
-            DefaultDeviceStatus::DevicesNotDefault
-        );
-        assert_eq!(
-            check_default_devices(&[
-                mk_dev("Speakers", false),
-                mk_dev(TARGET_PLAYBACK_DEVICE, true),
-            ]),
-            DefaultDeviceStatus::DefaultsCorrect
         );
     }
 
