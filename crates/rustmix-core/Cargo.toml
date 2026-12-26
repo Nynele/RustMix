@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Core domain model for RustMix (minimal RMX-7/RMX-9 subset: ChannelId, EQ, presets, effects)."
+description = "Core domain model for RustMix: channels, routing rules, profiles, and ChatMix logic."
 
 [dependencies]
 serde.workspace = true

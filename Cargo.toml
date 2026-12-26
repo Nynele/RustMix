@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
   "crates/rustmix-core",
+  "crates/rustmix-audio",
   "crates/rustmix-dsp",
+  "apps/rustmix",
 ]
 
 [workspace.package]
@@ -10,13 +12,18 @@ version = "0.1.0"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/Nynele/RustMix"
+authors = ["Hector De Galdo Munoz"]
 
 [workspace.dependencies]
 rustmix-core = { path = "crates/rustmix-core" }
+rustmix-audio = { path = "crates/rustmix-audio" }
+rustmix-dsp = { path = "crates/rustmix-dsp" }
 
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
@@ -25,6 +32,7 @@ unsafe_code = "warn"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
+# Allow some noisy pedantic lints for the early scaffold; tighten later.
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
