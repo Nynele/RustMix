@@ -41,6 +41,109 @@ pub struct AudioSession {
     pub channel: Option<ChannelId>,
 }
 
+/// Active WASAPI sessions grouped by application so multi-session apps
+/// (e.g. Discord voice + UI, browsers, launchers) appear as one clean entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupedAppSession {
+    /// Normalized lowercase `app_path` (or lowercase `display_name` when path is empty).
+    pub app_key: String,
+    /// Clean human-readable name without `.exe`.
+    pub display_name: String,
+    pub app_path: String,
+    /// All active WASAPI session IDs belonging to this app.
+    pub session_ids: Vec<String>,
+    pub volume: f32,
+    pub muted: bool,
+    pub channel: Option<ChannelId>,
+}
+
+/// Returns `true` for Windows system/infrastructure audio sessions that should
+/// be hidden from the user-facing mixer (e.g. `audiodg.exe`, `System Sounds`).
+pub fn is_system_session(pid: u32, app_path: &str, display_name: &str) -> bool {
+    const SYSTEM_EXES: &[&str] = &[
+        "audiodg.exe",
+        "conhost.exe",
+        "csrss.exe",
+        "dwm.exe",
+        "lsass.exe",
+        "searchhost.exe",
+        "services.exe",
+        "shellexperiencehost.exe",
+        "sihost.exe",
+        "smss.exe",
+        "svchost.exe",
+        "taskhostw.exe",
+        "wininit.exe",
+        "winlogon.exe",
+    ];
+
+    if pid == 0 {
+        return true;
+    }
+
+    let file_name = app_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(app_path)
+        .to_ascii_lowercase();
+    if SYSTEM_EXES.contains(&file_name.as_str()) {
+        return true;
+    }
+
+    let lower_display = display_name.trim().to_ascii_lowercase();
+    lower_display == "system sounds" || SYSTEM_EXES.contains(&lower_display.as_str())
+}
+
+/// Formats a session display name cleanly for the UI:
+/// - Ignores Windows indirect resource strings (`@%SystemRoot%\...`).
+/// - Strips trailing `.exe` (case-insensitive).
+pub fn clean_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('@') {
+        return String::new();
+    }
+    let has_exe_ext = std::path::Path::new(trimmed)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    let without_exe = if has_exe_ext && trimmed.len() >= 4 {
+        trimmed.get(..trimmed.len() - 4).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    without_exe.trim().to_owned()
+}
+
+/// Groups multiple WASAPI sessions belonging to the same app into a single
+/// [`GroupedAppSession`], preserving all underlying `session_ids`.
+pub fn group_sessions_by_app(sessions: &[AudioSession]) -> Vec<GroupedAppSession> {
+    let mut grouped: Vec<GroupedAppSession> = Vec::new();
+    for session in sessions {
+        let key = if session.app_path.is_empty() {
+            session.display_name.trim().to_ascii_lowercase()
+        } else {
+            session.app_path.trim().to_ascii_lowercase()
+        };
+        if let Some(existing) = grouped.iter_mut().find(|g| g.app_key == key) {
+            if !existing.session_ids.contains(&session.id) {
+                existing.session_ids.push(session.id.clone());
+            }
+            existing.volume = existing.volume.max(session.volume);
+            existing.muted &= session.muted;
+        } else {
+            grouped.push(GroupedAppSession {
+                app_key: key,
+                display_name: clean_display_name(&session.display_name),
+                app_path: session.app_path.clone(),
+                session_ids: vec![session.id.clone()],
+                volume: session.volume,
+                muted: session.muted,
+                channel: session.channel,
+            });
+        }
+    }
+    grouped
+}
+
 /// Live events emitted when audio sessions are created, updated, or removed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
@@ -211,6 +314,66 @@ pub use stub::{AudioCaptureStream, AudioRenderStream, WasapiBackend};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filters_system_sessions() {
+        assert!(is_system_session(0, "", "System Sounds"));
+        assert!(is_system_session(
+            412,
+            r"C:\Windows\System32\audiodg.exe",
+            "audiodg.exe"
+        ));
+        assert!(is_system_session(
+            800,
+            r"C:\Windows\System32\svchost.exe",
+            "svchost"
+        ));
+        assert!(!is_system_session(
+            1234,
+            r"C:\Users\me\AppData\Local\Discord\Discord.exe",
+            "Discord"
+        ));
+        assert!(!is_system_session(
+            5678,
+            r"C:\Apps\Flow.Launcher.exe",
+            "Flow.Launcher"
+        ));
+    }
+
+    #[test]
+    fn cleans_display_names_and_groups_duplicates() {
+        assert_eq!(clean_display_name("Discord.exe"), "Discord");
+        assert_eq!(clean_display_name("ShareX.EXE"), "ShareX");
+        assert_eq!(clean_display_name("Flow.Launcher.exe"), "Flow.Launcher");
+        assert_eq!(clean_display_name("@%SystemRoot%\\System32\\foo,-1"), "");
+
+        let sessions = vec![
+            AudioSession {
+                id: "s1".to_owned(),
+                pid: 100,
+                app_path: r"C:\Apps\Discord.exe".to_owned(),
+                display_name: "Discord.exe".to_owned(),
+                volume: 0.5,
+                muted: true,
+                channel: Some(ChannelId::Chat),
+            },
+            AudioSession {
+                id: "s2".to_owned(),
+                pid: 101,
+                app_path: r"c:\apps\discord.exe".to_owned(),
+                display_name: "Discord.exe".to_owned(),
+                volume: 0.8,
+                muted: false,
+                channel: Some(ChannelId::Chat),
+            },
+        ];
+        let grouped = group_sessions_by_app(&sessions);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].display_name, "Discord");
+        assert_eq!(grouped[0].session_ids, vec!["s1", "s2"]);
+        assert!((grouped[0].volume - 0.8).abs() < f32::EPSILON);
+        assert!(!grouped[0].muted);
+    }
 
     #[test]
     fn stub_backend_returns_empty_lists() {
