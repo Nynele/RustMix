@@ -13,6 +13,8 @@ self-contained = ["dep:windows-reactor-setup"]
 [dependencies]
 rustmix-core.workspace = true
 rustmix-audio.workspace = true
+rustmix-dsp.workspace = true
+rustmix-virtual.workspace = true
 windows-reactor = "0.101.0"
 serde.workspace = true
 serde_json.workspace = true

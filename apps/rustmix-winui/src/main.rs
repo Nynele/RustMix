@@ -1,5 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+#[path = "../../rustmix/src/virtual_bridge.rs"]
+mod virtual_bridge;
+
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fs::{self, OpenOptions};
@@ -11,14 +14,19 @@ use rustmix_audio::{
     AudioBackend, AudioDevice, AudioSession, DefaultEndpointStatus, WasapiThread,
     clean_display_name, is_system_session,
 };
-use rustmix_core::{Channel, ChannelId, ChannelKind, ChannelState, ChatMix};
+use rustmix_core::{
+    Channel, ChannelEffects, ChannelId, ChannelKind, ChannelState, ChatMix, EqBand, FilterKind,
+    ParametricEq, SpatialMode,
+};
+use rustmix_virtual::{RustMixChannel, VirtualAudioHost};
+use virtual_bridge::{DspHookControls, is_virtual_device, start_virtual_host};
 use serde::{Deserialize, Serialize};
 use windows_reactor::{
-    App, Border, Button, Canvas, Color, ComboBox, Component, ComponentContext, Ellipse, Expander,
-    Grid, GridLength, InfoBar, InfoBarSeverity, NavigationView, NavigationViewBackButtonVisible,
+    App, Border, Button, Canvas, Color, ComboBox, Component, ComponentContext, Ellipse, Grid,
+    GridLength, HorizontalAlignment, NavigationView, NavigationViewBackButtonVisible,
     NavigationViewItem, NavigationViewPaneDisplayMode, Orientation, Rectangle, ScrollViewer,
-    Slider, StackPanel, Symbol, SystemBackdrop, TextBlock, ToggleSwitch, View, ViewContext,
-    WindowTheme, WindowVisuals,
+    Slider, StackPanel, Symbol, SystemBackdrop, TextBlock, ToggleSwitch, VerticalAlignment, View,
+    ViewContext, WindowTheme, WindowVisuals,
 };
 
 const DEFAULT_ACCENT: [u8; 3] = [245, 148, 66];
@@ -199,10 +207,14 @@ enum Page {
 
 struct RustMixWinUi {
     audio: Option<WasapiThread>,
+    virtual_host: Option<VirtualAudioHost>,
+    dsp: Option<DspHookControls>,
+    virtual_status: String,
     status: String,
     channels: Vec<Channel>,
     states: Vec<ChannelState>,
     devices: Vec<AudioDevice>,
+    capture_devices: Vec<AudioDevice>,
     selected_device_idx: HashMap<ChannelId, usize>,
     sessions: Vec<AudioSession>,
     assignments: HashMap<String, ChannelId>,
@@ -227,6 +239,9 @@ impl RustMixWinUi {
         if let Ok(devices) = audio.list_devices() {
             let preferred_idx = select_preferred_physical_index(&devices);
             for ch in &self.channels {
+                if ch.id == ChannelId::Mic {
+                    continue;
+                }
                 if let Some(saved_id) = self.config.selected_devices.get(&ch.id)
                     && let Some(pos) = devices.iter().position(|d| &d.id == saved_id)
                 {
@@ -236,6 +251,18 @@ impl RustMixWinUi {
                 }
             }
             self.devices = devices;
+        }
+
+        if let Ok(capture) = audio.list_capture_devices() {
+            let preferred_mic = select_preferred_physical_mic_index(&capture);
+            if let Some(saved_id) = self.config.selected_devices.get(&ChannelId::Mic)
+                && let Some(pos) = capture.iter().position(|d| &d.id == saved_id)
+            {
+                self.selected_device_idx.insert(ChannelId::Mic, pos);
+            } else if let Some(idx) = preferred_mic {
+                self.selected_device_idx.entry(ChannelId::Mic).or_insert(idx);
+            }
+            self.capture_devices = capture;
         }
 
         if let Ok(status) = audio.check_rustmix_defaults() {
@@ -276,6 +303,29 @@ impl RustMixWinUi {
         let Some(audio) = self.audio.as_ref() else {
             return;
         };
+        if let Some(state) = self.states.iter().find(|s| s.id == id) {
+            if let Some(host) = self.virtual_host.as_ref() {
+                let ctrl = host.controls();
+                match id {
+                    ChannelId::Master => {
+                        ctrl.set_master_gain(state.volume());
+                        ctrl.set_master_mute(state.muted);
+                    }
+                    _ => {
+                        if let Some(rv) = to_virtual_channel(id) {
+                            ctrl.set_channel_gain(rv, state.volume());
+                            ctrl.set_channel_mute(rv, state.muted);
+                        }
+                    }
+                }
+            }
+            if id == ChannelId::Mic
+                && let Some(dsp) = self.dsp.as_ref()
+                && let Ok(mut cfg) = dsp.mic_config.lock()
+            {
+                cfg.muted = state.muted;
+            }
+        }
         let Some(state) = self.states.iter().find(|s| s.id == id) else {
             return;
         };
@@ -301,6 +351,95 @@ impl RustMixWinUi {
         }
     }
 
+    fn sync_channel_dsp(&self, id: ChannelId) {
+        let (Some(dsp), Some(idx)) = (self.dsp.as_ref(), channel_dsp_index(id)) else {
+            return;
+        };
+        let page = self
+            .config
+            .playback_pages
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+
+        if let Ok(mut eqs) = dsp.channel_eqs.lock() {
+            let mut eq = ParametricEq::flat();
+            eq.enabled = page.eq_enabled;
+            let specs = [
+                (FilterKind::LowShelf, 80.0_f32, 0.7_f32),
+                (FilterKind::Peaking, 260.0_f32, 1.0_f32),
+                (FilterKind::Peaking, 1_000.0_f32, 1.0_f32),
+                (FilterKind::Peaking, 4_000.0_f32, 1.0_f32),
+                (FilterKind::HighShelf, 12_000.0_f32, 0.7_f32),
+            ];
+            eq.bands = specs
+                .iter()
+                .enumerate()
+                .map(|(i, &(kind, freq, q))| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let gain = page.eq_gains_db[i] as f32;
+                    EqBand::new(u8::try_from(i + 1).unwrap_or(1), kind, freq, gain, q)
+                })
+                .collect();
+            eqs[idx] = eq;
+        }
+
+        if let Ok(mut effects) = dsp.channel_effects.lock() {
+            let mut fx = ChannelEffects::default();
+            fx.spatial.enabled = page.spatial_enabled;
+            fx.spatial.mode = if page.spatial_headphones {
+                SpatialMode::Headphone
+            } else {
+                SpatialMode::Speaker
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                fx.spatial
+                    .set_tuning(page.spatial_immersion.mul_add(2.0, -1.0) as f32);
+                fx.spatial.set_distance((page.spatial_distance / 100.0) as f32);
+                fx.volume_boost.enabled = page.boost_db > 0.05;
+                fx.volume_boost.set_gain_db(page.boost_db as f32);
+                fx.smart_volume.enabled = page.smart_vol_enabled;
+                fx.smart_volume.set_amount(page.smart_vol_level as f32);
+            }
+            effects[idx] = fx;
+        }
+    }
+
+    fn sync_mic_dsp(&self) {
+        let Some(dsp) = self.dsp.as_ref() else {
+            return;
+        };
+        if let Ok(mut cfg) = dsp.mic_config.lock() {
+            cfg.noise_cancellation.enabled = self.config.mic_page.ai_nc_enabled;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                cfg.noise_cancellation.intensity = self.config.mic_page.ai_nc_strength as f32;
+                cfg.noise_gate.enabled = self.config.mic_page.gate_enabled;
+                cfg.noise_gate.threshold_db = self.config.mic_page.gate_threshold_db as f32;
+                cfg.compressor.enabled = self.config.mic_page.compressor_enabled;
+                let lvl = self.config.mic_page.compressor_level as f32;
+                cfg.compressor.ratio = lvl.mul_add(7.0, 1.0);
+                cfg.compressor.threshold_db = lvl.mul_add(-24.0, -10.0);
+            }
+            if let Some(mic_state) = self.states.iter().find(|s| s.id == ChannelId::Mic) {
+                cfg.muted = mic_state.muted;
+            }
+        }
+    }
+
+    fn sync_all_dsp(&self) {
+        for id in [
+            ChannelId::Game,
+            ChannelId::Chat,
+            ChannelId::Media,
+            ChannelId::Aux,
+        ] {
+            self.sync_channel_dsp(id);
+        }
+        self.sync_mic_dsp();
+    }
+
     fn nav_item(&self, tag: &str, label: &str, icon: Symbol, target: Page) -> NavigationViewItem {
         NavigationViewItem::new()
             .tag(tag)
@@ -309,8 +448,93 @@ impl RustMixWinUi {
             .is_selected(self.page == target)
     }
 
+    fn card_bg(&self) -> Color {
+        if self.config.dark_mode {
+            Color {
+                a: 26,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
+        } else {
+            Color {
+                a: 185,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
+        }
+    }
+
+    fn card_border(&self) -> Color {
+        if self.config.dark_mode {
+            Color {
+                a: 30,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
+        } else {
+            Color {
+                a: 34,
+                r: 0,
+                g: 0,
+                b: 0,
+            }
+        }
+    }
+
+    fn subtle_surface(&self) -> Color {
+        if self.config.dark_mode {
+            Color {
+                a: 16,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
+        } else {
+            Color {
+                a: 14,
+                r: 0,
+                g: 0,
+                b: 0,
+            }
+        }
+    }
+
+    fn muted_text(&self) -> Color {
+        if self.config.dark_mode {
+            Color {
+                a: 185,
+                r: 210,
+                g: 214,
+                b: 222,
+            }
+        } else {
+            Color {
+                a: 190,
+                r: 68,
+                g: 74,
+                b: 84,
+            }
+        }
+    }
+
+    fn settings_card(&self, content: View) -> Border {
+        Border::new()
+            .background(self.card_bg())
+            .border_brush(self.card_border())
+            .border_thickness(1.0)
+            .corner_radius(8.0)
+            .padding(16.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .content(content)
+    }
+
     fn build_infobar(&self, ctx: &ViewContext<Self>) -> View {
-        let show = !self.defaults.all_configured();
+        if self.defaults.all_configured() {
+            return StackPanel::new().into();
+        }
         let mut msg =
             "Set RustMix devices as your default audio devices in Windows sound settings."
                 .to_string();
@@ -318,29 +542,77 @@ impl RustMixWinUi {
             msg.push(' ');
             msg.push_str(note);
         }
-        StackPanel::new()
-            .spacing(8.0)
-            .children((
-                InfoBar::new()
-                    .severity(InfoBarSeverity::Warning)
-                    .title("Default audio devices")
-                    .message(msg)
-                    .is_open(show)
-                    .is_closable(false),
-                Button::new()
-                    .content("Auto set defaults")
-                    .on_click(ctx.message(Msg::AutoSetDefaults)),
-            ))
+        let bar_bg = if self.config.dark_mode {
+            Color {
+                a: 42,
+                r: 236,
+                g: 83,
+                b: 86,
+            }
+        } else {
+            Color {
+                a: 28,
+                r: 236,
+                g: 83,
+                b: 86,
+            }
+        };
+        let badge = Color {
+            a: 255,
+            r: 236,
+            g: 83,
+            b: 86,
+        };
+        Border::new()
+            .background(bar_bg)
+            .border_brush(badge)
+            .border_thickness(1.0)
+            .corner_radius(6.0)
+            .padding(12.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .content(
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(12.0)
+                    .children((
+                        Rectangle::new()
+                            .width(4.0)
+                            .height(24.0)
+                            .radius_x(2.0)
+                            .radius_y(2.0)
+                            .fill(badge)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(0),
+                        TextBlock::new()
+                            .text(msg)
+                            .font_size(13.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(1),
+                        Button::new()
+                            .content("Click to auto set defaults")
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .on_click(ctx.message(Msg::AutoSetDefaults))
+                            .grid_column(2),
+                    )),
+            )
             .into()
     }
 
     #[allow(clippy::too_many_lines)]
     fn build_mixer_page(&self, ctx: &ViewContext<Self>) -> View {
-        let device_names: Vec<String> = self
+        let playback_names: Vec<String> = self
             .devices
             .iter()
             .map(|d| compact_device_name(&d.name).to_string())
             .collect();
+        let capture_names: Vec<String> = self
+            .capture_devices
+            .iter()
+            .map(|d| compact_device_name(&d.name).to_string())
+            .collect();
+
+        let accent = self.accent_color();
+        let col_count = self.channels.len().max(1);
 
         let columns: Vec<View> =
             self.channels
@@ -350,6 +622,25 @@ impl RustMixWinUi {
                     let state = &self.states[idx];
                     let ch_id = ch.id;
                     let selected = self.selected_device_idx.get(&ch_id).copied();
+                    let names = if ch.kind == ChannelKind::Capture {
+                        capture_names.clone()
+                    } else {
+                        playback_names.clone()
+                    };
+                    let kind_label = match ch.kind {
+                        ChannelKind::Master => "MASTER",
+                        ChannelKind::Playback => "PLAYBACK",
+                        ChannelKind::Capture => "CAPTURE",
+                    };
+                    let ch_dot_color = match ch_id {
+                        ChannelId::Master => accent,
+                        ChannelId::Game => Color { a: 255, r: 245, g: 148, b: 66 },
+                        ChannelId::Chat => Color { a: 255, r: 88, g: 166, b: 255 },
+                        ChannelId::Media => Color { a: 255, r: 72, g: 199, b: 142 },
+                        ChannelId::Aux => Color { a: 255, r: 171, g: 125, b: 248 },
+                        ChannelId::Mic => Color { a: 255, r: 64, g: 201, b: 198 },
+                    };
+
                     let apps: Vec<View> = self
                         .sessions
                         .iter()
@@ -361,17 +652,29 @@ impl RustMixWinUi {
                             } else {
                                 name
                             };
-                            TextBlock::new().text(display).font_size(12.0).into()
+                            Border::new()
+                                .background(self.subtle_surface())
+                                .corner_radius(4.0)
+                                .padding(6.0)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .content(TextBlock::new().text(display).font_size(12.0))
+                                .into()
                         })
                         .collect();
 
-                    let apps_panel: View = if apps.is_empty() {
+                    let apps_content: View = if apps.is_empty() {
                         let empty = match ch.kind {
                             ChannelKind::Master => "Master output bus",
                             ChannelKind::Playback => "No active apps",
                             ChannelKind::Capture => "No capture input",
                         };
-                        TextBlock::new().text(empty).font_size(12.0).into()
+                        TextBlock::new()
+                            .text(empty)
+                            .font_size(12.0)
+                            .foreground(self.muted_text())
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .into()
                     } else {
                         StackPanel::new().spacing(4.0).children(apps).into()
                     };
@@ -380,38 +683,114 @@ impl RustMixWinUi {
                     let pct = (state.volume() * 100.0).round() as i32;
 
                     Border::new()
+                        .background(self.card_bg())
+                        .border_brush(self.card_border())
+                        .border_thickness(1.0)
+                        .corner_radius(8.0)
                         .padding(12.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .vertical_alignment(VerticalAlignment::Stretch)
                         .grid_column(i32::try_from(idx).unwrap_or(0))
                         .content(
-                            StackPanel::new().spacing(10.0).children((
-                                TextBlock::new().text(&ch.label).font_size(16.0),
-                                ComboBox::new()
-                                    .header("Device")
-                                    .placeholder_text("Physical output")
-                                    .items_source(device_names.clone())
-                                    .selected_index(selected)
-                                    .on_selection_changed(ctx.callback(move |i: Option<usize>| {
-                                        i.map_or(Msg::RefreshAudio, |index| Msg::SelectDevice {
-                                            id: ch_id,
-                                            index,
-                                        })
-                                    })),
-                                Slider::new()
-                                    .orientation(Orientation::Vertical)
-                                    .minimum(0.0)
-                                    .maximum(100.0)
-                                    .height(220.0)
-                                    .value(f64::from(state.volume()) * 100.0)
-                                    .on_value_changed(ctx.callback(move |value| {
-                                        Msg::ChannelVolume { id: ch_id, value }
-                                    })),
-                                TextBlock::new().text(format!("{pct}%")).font_size(16.0),
-                                Button::new()
-                                    .content(if state.muted { "Muted" } else { "Mute" })
-                                    .on_click(ctx.message(Msg::ToggleMute(ch_id))),
-                                TextBlock::new().text("Assigned apps").font_size(12.0),
-                                apps_panel,
-                            )),
+                            Grid::new()
+                                .rows([
+                                    GridLength::Auto,
+                                    GridLength::Auto,
+                                    GridLength::Star(1.0),
+                                    GridLength::Auto,
+                                    GridLength::Auto,
+                                    GridLength::Auto,
+                                    GridLength::Pixel(104.0),
+                                ])
+                                .row_spacing(8.0)
+                                .children((
+                                    Grid::new()
+                                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                                        .grid_row(0)
+                                        .children((
+                                            StackPanel::new()
+                                                .spacing(2.0)
+                                                .grid_column(0)
+                                                .children((
+                                                    TextBlock::new()
+                                                        .text(kind_label)
+                                                        .font_size(10.0)
+                                                        .foreground(ch_dot_color),
+                                                    TextBlock::new()
+                                                        .text(&ch.label)
+                                                        .font_size(16.0),
+                                                )),
+                                            Ellipse::new()
+                                                .width(8.0)
+                                                .height(8.0)
+                                                .fill(if state.muted {
+                                                    Color { a: 255, r: 236, g: 83, b: 86 }
+                                                } else {
+                                                    ch_dot_color
+                                                })
+                                                .vertical_alignment(VerticalAlignment::Top)
+                                                .grid_column(1),
+                                        )),
+                                    ComboBox::new()
+                                        .header("Device")
+                                        .placeholder_text("Select device")
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .items_source(names)
+                                        .selected_index(selected)
+                                        .grid_row(1)
+                                        .on_selection_changed(ctx.callback(
+                                            move |i: Option<usize>| {
+                                                i.map_or(Msg::RefreshAudio, |index| {
+                                                    Msg::SelectDevice { id: ch_id, index }
+                                                })
+                                            },
+                                        )),
+                                    Slider::new()
+                                        .orientation(Orientation::Vertical)
+                                        .minimum(0.0)
+                                        .maximum(100.0)
+                                        .height(220.0)
+                                        .horizontal_alignment(HorizontalAlignment::Center)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .value(f64::from(state.volume()) * 100.0)
+                                        .grid_row(2)
+                                        .on_value_changed(ctx.callback(move |value| {
+                                            Msg::ChannelVolume { id: ch_id, value }
+                                        })),
+                                    Grid::new()
+                                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                                        .column_spacing(8.0)
+                                        .grid_row(3)
+                                        .children((
+                                            TextBlock::new()
+                                                .text(format!("{pct}%"))
+                                                .font_size(15.0)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .grid_column(0),
+                                            Button::new()
+                                                .content(if state.muted { "Muted" } else { "Mute" })
+                                                .on_click(ctx.message(Msg::ToggleMute(ch_id)))
+                                                .grid_column(1),
+                                        )),
+                                    Rectangle::new()
+                                        .height(1.0)
+                                        .fill(self.card_border())
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .grid_row(4),
+                                    TextBlock::new()
+                                        .text("Assigned apps")
+                                        .font_size(11.0)
+                                        .foreground(self.muted_text())
+                                        .grid_row(5),
+                                    Border::new()
+                                        .background(self.subtle_surface())
+                                        .corner_radius(6.0)
+                                        .padding(6.0)
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .vertical_alignment(VerticalAlignment::Stretch)
+                                        .grid_row(6)
+                                        .content(apps_content),
+                                )),
                         )
                         .into()
                 })
@@ -423,44 +802,107 @@ impl RustMixWinUi {
         #[allow(clippy::cast_possible_truncation)]
         let chat_pct = (chat_gain * 100.0).round() as i32;
 
+        let status_summary = format!("{} · {}", self.status, self.virtual_status);
+
         Border::new()
-            .padding(24.0)
+            .padding(20.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
             .content(
-                StackPanel::new().spacing(16.0).children((
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(12.0)
-                        .children((
-                            draw_logo_mark(self.accent_color(), 28.0),
-                            TextBlock::new().text("Mixer").font_size(28.0),
-                            TextBlock::new().text(&self.status).font_size(12.0),
-                            Button::new()
-                                .content("Refresh")
-                                .on_click(ctx.message(Msg::RefreshAudio)),
-                        )),
-                    self.build_infobar(ctx),
-                    Grid::new()
-                        .columns([GridLength::Star(1.0); 5])
-                        .children(columns),
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(12.0)
-                        .children((
-                            TextBlock::new().text("ChatMix").font_size(14.0),
-                            TextBlock::new().text("Game").font_size(12.0),
-                            Slider::new()
-                                .minimum(-1.0)
-                                .maximum(1.0)
-                                .step_frequency(0.01)
-                                .width(420.0)
-                                .value(f64::from(self.chat_mix.balance()))
-                                .on_value_changed(ctx.callback(Msg::SetChatMix)),
-                            TextBlock::new().text("Chat").font_size(12.0),
-                            TextBlock::new()
-                                .text(format!("Game {game_pct}% · Chat {chat_pct}%"))
-                                .font_size(12.0),
-                        )),
-                )),
+                Grid::new()
+                    .rows([
+                        GridLength::Auto,
+                        GridLength::Auto,
+                        GridLength::Star(1.0),
+                        GridLength::Auto,
+                    ])
+                    .row_spacing(12.0)
+                    .children((
+                        Grid::new()
+                            .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                            .column_spacing(12.0)
+                            .grid_row(0)
+                            .children((
+                                StackPanel::new()
+                                    .orientation(Orientation::Horizontal)
+                                    .spacing(10.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(0)
+                                    .children((
+                                        draw_logo_mark(accent, 28.0),
+                                        TextBlock::new().text("Mixer").font_size(26.0),
+                                    )),
+                                TextBlock::new()
+                                    .text(status_summary)
+                                    .font_size(12.0)
+                                    .foreground(self.muted_text())
+                                    .horizontal_alignment(HorizontalAlignment::Right)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(1),
+                                Button::new()
+                                    .content("Refresh")
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .on_click(ctx.message(Msg::RefreshAudio))
+                                    .grid_column(2),
+                            )),
+                        StackPanel::new()
+                            .grid_row(1)
+                            .children((self.build_infobar(ctx),)),
+                        Grid::new()
+                            .columns(vec![GridLength::Star(1.0); col_count])
+                            .column_spacing(10.0)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .vertical_alignment(VerticalAlignment::Stretch)
+                            .grid_row(2)
+                            .children(columns),
+                        self.settings_card(
+                            Grid::new()
+                                .columns([
+                                    GridLength::Auto,
+                                    GridLength::Auto,
+                                    GridLength::Star(1.0),
+                                    GridLength::Auto,
+                                    GridLength::Auto,
+                                ])
+                                .column_spacing(12.0)
+                                .children((
+                                    TextBlock::new()
+                                        .text("ChatMix")
+                                        .font_size(13.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(0),
+                                    TextBlock::new()
+                                        .text("Game")
+                                        .font_size(12.0)
+                                        .foreground(Color { a: 255, r: 245, g: 148, b: 66 })
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(1),
+                                    Slider::new()
+                                        .minimum(-1.0)
+                                        .maximum(1.0)
+                                        .step_frequency(0.01)
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .value(f64::from(self.chat_mix.balance()))
+                                        .on_value_changed(ctx.callback(Msg::SetChatMix))
+                                        .grid_column(2),
+                                    TextBlock::new()
+                                        .text("Chat")
+                                        .font_size(12.0)
+                                        .foreground(Color { a: 255, r: 88, g: 166, b: 255 })
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(3),
+                                    TextBlock::new()
+                                        .text(format!("Game {game_pct}% · Chat {chat_pct}%"))
+                                        .font_size(12.0)
+                                        .foreground(self.muted_text())
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(4),
+                                ))
+                                .into(),
+                        )
+                        .grid_row(3),
+                    )),
             )
             .into()
     }
@@ -489,215 +931,402 @@ impl RustMixWinUi {
             .map(|(band, label)| {
                 let db = page.eq_gains_db[band];
                 StackPanel::new()
-                    .spacing(4.0)
+                    .spacing(6.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
                     .grid_column(i32::try_from(band).unwrap_or(0))
                     .children((
                         TextBlock::new()
                             .text(format!("{db:+.1} dB"))
-                            .font_size(11.0),
+                            .font_size(12.0)
+                            .horizontal_alignment(HorizontalAlignment::Center),
                         Slider::new()
                             .orientation(Orientation::Vertical)
                             .minimum(-12.0)
                             .maximum(12.0)
                             .step_frequency(0.5)
-                            .height(140.0)
+                            .height(128.0)
+                            .horizontal_alignment(HorizontalAlignment::Center)
                             .value(db)
                             .on_value_changed(ctx.callback(move |v| Msg::SetEqBand {
                                 id,
                                 band,
                                 db: v,
                             })),
-                        TextBlock::new().text(*label).font_size(11.0),
+                        TextBlock::new()
+                            .text(*label)
+                            .font_size(12.0)
+                            .foreground(self.muted_text())
+                            .horizontal_alignment(HorizontalAlignment::Center),
                     ))
                     .into()
             })
             .collect();
 
-        ScrollViewer::new()
-            .content(
-                Border::new().padding(24.0).content(
-                    StackPanel::new().spacing(12.0).children((
-                        TextBlock::new().text(title).font_size(28.0),
-                        Expander::new()
-                            .is_expanded(true)
-                            .header("Parametric EQ")
-                            .content(
-                                StackPanel::new().spacing(10.0).children((
-                                    StackPanel::new()
-                                        .orientation(Orientation::Horizontal)
-                                        .spacing(12.0)
-                                        .children((
-                                            ToggleSwitch::new()
-                                                .header("Enable EQ")
-                                                .is_on(page.eq_enabled)
-                                                .on_toggled(
-                                                    ctx.callback(move |v| Msg::ToggleEq(id, v)),
-                                                ),
-                                            Button::new()
-                                                .content("Reset EQ")
-                                                .on_click(ctx.message(Msg::ResetEq(id))),
-                                        )),
-                                    draw_eq_bars(&page.eq_gains_db, page.eq_enabled, accent),
-                                    Grid::new()
-                                        .columns([GridLength::Star(1.0); 5])
-                                        .children(eq_sliders),
+        let eq_card = self.settings_card(
+            StackPanel::new()
+                .spacing(12.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto])
+                        .column_spacing(12.0)
+                        .children((
+                            StackPanel::new()
+                                .spacing(2.0)
+                                .grid_column(0)
+                                .children((
+                                    TextBlock::new().text("Parametric EQ").font_size(16.0),
+                                    TextBlock::new()
+                                        .text("5-band live equalizer routed to this channel")
+                                        .font_size(12.0)
+                                        .foreground(self.muted_text()),
                                 )),
-                            ),
-                        Expander::new()
-                            .is_expanded(true)
-                            .header("Spatial audio")
-                            .content(
-                                StackPanel::new().spacing(10.0).children((StackPanel::new()
-                                    .orientation(Orientation::Horizontal)
-                                    .spacing(16.0)
-                                    .children((
-                                        draw_spatial_ring(
-                                            page.spatial_enabled,
-                                            page.spatial_distance,
-                                            accent,
-                                        ),
-                                        StackPanel::new().spacing(8.0).children((
-                                            ToggleSwitch::new()
-                                                .header("Enable spatial audio")
-                                                .is_on(page.spatial_enabled)
-                                                .on_toggled(
-                                                    ctx.callback(move |v| {
-                                                        Msg::ToggleSpatial(id, v)
-                                                    }),
-                                                ),
-                                            ToggleSwitch::new()
-                                                .header("Headphone mode")
-                                                .is_on(page.spatial_headphones)
-                                                .on_toggled(ctx.callback(move |v| {
-                                                    Msg::SetSpatialHeadphones(id, v)
-                                                })),
-                                            Slider::new()
-                                                .header("Performance ↔ Immersion")
-                                                .minimum(0.0)
-                                                .maximum(1.0)
-                                                .width(260.0)
-                                                .value(page.spatial_immersion)
-                                                .on_value_changed(ctx.callback(move |v| {
-                                                    Msg::SetSpatialImmersion(id, v)
-                                                })),
-                                            Slider::new()
-                                                .header(format!(
-                                                    "Distance: {:.0}",
-                                                    page.spatial_distance
-                                                ))
-                                                .minimum(0.0)
-                                                .maximum(100.0)
-                                                .width(260.0)
-                                                .value(page.spatial_distance)
-                                                .on_value_changed(ctx.callback(move |v| {
-                                                    Msg::SetSpatialDistance(id, v)
-                                                })),
-                                        )),
-                                    )),)),
-                            ),
-                        Expander::new()
-                            .is_expanded(true)
-                            .header("Volume boost")
-                            .content(
-                                Slider::new()
-                                    .header(format!("Gain: {:.1} dB", page.boost_db))
-                                    .minimum(0.0)
-                                    .maximum(12.0)
-                                    .value(page.boost_db)
-                                    .on_value_changed(
-                                        ctx.callback(move |v| Msg::SetBoostDb(id, v)),
-                                    ),
-                            ),
-                        Expander::new()
-                            .is_expanded(true)
-                            .header("Smart volume")
-                            .content(
-                                StackPanel::new().spacing(8.0).children((
+                            ToggleSwitch::new()
+                                .on_content("On")
+                                .off_content("Off")
+                                .is_on(page.eq_enabled)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_toggled(ctx.callback(move |v| Msg::ToggleEq(id, v)))
+                                .grid_column(1),
+                            Button::new()
+                                .content("Reset")
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_click(ctx.message(Msg::ResetEq(id)))
+                                .grid_column(2),
+                        )),
+                    Border::new()
+                        .background(self.subtle_surface())
+                        .corner_radius(6.0)
+                        .padding(12.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .content(draw_eq_bars(&page.eq_gains_db, page.eq_enabled, accent)),
+                    Grid::new()
+                        .columns([GridLength::Star(1.0); 5])
+                        .column_spacing(8.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .children(eq_sliders),
+                ))
+                .into(),
+        );
+
+        let spatial_card = self.settings_card(
+            StackPanel::new()
+                .spacing(12.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                        .children((
+                            StackPanel::new()
+                                .spacing(2.0)
+                                .grid_column(0)
+                                .children((
+                                    TextBlock::new().text("Spatial audio").font_size(16.0),
+                                    TextBlock::new()
+                                        .text("Tune directionality and perceived soundstage")
+                                        .font_size(12.0)
+                                        .foreground(self.muted_text()),
+                                )),
+                            ToggleSwitch::new()
+                                .on_content("On")
+                                .off_content("Off")
+                                .is_on(page.spatial_enabled)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_toggled(ctx.callback(move |v| Msg::ToggleSpatial(id, v)))
+                                .grid_column(1),
+                        )),
+                    Grid::new()
+                        .columns([GridLength::Auto, GridLength::Star(1.0)])
+                        .column_spacing(20.0)
+                        .children((
+                            Border::new()
+                                .background(self.subtle_surface())
+                                .corner_radius(8.0)
+                                .padding(12.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(0)
+                                .content(draw_spatial_ring(
+                                    page.spatial_enabled,
+                                    page.spatial_distance,
+                                    accent,
+                                )),
+                            StackPanel::new()
+                                .spacing(12.0)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(1)
+                                .children((
                                     ToggleSwitch::new()
-                                        .header("Smooth sudden peaks")
-                                        .is_on(page.smart_vol_enabled)
-                                        .on_toggled(
-                                            ctx.callback(move |v| Msg::ToggleSmartVol(id, v)),
-                                        ),
+                                        .header("Output mode")
+                                        .on_content("Headphones")
+                                        .off_content("Speakers")
+                                        .is_on(page.spatial_headphones)
+                                        .on_toggled(ctx.callback(move |v| {
+                                            Msg::SetSpatialHeadphones(id, v)
+                                        })),
                                     Slider::new()
-                                        .header(format!("Level: {:.2}", page.smart_vol_level))
+                                        .header("Performance ↔ Immersion")
                                         .minimum(0.0)
                                         .maximum(1.0)
-                                        .value(page.smart_vol_level)
-                                        .on_value_changed(
-                                            ctx.callback(move |v| Msg::SetSmartVolLevel(id, v)),
-                                        ),
+                                        .step_frequency(0.01)
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .value(page.spatial_immersion)
+                                        .on_value_changed(ctx.callback(move |v| {
+                                            Msg::SetSpatialImmersion(id, v)
+                                        })),
+                                    Slider::new()
+                                        .header(format!("Distance: {:.0}", page.spatial_distance))
+                                        .minimum(0.0)
+                                        .maximum(100.0)
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .value(page.spatial_distance)
+                                        .on_value_changed(ctx.callback(move |v| {
+                                            Msg::SetSpatialDistance(id, v)
+                                        })),
                                 )),
-                            ),
-                    )),
-                ),
+                        )),
+                ))
+                .into(),
+        );
+
+        let boost_card = self.settings_card(
+            StackPanel::new()
+                .spacing(10.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    TextBlock::new().text("Volume boost").font_size(16.0),
+                    TextBlock::new()
+                        .text("Extra clean gain above 0 dB for quiet sources")
+                        .font_size(12.0)
+                        .foreground(self.muted_text()),
+                    Slider::new()
+                        .header(format!("Gain: {:.1} dB", page.boost_db))
+                        .minimum(0.0)
+                        .maximum(12.0)
+                        .step_frequency(0.5)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .value(page.boost_db)
+                        .on_value_changed(ctx.callback(move |v| Msg::SetBoostDb(id, v))),
+                ))
+                .into(),
+        );
+
+        let smart_vol_card = self.settings_card(
+            StackPanel::new()
+                .spacing(10.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                        .children((
+                            StackPanel::new()
+                                .spacing(2.0)
+                                .grid_column(0)
+                                .children((
+                                    TextBlock::new().text("Smart volume").font_size(16.0),
+                                    TextBlock::new()
+                                        .text("Smooth sudden loudness spikes automatically")
+                                        .font_size(12.0)
+                                        .foreground(self.muted_text()),
+                                )),
+                            ToggleSwitch::new()
+                                .on_content("On")
+                                .off_content("Off")
+                                .is_on(page.smart_vol_enabled)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_toggled(ctx.callback(move |v| Msg::ToggleSmartVol(id, v)))
+                                .grid_column(1),
+                        )),
+                    Slider::new()
+                        .header(format!("Level: {:.2}", page.smart_vol_level))
+                        .minimum(0.0)
+                        .maximum(1.0)
+                        .step_frequency(0.01)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .value(page.smart_vol_level)
+                        .on_value_changed(ctx.callback(move |v| Msg::SetSmartVolLevel(id, v))),
+                ))
+                .into(),
+        );
+
+        ScrollViewer::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .content(
+                Border::new()
+                    .padding(24.0)
+                    .max_width(1160.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .content(
+                        StackPanel::new()
+                            .spacing(16.0)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .children((
+                                TextBlock::new().text(title).font_size(28.0),
+                                eq_card,
+                                Grid::new()
+                                    .columns([GridLength::Star(1.2), GridLength::Star(1.0)])
+                                    .column_spacing(16.0)
+                                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                                    .children((
+                                        spatial_card.grid_column(0),
+                                        StackPanel::new()
+                                            .spacing(16.0)
+                                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                                            .grid_column(1)
+                                            .children((boost_card, smart_vol_card)),
+                                    )),
+                            )),
+                    ),
             )
             .into()
     }
 
     fn build_mic_page(&self, ctx: &ViewContext<Self>) -> View {
         let mic = &self.config.mic_page;
+        let accent = self.accent_color();
+
+        let nc_card = self.settings_card(
+            StackPanel::new()
+                .spacing(12.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                        .children((
+                            StackPanel::new()
+                                .spacing(2.0)
+                                .grid_column(0)
+                                .children((
+                                    TextBlock::new()
+                                        .text("Voice noise cancellation")
+                                        .font_size(16.0),
+                                    TextBlock::new()
+                                        .text("Adaptive broadband suppression for the virtual microphone path")
+                                        .font_size(12.0)
+                                        .foreground(self.muted_text()),
+                                )),
+                            ToggleSwitch::new()
+                                .on_content("On")
+                                .off_content("Off")
+                                .is_on(mic.ai_nc_enabled)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_toggled(ctx.callback(Msg::ToggleAiNc))
+                                .grid_column(1),
+                        )),
+                    Border::new()
+                        .background(self.subtle_surface())
+                        .corner_radius(6.0)
+                        .padding(12.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .content(draw_mic_waveform(mic.ai_nc_enabled, mic.ai_nc_strength, accent)),
+                    Slider::new()
+                        .header(format!("Strength: {:.0}%", mic.ai_nc_strength * 100.0))
+                        .minimum(0.0)
+                        .maximum(1.0)
+                        .step_frequency(0.01)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .value(mic.ai_nc_strength)
+                        .on_value_changed(ctx.callback(Msg::SetAiNcStrength)),
+                ))
+                .into(),
+        );
+
+        let gate_card = self.settings_card(
+            StackPanel::new()
+                .spacing(10.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                        .children((
+                            StackPanel::new()
+                                .spacing(2.0)
+                                .grid_column(0)
+                                .children((
+                                    TextBlock::new().text("Noise gate").font_size(16.0),
+                                    TextBlock::new()
+                                        .text("Mute microphone below threshold between phrases")
+                                        .font_size(12.0)
+                                        .foreground(self.muted_text()),
+                                )),
+                            ToggleSwitch::new()
+                                .on_content("On")
+                                .off_content("Off")
+                                .is_on(mic.gate_enabled)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_toggled(ctx.callback(Msg::ToggleGate))
+                                .grid_column(1),
+                        )),
+                    Slider::new()
+                        .header(format!("Threshold: {:.0} dB", mic.gate_threshold_db))
+                        .minimum(-80.0)
+                        .maximum(-10.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .value(mic.gate_threshold_db)
+                        .on_value_changed(ctx.callback(Msg::SetGateThreshold)),
+                ))
+                .into(),
+        );
+
+        let comp_card = self.settings_card(
+            StackPanel::new()
+                .spacing(10.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                        .children((
+                            StackPanel::new()
+                                .spacing(2.0)
+                                .grid_column(0)
+                                .children((
+                                    TextBlock::new().text("Compressor").font_size(16.0),
+                                    TextBlock::new()
+                                        .text("Keep vocal loudness consistent during loud peaks")
+                                        .font_size(12.0)
+                                        .foreground(self.muted_text()),
+                                )),
+                            ToggleSwitch::new()
+                                .on_content("On")
+                                .off_content("Off")
+                                .is_on(mic.compressor_enabled)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_toggled(ctx.callback(Msg::ToggleCompressor))
+                                .grid_column(1),
+                        )),
+                    Slider::new()
+                        .header(format!("Level: {:.0}%", mic.compressor_level * 100.0))
+                        .minimum(0.0)
+                        .maximum(1.0)
+                        .step_frequency(0.01)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .value(mic.compressor_level)
+                        .on_value_changed(ctx.callback(Msg::SetCompressorLevel)),
+                ))
+                .into(),
+        );
+
         ScrollViewer::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
             .content(
-                Border::new().padding(24.0).content(
-                    StackPanel::new().spacing(12.0).children((
-                        TextBlock::new().text("Mic").font_size(28.0),
-                        Expander::new()
-                            .is_expanded(true)
-                            .header("Voice noise cancellation")
-                            .content(
-                                StackPanel::new().spacing(8.0).children((
-                                    ToggleSwitch::new()
-                                        .header("Enable voice noise cancellation")
-                                        .is_on(mic.ai_nc_enabled)
-                                        .on_toggled(ctx.callback(Msg::ToggleAiNc)),
-                                    Slider::new()
-                                        .header("Strength (Min to Max)")
-                                        .minimum(0.0)
-                                        .maximum(1.0)
-                                        .value(mic.ai_nc_strength)
-                                        .on_value_changed(ctx.callback(Msg::SetAiNcStrength)),
-                                )),
-                            ),
-                        Expander::new()
-                            .is_expanded(true)
-                            .header("Noise gate")
-                            .content(
-                                StackPanel::new().spacing(8.0).children((
-                                    ToggleSwitch::new()
-                                        .header("Enable noise gate")
-                                        .is_on(mic.gate_enabled)
-                                        .on_toggled(ctx.callback(Msg::ToggleGate)),
-                                    Slider::new()
-                                        .header(format!(
-                                            "Threshold: {:.0} dB",
-                                            mic.gate_threshold_db
-                                        ))
-                                        .minimum(-80.0)
-                                        .maximum(-10.0)
-                                        .value(mic.gate_threshold_db)
-                                        .on_value_changed(ctx.callback(Msg::SetGateThreshold)),
-                                )),
-                            ),
-                        Expander::new()
-                            .is_expanded(true)
-                            .header("Compressor")
-                            .content(
-                                StackPanel::new().spacing(8.0).children((
-                                    ToggleSwitch::new()
-                                        .header("Enable compressor")
-                                        .is_on(mic.compressor_enabled)
-                                        .on_toggled(ctx.callback(Msg::ToggleCompressor)),
-                                    Slider::new()
-                                        .header("Level")
-                                        .minimum(0.0)
-                                        .maximum(1.0)
-                                        .value(mic.compressor_level)
-                                        .on_value_changed(ctx.callback(Msg::SetCompressorLevel)),
-                                )),
-                            ),
-                    )),
-                ),
+                Border::new()
+                    .padding(24.0)
+                    .max_width(1160.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .content(
+                        StackPanel::new()
+                            .spacing(16.0)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .children((
+                                TextBlock::new().text("Mic").font_size(28.0),
+                                nc_card,
+                                Grid::new()
+                                    .columns([GridLength::Star(1.0), GridLength::Star(1.0)])
+                                    .column_spacing(16.0)
+                                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                                    .children((gate_card.grid_column(0), comp_card.grid_column(1))),
+                            )),
+                    ),
             )
             .into()
     }
@@ -720,33 +1349,69 @@ impl RustMixWinUi {
             })
             .collect();
 
-        Border::new()
-            .padding(24.0)
+        ScrollViewer::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
             .content(
-                StackPanel::new().spacing(16.0).children((
-                    TextBlock::new().text("Settings").font_size(28.0),
-                    Expander::new()
-                        .is_expanded(true)
-                        .header("Appearance")
-                        .content(
-                            ToggleSwitch::new()
-                                .header("Dark theme")
-                                .is_on(self.config.dark_mode)
-                                .on_toggled(ctx.callback(Msg::ToggleDarkMode)),
-                        ),
-                    Expander::new()
-                        .is_expanded(true)
-                        .header("Accent color")
-                        .content(
-                            StackPanel::new().spacing(12.0).children((
-                                draw_logo_mark(self.accent_color(), 44.0),
-                                StackPanel::new()
-                                    .orientation(Orientation::Horizontal)
-                                    .spacing(8.0)
-                                    .children(preset_buttons),
+                Border::new()
+                    .padding(24.0)
+                    .max_width(920.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .content(
+                        StackPanel::new()
+                            .spacing(16.0)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .children((
+                                TextBlock::new().text("Settings").font_size(28.0),
+                                self.settings_card(
+                                    Grid::new()
+                                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                                        .children((
+                                            StackPanel::new()
+                                                .spacing(2.0)
+                                                .grid_column(0)
+                                                .children((
+                                                    TextBlock::new()
+                                                        .text("Appearance")
+                                                        .font_size(16.0),
+                                                    TextBlock::new()
+                                                        .text("Switch between Windows dark and light Mica themes")
+                                                        .font_size(12.0)
+                                                        .foreground(self.muted_text()),
+                                                )),
+                                            ToggleSwitch::new()
+                                                .on_content("Dark")
+                                                .off_content("Light")
+                                                .is_on(self.config.dark_mode)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .on_toggled(ctx.callback(Msg::ToggleDarkMode))
+                                                .grid_column(1),
+                                        ))
+                                        .into(),
+                                ),
+                                self.settings_card(
+                                    StackPanel::new()
+                                        .spacing(12.0)
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .children((
+                                            TextBlock::new().text("Accent color").font_size(16.0),
+                                            StackPanel::new()
+                                                .orientation(Orientation::Horizontal)
+                                                .spacing(16.0)
+                                                .children((
+                                                    draw_logo_mark(self.accent_color(), 44.0),
+                                                    StackPanel::new()
+                                                        .orientation(Orientation::Horizontal)
+                                                        .spacing(8.0)
+                                                        .vertical_alignment(
+                                                            VerticalAlignment::Center,
+                                                        )
+                                                        .children(preset_buttons),
+                                                )),
+                                        ))
+                                        .into(),
+                                ),
                             )),
-                        ),
-                )),
+                    ),
             )
             .into()
     }
@@ -766,12 +1431,36 @@ impl Component for RustMixWinUi {
         };
         let config = WinUiConfig::load();
 
+        let (virtual_host, dsp, virtual_status) = if let Some(ref thread) = audio {
+            let render = thread.list_devices().unwrap_or_default();
+            let capture = thread.list_capture_devices().unwrap_or_default();
+            match start_virtual_host(&render, &capture) {
+                Ok((host, controls)) => {
+                    let count = host.attached_ports().len();
+                    let msg = format!("Virtual devices: {count}/5 attached");
+                    log_line(&msg);
+                    (Some(host), Some(controls), msg)
+                }
+                Err(err) => {
+                    let msg = format!("Virtual host unavailable: {err}");
+                    log_line(&msg);
+                    (None, None, msg)
+                }
+            }
+        } else {
+            (None, None, "Virtual host waiting for WASAPI".to_string())
+        };
+
         let mut app = Self {
             audio,
+            virtual_host,
+            dsp,
+            virtual_status,
             status: status_text,
             channels,
             states,
             devices: Vec::new(),
+            capture_devices: Vec::new(),
             selected_device_idx: HashMap::new(),
             sessions: Vec::new(),
             assignments: HashMap::new(),
@@ -781,6 +1470,7 @@ impl Component for RustMixWinUi {
             page: Page::Mixer,
             config,
         };
+        app.sync_all_dsp();
         app.refresh_audio();
         app
     }
@@ -838,6 +1528,9 @@ impl Component for RustMixWinUi {
                 {
                     self.chat_mix = ChatMix::new(value as f32);
                 }
+                if let Some(host) = self.virtual_host.as_ref() {
+                    host.controls().set_chatmix_balance(self.chat_mix.balance());
+                }
                 self.apply_channel_audio(ChannelId::Game);
                 self.apply_channel_audio(ChannelId::Chat);
             }
@@ -851,13 +1544,28 @@ impl Component for RustMixWinUi {
             }
             Msg::SelectDevice { id, index } => {
                 self.selected_device_idx.insert(id, index);
-                if let Some(dev) = self.devices.get(index) {
+                let list = if id == ChannelId::Mic {
+                    &self.capture_devices
+                } else {
+                    &self.devices
+                };
+                if let Some(dev) = list.get(index) {
+                    if !is_virtual_device(&dev.name)
+                        && let Some(dsp) = self.dsp.as_ref()
+                    {
+                        if id == ChannelId::Mic {
+                            dsp.set_physical_mic(dev.id.clone(), dev.name.clone());
+                        } else {
+                            dsp.set_physical_output(dev.id.clone(), dev.name.clone());
+                        }
+                    }
                     self.config.selected_devices.insert(id, dev.id.clone());
                     save_config = true;
                 }
             }
             Msg::ToggleEq(id, on) => {
                 self.config.playback_pages.entry(id).or_default().eq_enabled = on;
+                self.sync_channel_dsp(id);
                 save_config = true;
             }
             Msg::SetEqBand { id, band, db } => {
@@ -867,6 +1575,7 @@ impl Component for RustMixWinUi {
                         .entry(id)
                         .or_default()
                         .eq_gains_db[band] = db.clamp(-12.0, 12.0);
+                    self.sync_channel_dsp(id);
                     save_config = true;
                 }
             }
@@ -876,6 +1585,7 @@ impl Component for RustMixWinUi {
                     .entry(id)
                     .or_default()
                     .eq_gains_db = [0.0; 5];
+                self.sync_channel_dsp(id);
                 save_config = true;
             }
             Msg::ToggleSpatial(id, on) => {
@@ -884,6 +1594,7 @@ impl Component for RustMixWinUi {
                     .entry(id)
                     .or_default()
                     .spatial_enabled = on;
+                self.sync_channel_dsp(id);
                 save_config = true;
             }
             Msg::SetSpatialHeadphones(id, on) => {
@@ -892,6 +1603,7 @@ impl Component for RustMixWinUi {
                     .entry(id)
                     .or_default()
                     .spatial_headphones = on;
+                self.sync_channel_dsp(id);
                 save_config = true;
             }
             Msg::SetSpatialImmersion(id, val) => {
@@ -900,6 +1612,7 @@ impl Component for RustMixWinUi {
                     .entry(id)
                     .or_default()
                     .spatial_immersion = val;
+                self.sync_channel_dsp(id);
                 save_config = true;
             }
             Msg::SetSpatialDistance(id, val) => {
@@ -908,10 +1621,12 @@ impl Component for RustMixWinUi {
                     .entry(id)
                     .or_default()
                     .spatial_distance = val;
+                self.sync_channel_dsp(id);
                 save_config = true;
             }
             Msg::SetBoostDb(id, val) => {
                 self.config.playback_pages.entry(id).or_default().boost_db = val;
+                self.sync_channel_dsp(id);
                 save_config = true;
             }
             Msg::ToggleSmartVol(id, on) => {
@@ -920,6 +1635,7 @@ impl Component for RustMixWinUi {
                     .entry(id)
                     .or_default()
                     .smart_vol_enabled = on;
+                self.sync_channel_dsp(id);
                 save_config = true;
             }
             Msg::SetSmartVolLevel(id, val) => {
@@ -928,30 +1644,37 @@ impl Component for RustMixWinUi {
                     .entry(id)
                     .or_default()
                     .smart_vol_level = val;
+                self.sync_channel_dsp(id);
                 save_config = true;
             }
             Msg::ToggleAiNc(on) => {
                 self.config.mic_page.ai_nc_enabled = on;
+                self.sync_mic_dsp();
                 save_config = true;
             }
             Msg::SetAiNcStrength(val) => {
                 self.config.mic_page.ai_nc_strength = val;
+                self.sync_mic_dsp();
                 save_config = true;
             }
             Msg::ToggleGate(on) => {
                 self.config.mic_page.gate_enabled = on;
+                self.sync_mic_dsp();
                 save_config = true;
             }
             Msg::SetGateThreshold(val) => {
                 self.config.mic_page.gate_threshold_db = val;
+                self.sync_mic_dsp();
                 save_config = true;
             }
             Msg::ToggleCompressor(on) => {
                 self.config.mic_page.compressor_enabled = on;
+                self.sync_mic_dsp();
                 save_config = true;
             }
             Msg::SetCompressorLevel(val) => {
                 self.config.mic_page.compressor_level = val;
+                self.sync_mic_dsp();
                 save_config = true;
             }
         }
@@ -1091,61 +1814,158 @@ fn draw_logo_mark(accent: Color, size: f64) -> View {
         .into()
 }
 
-/// Visual 5-band EQ response bars on a `WinUI` 3 `Canvas`.
+/// Large 5-band parametric EQ response graph on a `WinUI` 3 `Canvas`.
 fn draw_eq_bars(gains: &[f64; 5], enabled: bool, accent: Color) -> View {
-    let w = 420.0_f64;
-    let h = 64.0_f64;
+    let w = 780.0_f64;
+    let h = 168.0_f64;
     let mid_y = h * 0.5;
+    let grid_line = Color {
+        a: 38,
+        r: 160,
+        g: 166,
+        b: 180,
+    };
+    let zero_line = Color {
+        a: 95,
+        r: 180,
+        g: 186,
+        b: 200,
+    };
     let color = if enabled {
         accent
     } else {
         Color {
-            a: 110,
+            a: 115,
             r: 140,
-            g: 140,
-            b: 150,
+            g: 144,
+            b: 155,
         }
     };
-    let mut children: Vec<View> = vec![
-        Rectangle::new()
-            .width(w)
-            .height(1.0)
-            .fill(Color {
-                a: 80,
-                r: 140,
-                g: 140,
-                b: 150,
-            })
-            .canvas_left(0.0)
-            .canvas_top(mid_y)
-            .into(),
-    ];
+    let mut children: Vec<View> = Vec::new();
+    for frac in [0.1, 0.3, 0.5, 0.7, 0.9] {
+        let y = h * frac;
+        let is_zero = (frac - 0.5_f64).abs() < 0.01;
+        children.push(
+            Rectangle::new()
+                .width(w)
+                .height(if is_zero { 1.5 } else { 1.0 })
+                .fill(if is_zero { zero_line } else { grid_line })
+                .canvas_left(0.0)
+                .canvas_top(y)
+                .into(),
+        );
+    }
 
     for (i, &db) in gains.iter().enumerate() {
         #[allow(clippy::cast_precision_loss)]
         let cx = (i as f64 + 0.5) * (w / 5.0);
         let norm = (db / 12.0).clamp(-1.0, 1.0);
-        let bar_h = (norm.abs() * (h * 0.44)).max(3.0);
-        let top = if norm >= 0.0 { mid_y - bar_h } else { mid_y };
+        let node_y = norm.mul_add(-(h * 0.40), mid_y);
+        let bar_h = (mid_y - node_y).abs().max(2.0);
+        let top = node_y.min(mid_y);
         children.push(
             Rectangle::new()
-                .width(18.0)
+                .width(2.0)
+                .height(h * 0.80)
+                .fill(grid_line)
+                .canvas_left(cx - 1.0)
+                .canvas_top(h * 0.10)
+                .into(),
+        );
+        children.push(
+            Rectangle::new()
+                .width(26.0)
                 .height(bar_h)
-                .radius_x(3.0)
-                .radius_y(3.0)
-                .fill(color)
-                .canvas_left(cx - 9.0)
+                .radius_x(4.0)
+                .radius_y(4.0)
+                .fill(Color {
+                    a: if enabled { 170 } else { 70 },
+                    r: color.r,
+                    g: color.g,
+                    b: color.b,
+                })
+                .canvas_left(cx - 13.0)
                 .canvas_top(top)
+                .into(),
+        );
+        children.push(
+            Ellipse::new()
+                .width(14.0)
+                .height(14.0)
+                .fill(Color {
+                    a: 255,
+                    r: 245,
+                    g: 247,
+                    b: 250,
+                })
+                .stroke(color)
+                .stroke_thickness(2.5)
+                .canvas_left(cx - 7.0)
+                .canvas_top(node_y - 7.0)
                 .into(),
         );
     }
 
-    Canvas::new().width(w).height(h).children(children).into()
+    Canvas::new()
+        .width(w)
+        .height(h)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .children(children)
+        .into()
+}
+
+/// Decorative voice waveform preview tinted by accent on the Mic page.
+fn draw_mic_waveform(enabled: bool, strength: f64, accent: Color) -> View {
+    let w = 780.0_f64;
+    let h = 68.0_f64;
+    let mid_y = h * 0.5;
+    let bars = 48_usize;
+    let color = if enabled {
+        accent
+    } else {
+        Color {
+            a: 95,
+            r: 140,
+            g: 144,
+            b: 155,
+        }
+    };
+    let mut children: Vec<View> = Vec::with_capacity(bars);
+    let step = w / bars as f64;
+    for i in 0..bars {
+        #[allow(clippy::cast_precision_loss)]
+        let t = i as f64 / bars as f64;
+        let env = (t * std::f64::consts::PI).sin();
+        let wave = (t * 22.0).sin().abs().mul_add(0.65, 0.35);
+        let gain = if enabled {
+            strength.mul_add(0.6, 0.4)
+        } else {
+            0.35
+        };
+        let bar_h = (env * wave * gain * h * 0.85).max(4.0);
+        children.push(
+            Rectangle::new()
+                .width((step * 0.55).max(3.0))
+                .height(bar_h)
+                .radius_x(2.0)
+                .radius_y(2.0)
+                .fill(color)
+                .canvas_left((i as f64).mul_add(step, step * 0.22))
+                .canvas_top(bar_h.mul_add(-0.5, mid_y))
+                .into(),
+        );
+    }
+    Canvas::new()
+        .width(w)
+        .height(h)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .children(children)
+        .into()
 }
 
 /// Radial 7-node Spatial Audio speaker ring drawn with `WinUI` 3 `Ellipse` shapes.
 fn draw_spatial_ring(enabled: bool, distance: f64, accent: Color) -> View {
-    let size = 120.0_f64;
+    let size = 148.0_f64;
     let cx = size * 0.5;
     let cy = size * 0.5;
     let ring_r = (size * 0.42) * (distance / 100.0).clamp(0.4, 1.0);
@@ -1199,6 +2019,41 @@ fn draw_spatial_ring(enabled: bool, distance: f64, accent: Color) -> View {
         .height(size)
         .children(children)
         .into()
+}
+
+const fn to_virtual_channel(id: ChannelId) -> Option<RustMixChannel> {
+    match id {
+        ChannelId::Master => None,
+        ChannelId::Game => Some(RustMixChannel::Game),
+        ChannelId::Chat => Some(RustMixChannel::Chat),
+        ChannelId::Media => Some(RustMixChannel::Media),
+        ChannelId::Aux => Some(RustMixChannel::Aux),
+        ChannelId::Mic => Some(RustMixChannel::Mic),
+    }
+}
+
+const fn channel_dsp_index(id: ChannelId) -> Option<usize> {
+    match id {
+        ChannelId::Game => Some(0),
+        ChannelId::Chat => Some(1),
+        ChannelId::Media => Some(2),
+        ChannelId::Aux => Some(3),
+        ChannelId::Master | ChannelId::Mic => None,
+    }
+}
+
+fn select_preferred_physical_mic_index(devices: &[AudioDevice]) -> Option<usize> {
+    let is_virtual = |name: &str| is_virtual_device(name);
+    devices
+        .iter()
+        .position(|d| d.is_default && !is_virtual(&d.name))
+        .or_else(|| {
+            devices
+                .iter()
+                .position(|d| !is_virtual(&d.name) && !d.name.contains("Camo") && !d.name.contains("Iriun"))
+        })
+        .or_else(|| devices.iter().position(|d| !is_virtual(&d.name)))
+        .or_else(|| devices.iter().position(|d| d.is_default))
 }
 
 fn select_preferred_physical_index(devices: &[AudioDevice]) -> Option<usize> {
