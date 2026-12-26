@@ -27,6 +27,10 @@ const SP_XL: f32 = 16.0;
 const DEFAULT_PRESET: &str = "Flat";
 const BANNER_BADGE_RED: egui::Color32 = egui::Color32::from_rgb(236, 83, 86);
 const BANNER_BG: egui::Color32 = egui::Color32::from_rgb(35, 39, 46);
+/// Keep emitting sessions visible briefly across speech pauses / quiet passages.
+const SESSION_HOLD_SECS: f64 = 2.5;
+/// Automatic background session poll interval so apps appear live when they start playing.
+const SESSION_POLL_SECS: f64 = 0.35;
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
@@ -84,6 +88,8 @@ struct RustMixApp {
     assignments: HashMap<String, ChannelId>,
     devices: Vec<AudioDevice>,
     sessions: Vec<AudioSession>,
+    session_last_seen: HashMap<String, f64>,
+    last_session_poll: f64,
     chat_mix: ChatMix,
     config: UiConfig,
     active_page: AppPage,
@@ -116,6 +122,8 @@ impl RustMixApp {
             assignments: HashMap::new(),
             devices: Vec::new(),
             sessions: Vec::new(),
+            session_last_seen: HashMap::new(),
+            last_session_poll: -SESSION_POLL_SECS,
             chat_mix: ChatMix::default(),
             config,
             active_page: AppPage::Mixer,
@@ -197,6 +205,71 @@ impl RustMixApp {
                 self.last_error = Some(format!("Session scan failed: {err}"));
             }
         }
+
+        newly_assigned.sort_by_key(|id| *id as u8);
+        newly_assigned.dedup();
+        for ch_id in newly_assigned {
+            self.apply_channel_audio(ch_id);
+        }
+    }
+
+    fn poll_live_sessions(&mut self, now: f64) {
+        if now - self.last_session_poll < SESSION_POLL_SECS {
+            return;
+        }
+        self.last_session_poll = now;
+
+        let Some(audio) = self.audio.as_ref() else {
+            return;
+        };
+
+        let Ok(emitting) = audio.list_sessions() else {
+            return;
+        };
+
+        let mut newly_assigned: Vec<ChannelId> = Vec::new();
+        for session in emitting {
+            if is_hidden_session(&session) {
+                continue;
+            }
+            self.session_last_seen.insert(session.id.clone(), now);
+            if !self.assignments.contains_key(&session.id) {
+                let key = friendly_session_name(&session).to_lowercase();
+                let ch = self
+                    .config
+                    .assignments
+                    .get(&key)
+                    .copied()
+                    .filter(|c| c.kind() == ChannelKind::Playback)
+                    .unwrap_or_else(|| classify_session(&session));
+                self.assignments.insert(session.id.clone(), ch);
+                newly_assigned.push(ch);
+            }
+            if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
+                *existing = session;
+            } else {
+                self.sessions.push(session);
+            }
+        }
+
+        // Expire sessions only after SESSION_HOLD_SECS without a peak above threshold.
+        self.sessions.retain(|s| {
+            self.session_last_seen
+                .get(&s.id)
+                .is_some_and(|&seen_at| now - seen_at <= SESSION_HOLD_SECS)
+        });
+        self.session_last_seen
+            .retain(|_, seen_at| now - *seen_at <= SESSION_HOLD_SECS);
+        let active_ids: std::collections::HashSet<&str> =
+            self.sessions.iter().map(|s| s.id.as_str()).collect();
+        self.assignments
+            .retain(|id, _| active_ids.contains(id.as_str()));
+
+        let count = group_count(&self.sessions);
+        self.audio_status = format!(
+            "WASAPI live · {count} app{}",
+            if count == 1 { "" } else { "s" }
+        );
 
         newly_assigned.sort_by_key(|id| *id as u8);
         newly_assigned.dedup();
@@ -858,7 +931,9 @@ impl RustMixApp {
 
 impl eframe::App for RustMixApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = ctx.input(|i| i.time);
         self.poll_events();
+        self.poll_live_sessions(now);
         self.draw_top_bar(ctx);
         self.draw_default_device_banner(ctx);
         match self.active_page {
