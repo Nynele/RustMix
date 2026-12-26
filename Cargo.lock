@@ -6508,6 +6508,7 @@ dependencies = [
  "rustmix-core",
  "rustmix-dsp",
  "rustmix-updater",
+ "rustmix-virtual",
  "serde",
  "serde_json",
  "tracing",

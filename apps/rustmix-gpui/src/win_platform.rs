@@ -106,11 +106,12 @@ mod win_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetIconInfo,
-        HICON, ICONINFO, IDC_ARROW, LoadCursorW, MF_STRING, MSG, PM_REMOVE, PeekMessageW,
-        PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP,
-        WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+        GetIconInfo, HICON, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, LoadCursorW, MF_STRING, MSG,
+        PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+        SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+        TranslateMessage, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{PCWSTR, w};
 
@@ -449,6 +450,33 @@ mod win_impl {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
+    pub fn set_main_window_icon(accent_rgb: [u8; 3]) {
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(None, w!("RustMix"))
+                && !hwnd.is_invalid()
+            {
+                let rgba_sm = render_logo_rgba(16, accent_rgb);
+                let rgba_lg = render_logo_rgba(32, accent_rgb);
+                if let Some(icon_sm) = create_hicon_from_rgba(16, &rgba_sm) {
+                    SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_SMALL as usize)),
+                        Some(LPARAM(icon_sm.0 as isize)),
+                    );
+                }
+                if let Some(icon_lg) = create_hicon_from_rgba(32, &rgba_lg) {
+                    SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_BIG as usize)),
+                        Some(LPARAM(icon_lg.0 as isize)),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn spawn_tray(initial_accent: [u8; 3]) -> TrayHandle {
         let (ev_tx, ev_rx): (Sender<TrayEvent>, Receiver<TrayEvent>) = mpsc::channel();
         let (cmd_tx, cmd_rx): (Sender<TrayCommand>, Receiver<TrayCommand>) = mpsc::channel();
@@ -587,6 +615,8 @@ mod win_impl {
         None
     }
 
+    pub const fn set_main_window_icon(_accent_rgb: [u8; 3]) {}
+
     pub fn spawn_tray(_initial_accent: [u8; 3]) -> TrayHandle {
         let (_ev_tx, events): (mpsc::Sender<TrayEvent>, mpsc::Receiver<TrayEvent>) =
             mpsc::channel();
@@ -598,5 +628,5 @@ mod win_impl {
 
 pub use win_impl::{
     acquire_single_instance, extract_exe_icon_png, read_system_accent_rgb, read_system_dark_mode,
-    set_autostart_enabled, spawn_tray,
+    set_autostart_enabled, set_main_window_icon, spawn_tray,
 };

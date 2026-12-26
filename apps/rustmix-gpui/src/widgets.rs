@@ -1,6 +1,6 @@
 use gpui_kit::{
-    Bounds, Div, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels,
-    Point, Styled as _, canvas, div, point, px, relative, size,
+    Bounds, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder,
+    Pixels, Point, Styled as _, canvas, div, point, px, relative, size, svg,
 };
 
 use crate::config::EqBandConfig;
@@ -8,6 +8,81 @@ use crate::eq_graph::{
     EQ_MAX_DB, EQ_MIN_DB, db_to_norm_y, eval_eq_response_db, format_db, format_freq, freq_to_norm,
 };
 use crate::theme::{CARD_RADIUS, CONTROL_RADIUS, Palette, with_alpha};
+
+/// Renders a crisp Lucide SVG icon bundled with `gpui-kit-assets`.
+pub fn lucide_icon(path: &'static str, size_px: f32, color: Hsla) -> impl IntoElement {
+    svg()
+        .path(path)
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .text_color(color)
+}
+
+/// Visual horizontal slider track (0.0..=1.0) painted with the single active accent.
+#[allow(dead_code)]
+pub fn h_slider_track(value_norm: f32, enabled: bool, palette: Palette) -> impl IntoElement {
+    let clamped = value_norm.clamp(0.0, 1.0);
+    let fill_color = if enabled {
+        palette.accent
+    } else {
+        with_alpha(palette.text_muted, 0.40)
+    };
+    let knob_bg = if enabled {
+        gpui_kit::white()
+    } else {
+        palette.control_bg
+    };
+
+    canvas(
+        |bounds, _, _| bounds,
+        move |bounds: Bounds<Pixels>, _, window, _cx| {
+            let track_h = 5.0_f32;
+            let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+            let ox = f32::from(bounds.origin.x);
+            let w = f32::from(bounds.size.width).max(1.0);
+            window.paint_quad(
+                gpui_kit::fill(
+                    Bounds {
+                        origin: point(px(ox), px(cy - track_h * 0.5)),
+                        size: size(px(w), px(track_h)),
+                    },
+                    palette.meter_track,
+                )
+                .corner_radii(px(track_h * 0.5)),
+            );
+            let fill_w = w * clamped;
+            if fill_w > 1.0 {
+                window.paint_quad(
+                    gpui_kit::fill(
+                        Bounds {
+                            origin: point(px(ox), px(cy - track_h * 0.5)),
+                            size: size(px(fill_w), px(track_h)),
+                        },
+                        fill_color,
+                    )
+                    .corner_radii(px(track_h * 0.5)),
+                );
+            }
+            let r = 7.0_f32;
+            let kx = (ox + fill_w).clamp(ox + r, ox + w - r);
+            window.paint_quad(
+                gpui_kit::fill(
+                    Bounds {
+                        origin: point(px(kx - r), px(cy - r)),
+                        size: size(px(r * 2.0), px(r * 2.0)),
+                    },
+                    knob_bg,
+                )
+                .corner_radii(px(r))
+                .border_widths(px(2.0))
+                .border_color(fill_color),
+            );
+        },
+    )
+    .w_full()
+    .h(px(20.0))
+}
 
 /// Reusable Fluent-style card container with consistent corner radius and border.
 pub fn card(palette: Palette) -> Div {

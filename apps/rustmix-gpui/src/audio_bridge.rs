@@ -2,11 +2,15 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use rustmix_audio::{
-    AudioBackend, AudioDevice, AudioSession, DefaultEndpointStatus, GroupedAppSession, SessionPeak,
-    WasapiThread, clean_display_name, group_sessions_by_app, is_system_session,
-    is_virtual_device_name, map_session_peaks_to_channels, should_show_session,
+    AudioBackend, AudioCaptureStream, AudioDevice, AudioRenderStream, AudioSession,
+    DefaultEndpointStatus, GroupedAppSession, SessionPeak, WasapiThread, clean_display_name,
+    group_sessions_by_app, is_system_session, is_virtual_device_name,
+    map_session_peaks_to_channels, should_show_session,
 };
 use rustmix_core::ChannelId;
+use rustmix_virtual::{HostConfig, PcmSink, PcmSource, RustMixChannel, VirtualAudioHost};
+
+use crate::config::normalize_app_key;
 
 /// Startup linear gain ramp duration so saved volumes never blast on cold start.
 pub const STARTUP_RAMP_MS: u64 = 280;
@@ -142,13 +146,13 @@ impl LiveAudioState {
     ) -> Vec<GroupedAppSession> {
         let mut grouped = group_sessions_by_app(&self.sessions);
         for app in &mut grouped {
+            let norm_name = normalize_app_key(&app.display_name);
+            let norm_path = normalize_app_key(&app.app_path);
             let assigned = assignments
-                .get(&app.app_key)
+                .get(&norm_name)
+                .or_else(|| assignments.get(&norm_path))
+                .or_else(|| assignments.get(&app.app_key))
                 .copied()
-                .or_else(|| {
-                    let short = app.display_name.trim().to_ascii_lowercase();
-                    assignments.get(&short).copied()
-                })
                 .unwrap_or_else(|| classify_app(&app.display_name, &app.app_path));
             app.channel = Some(assigned);
         }
@@ -166,16 +170,13 @@ impl LiveAudioState {
     ) -> [f32; 6] {
         let mut eff_assignments = HashMap::new();
         for p in &self.peaks {
-            if let Some(&ch) = assignments.get(&p.app_key) {
-                eff_assignments.insert(p.app_key.clone(), ch);
-            } else {
-                let short = clean_display_name(&p.app_key).to_ascii_lowercase();
-                if let Some(&ch) = assignments.get(&short) {
-                    eff_assignments.insert(p.app_key.clone(), ch);
-                } else {
-                    eff_assignments.insert(p.app_key.clone(), classify_app(&p.app_key, ""));
-                }
-            }
+            let norm = normalize_app_key(&p.app_key);
+            let ch = assignments
+                .get(&norm)
+                .or_else(|| assignments.get(&p.app_key))
+                .copied()
+                .unwrap_or_else(|| classify_app(&p.app_key, ""));
+            eff_assignments.insert(p.app_key.clone(), ch);
         }
         let sub = map_session_peaks_to_channels(&self.peaks, &eff_assignments);
         let master_muted = mutes.get(&ChannelId::Master).copied().unwrap_or(false);
@@ -256,14 +257,87 @@ pub fn classify_app(display_name: &str, app_path: &str) -> ChannelId {
     }
 }
 
-/// Returns a compact friendly name for a Windows audio endpoint.
+/// Returns a compact friendly name for a Windows audio endpoint, matching `WinUI`'s naming:
+/// `"Headphones (Nothing Headphone (a))"` -> `"Nothing Headphone (a)"`.
 pub fn compact_device_name(name: &str) -> String {
     let trimmed = name.trim();
-    if let Some((head, _)) = trimmed.split_once(" (") {
-        head.trim().to_owned()
-    } else {
-        trimmed.to_owned()
+    if let Some((prefix, rest)) = trimmed.split_once(" (") {
+        let p = prefix.trim();
+        let inside = rest.strip_suffix(')').unwrap_or(rest).trim();
+        if matches!(
+            p.to_ascii_lowercase().as_str(),
+            "speakers" | "headphones" | "headset" | "microphone"
+        ) && !inside.is_empty()
+        {
+            return inside.to_owned();
+        }
+        if !p.is_empty() {
+            return p.to_owned();
+        }
     }
+    trimmed.to_owned()
+}
+
+struct AudioRenderSink(AudioRenderStream);
+
+impl PcmSink for AudioRenderSink {
+    fn push_samples(&mut self, samples: &[f32]) -> Result<(), String> {
+        self.0.push_samples(samples).map_err(|e| e.to_string())
+    }
+}
+
+struct AudioCaptureSource(AudioCaptureStream);
+
+impl PcmSource for AudioCaptureSource {
+    fn drain_samples(&mut self, out: &mut Vec<f32>) -> Result<(), String> {
+        self.0.drain_samples(out);
+        Ok(())
+    }
+}
+
+/// Starts the loopback USB/IP virtual audio host and attaches the 5 `RustMix` virtual devices
+/// (`Game`, `Chat`, `Media`, `Aux`, `Mic`), applying saved gains BEFORE rendering begins.
+pub fn start_virtual_host(
+    volumes: &HashMap<ChannelId, f32>,
+    mutes: &HashMap<ChannelId, bool>,
+    chat_mix: f32,
+    preferred_output_id: Option<&str>,
+    preferred_mic_id: Option<&str>,
+) -> Result<VirtualAudioHost, String> {
+    let sink = AudioRenderStream::open_physical(preferred_output_id)
+        .ok()
+        .map(|s| Box::new(AudioRenderSink(s)) as Box<dyn PcmSink>);
+    let source = AudioCaptureStream::open(preferred_mic_id)
+        .ok()
+        .map(|s| Box::new(AudioCaptureSource(s)) as Box<dyn PcmSource>);
+
+    let host = VirtualAudioHost::start(HostConfig::default(), sink, source, None, None)
+        .map_err(|e| e.to_string())?;
+    sync_virtual_host_gains(&host, volumes, mutes, chat_mix);
+    Ok(host)
+}
+
+/// Pushes current mixer volumes, mutes, and `ChatMix` balance to the live virtual bridge.
+pub fn sync_virtual_host_gains(
+    host: &VirtualAudioHost,
+    volumes: &HashMap<ChannelId, f32>,
+    mutes: &HashMap<ChannelId, bool>,
+    chat_mix: f32,
+) {
+    let ctrl = host.controls();
+    ctrl.set_master_gain(volumes.get(&ChannelId::Master).copied().unwrap_or(1.0));
+    ctrl.set_master_mute(mutes.get(&ChannelId::Master).copied().unwrap_or(false));
+    for (id, vch) in [
+        (ChannelId::Game, RustMixChannel::Game),
+        (ChannelId::Chat, RustMixChannel::Chat),
+        (ChannelId::Media, RustMixChannel::Media),
+        (ChannelId::Aux, RustMixChannel::Aux),
+        (ChannelId::Mic, RustMixChannel::Mic),
+    ] {
+        ctrl.set_channel_gain(vch, volumes.get(&id).copied().unwrap_or(1.0));
+        ctrl.set_channel_mute(vch, mutes.get(&id).copied().unwrap_or(false));
+    }
+    ctrl.set_chatmix_balance(chat_mix);
 }
 
 /// Returns physical (non-virtual) playback devices suitable for channel output dropdowns.

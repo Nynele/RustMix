@@ -10,6 +10,7 @@ description = "Native Windows GPUI + GPUI Kit frontend for RustMix."
 rustmix-core.workspace = true
 rustmix-audio.workspace = true
 rustmix-dsp.workspace = true
+rustmix-virtual.workspace = true
 rustmix-updater = { path = "../../crates/rustmix-updater" }
 gpui-kit = "1.1.0"
 serde.workspace = true

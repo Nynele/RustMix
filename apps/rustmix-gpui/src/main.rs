@@ -52,11 +52,11 @@ use rustmix_updater::{AvailableUpdate, UpdateChannel};
 
 use crate::audio_bridge::{
     LiveAudioState, MeterState, apply_channel_to_sessions, compact_device_name, physical_devices,
-    spawn_wasapi,
+    spawn_wasapi, start_virtual_host, sync_virtual_host_gains,
 };
 use crate::config::{
     ACCENT_PRESETS, ChannelPageConfig, GpuiConfig, MAX_VOLUME, MaterialKind, PresetItem,
-    SpatialTarget, ThemeMode, format_hex, parse_hex_color,
+    SpatialTarget, ThemeMode, format_hex, normalize_app_key, parse_hex_color,
 };
 use crate::eq_graph::{
     EQ_MAX_DB, EQ_MIN_DB, db_to_norm_y, format_db, format_freq, freq_to_norm, norm_to_freq,
@@ -67,11 +67,12 @@ use crate::theme::{
     CONTROL_RADIUS, NAV_WIDTH, PAGE_PAD_X, PAGE_PAD_Y, PCT_FIELD_WIDTH, Palette, resolve_is_dark,
     with_alpha,
 };
-use crate::widgets::{card, eq_curve_graph, pill_button, spatial_ring, toggle_switch};
+use crate::widgets::{card, eq_curve_graph, lucide_icon, pill_button, spatial_ring, toggle_switch};
 use crate::win_platform::{
     AppIconCache, TrayEvent, TrayHandle, acquire_single_instance, read_system_accent_rgb,
-    read_system_dark_mode, set_autostart_enabled, spawn_tray,
+    read_system_dark_mode, set_autostart_enabled, set_main_window_icon, spawn_tray,
 };
+use rustmix_virtual::VirtualAudioHost;
 
 const ALL_CHANNELS: [ChannelId; 6] = [
     ChannelId::Master,
@@ -140,6 +141,7 @@ enum UpdateStatus {
 struct SharedAppState {
     config: GpuiConfig,
     audio: Option<WasapiThread>,
+    virtual_host: Option<VirtualAudioHost>,
     live: LiveAudioState,
     meters: [MeterState; 6],
     last_frame: Instant,
@@ -252,6 +254,14 @@ impl SharedAppState {
         };
         self.config.volumes.insert(id, clamped);
         self.config.save();
+        if let Some(host) = self.virtual_host.as_ref() {
+            sync_virtual_host_gains(
+                host,
+                &self.config.volumes,
+                &self.config.mutes,
+                self.config.chat_mix,
+            );
+        }
         if let Some(audio) = self.audio.as_ref() {
             let ramp = self.live.ramp_factor(Instant::now());
             apply_channel_to_sessions(
@@ -290,7 +300,8 @@ impl SharedAppState {
         if matches!(target, ChannelId::Master | ChannelId::Mic) {
             return;
         }
-        self.config.assignments.insert(app_key.to_owned(), target);
+        let norm = normalize_app_key(app_key);
+        self.config.assignments.insert(norm, target);
         self.config.save();
         self.live.grouped_apps = self.live.compute_grouped_apps(&self.config.assignments);
         if let Some(audio) = self.audio.as_ref() {
@@ -357,10 +368,9 @@ impl MainView {
                 let is_active = this
                     .read_with(cx, |view, cx| {
                         let s = view.shared.read(cx);
-                        let any_meter = s
-                            .meters
-                            .iter()
-                            .any(|m| m.display > 0.001 || m.peak_hold > 0.001 || m.raw_target > 0.001);
+                        let any_meter = s.meters.iter().any(|m| {
+                            m.display > 0.001 || m.peak_hold > 0.001 || m.raw_target > 0.001
+                        });
                         let ramping = s.live.ramp_factor(Instant::now()) < 1.0;
                         any_meter || ramping || s.mic_test_active
                     })
@@ -516,14 +526,26 @@ impl MainView {
     }
 
     fn render_nav(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let items: [(Page, &str); 7] = [
-            (Page::Mixer, "Mixer"),
-            (Page::Channel(ChannelId::Game), "Game"),
-            (Page::Channel(ChannelId::Chat), "Chat"),
-            (Page::Channel(ChannelId::Media), "Media"),
-            (Page::Channel(ChannelId::Aux), "Aux"),
-            (Page::Channel(ChannelId::Mic), "Mic"),
-            (Page::Settings, "Settings"),
+        let items: [(Page, &str, &'static str); 7] = [
+            (Page::Mixer, "Mixer", "icons/sliders-vertical.svg"),
+            (
+                Page::Channel(ChannelId::Game),
+                "Game",
+                "icons/gamepad-2.svg",
+            ),
+            (
+                Page::Channel(ChannelId::Chat),
+                "Chat",
+                "icons/message-circle.svg",
+            ),
+            (Page::Channel(ChannelId::Media), "Media", "icons/music.svg"),
+            (
+                Page::Channel(ChannelId::Aux),
+                "Aux",
+                "icons/audio-lines.svg",
+            ),
+            (Page::Channel(ChannelId::Mic), "Mic", "icons/mic.svg"),
+            (Page::Settings, "Settings", "icons/settings.svg"),
         ];
 
         let mut nav = div()
@@ -556,7 +578,7 @@ impl MainView {
                     ),
             );
 
-        for (i, (target, label)) in items.iter().enumerate() {
+        for (i, (target, label, icon_path)) in items.iter().enumerate() {
             if *target == Page::Settings {
                 nav = nav.child(div().flex_1());
             }
@@ -599,11 +621,15 @@ impl MainView {
                         this.page = target_copy;
                         cx.notify();
                     }))
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(if active {
-                        palette.accent
-                    } else {
-                        palette.text_muted
-                    }))
+                    .child(lucide_icon(
+                        icon_path,
+                        16.0,
+                        if active {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        },
+                    ))
                     .child(
                         div()
                             .text_sm()
@@ -780,9 +806,9 @@ impl MainView {
                         app.display_name.clone()
                     };
                     let app_path = app.app_path.clone();
-                    let cached_icon = self
-                        .shared
-                        .update(cx, |state, _| state.icon_cache.get_or_extract_path(&app_path));
+                    let cached_icon = self.shared.update(cx, |state, _| {
+                        state.icon_cache.get_or_extract_path(&app_path)
+                    });
                     let chip_icon: gpui_kit::AnyElement = if let Some(icon_path) = cached_icon {
                         img(icon_path)
                             .w(px(16.0))
@@ -1156,58 +1182,72 @@ impl MainView {
                         ),
                 )
                 .child(
-                    // Fine step buttons (-5 / +5 / Mute) for reliable 0..150% adjustment
+                    // Clean Lucide Mute / Speaker button
                     div()
+                        .id(("mute-btn", idx))
                         .w_full()
+                        .py(px(6.0))
+                        .rounded(px(CONTROL_RADIUS))
+                        .bg(if muted {
+                            palette.accent_soft
+                        } else {
+                            palette.control_bg
+                        })
+                        .border_1()
+                        .border_color(if muted {
+                            palette.accent
+                        } else {
+                            palette.border_subtle
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .gap(px(4.0))
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(if muted {
+                                palette.accent_soft
+                            } else {
+                                palette.control_hover
+                            })
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.shared.update(cx, |state, _| {
+                                state.toggle_mute(ch_id);
+                                if let Some(host) = state.virtual_host.as_ref() {
+                                    sync_virtual_host_gains(
+                                        host,
+                                        &state.config.volumes,
+                                        &state.config.mutes,
+                                        state.config.chat_mix,
+                                    );
+                                }
+                            });
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(
+                            if muted {
+                                "icons/volume-x.svg"
+                            } else {
+                                "icons/volume-2.svg"
+                            },
+                            15.0,
+                            if muted {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            },
+                        ))
                         .child(
-                            pill_button(("vol-dn", idx), "-", false, palette)
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.shared.update(cx, |state, _| {
-                                        let next = (state.config.volume(ch_id) - 0.05).max(0.0);
-                                        state.set_channel_volume(ch_id, next);
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            pill_button(
-                                ("mute-btn", idx),
-                                if muted { "Muted" } else { "Mute" },
-                                muted,
-                                palette,
-                            )
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .py(px(3.0))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.shared.update(cx, |state, _| {
-                                        state.toggle_mute(ch_id);
-                                    });
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            pill_button(("vol-up", idx), "+", false, palette)
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.shared.update(cx, |state, _| {
-                                        let next =
-                                            (state.config.volume(ch_id) + 0.05).min(MAX_VOLUME);
-                                        state.set_channel_volume(ch_id, next);
-                                    });
-                                    cx.notify();
-                                })),
+                            div()
+                                .text_xs()
+                                .text_color(if muted {
+                                    palette.accent
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .child(if muted { "Muted" } else { "Mute" }),
                         ),
                 )
                 .child(div().w_full().h(px(1.0)).bg(palette.border_subtle))
@@ -1602,7 +1642,9 @@ impl MainView {
                                             pill_button(
                                                 "sp-hp",
                                                 "Headphones",
-                                                cfg.spatial_target == SpatialTarget::Headphones,
+                                                spatial_on
+                                                    && cfg.spatial_target
+                                                        == SpatialTarget::Headphones,
                                                 palette,
                                             )
                                             .on_click(
@@ -1628,7 +1670,9 @@ impl MainView {
                                             pill_button(
                                                 "sp-spk",
                                                 "Speakers",
-                                                cfg.spatial_target == SpatialTarget::Speakers,
+                                                spatial_on
+                                                    && cfg.spatial_target
+                                                        == SpatialTarget::Speakers,
                                                 palette,
                                             )
                                             .on_click(
@@ -3010,7 +3054,7 @@ fn main() {
     let startup_t0 = Instant::now();
     let config = GpuiConfig::load();
     let bg_arg = std::env::args().any(|a| a == "--background");
-    let start_hidden = bg_arg || config.start_in_background;
+    let start_hidden = bg_arg;
     let system_dark = read_system_dark_mode();
     let system_accent = read_system_accent_rgb();
     let initial_accent = if config.use_system_accent {
@@ -3019,6 +3063,20 @@ fn main() {
         config.accent_rgb
     };
     let tray = spawn_tray(initial_accent);
+    let virtual_host = start_virtual_host(
+        &config.volumes,
+        &config.mutes,
+        config.chat_mix,
+        config
+            .selected_devices
+            .get(&ChannelId::Master)
+            .map(String::as_str),
+        config
+            .selected_devices
+            .get(&ChannelId::Mic)
+            .map(String::as_str),
+    )
+    .ok();
     let audio = spawn_wasapi().ok();
 
     let mut live = LiveAudioState::new();
@@ -3037,12 +3095,13 @@ fn main() {
     let _elapsed = startup_t0.elapsed();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             let shared = cx.new(|_| SharedAppState {
                 config,
                 audio,
+                virtual_host,
                 live,
                 meters: [MeterState::default(); 6],
                 last_frame: Instant::now(),
@@ -3077,10 +3136,11 @@ fn main() {
                 let view = cx.new(|cx| MainView::new(shared_for_win, cx));
                 let fh = view.read(cx).focus_handle.clone();
                 fh.focus(window, cx);
+                set_main_window_icon(initial_accent);
                 view
             })
             .detach_and_log_err(cx);
 
-            let _ = channel_idx;
+            let _ = (channel_idx, normalize_app_key);
         });
 }

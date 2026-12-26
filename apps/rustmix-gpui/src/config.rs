@@ -382,13 +382,231 @@ impl GpuiConfig {
         base.join("RustMix").join("gpui_config.json")
     }
 
+    fn winui_path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+            .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        base.join("RustMix").join("winui_config.json")
+    }
+
     pub fn load() -> Self {
-        let mut cfg = fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
-            .unwrap_or_default();
+        let gpui_path = Self::path();
+        if let Ok(raw) = fs::read_to_string(&gpui_path)
+            && let Ok(mut cfg) = serde_json::from_str::<Self>(&raw)
+        {
+            // If gpui_config.json looks untouched and winui_config.json exists, migrate once.
+            let is_all_default_vols = cfg.volumes.values().all(|&v| (v - 1.0).abs() < 0.01);
+            if is_all_default_vols
+                && cfg.selected_devices.is_empty()
+                && let Some(migrated) = Self::migrate_from_winui()
+            {
+                return migrated;
+            }
+            cfg.sanitize();
+            return cfg;
+        }
+        if let Some(migrated) = Self::migrate_from_winui() {
+            return migrated;
+        }
+        let mut cfg = Self::default();
         cfg.sanitize();
         cfg
+    }
+
+    /// Migrates real user settings from `%APPDATA%\RustMix\winui_config.json`.
+    pub fn migrate_from_winui() -> Option<Self> {
+        let raw = fs::read_to_string(Self::winui_path()).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let mut cfg = Self::default();
+
+        if let Some(mode) = val.get("theme_mode").and_then(serde_json::Value::as_str) {
+            cfg.theme_mode = match mode.to_ascii_lowercase().as_str() {
+                "light" => ThemeMode::Light,
+                "system" => ThemeMode::System,
+                _ => ThemeMode::Dark,
+            };
+        } else if let Some(dark) = val.get("dark_mode").and_then(serde_json::Value::as_bool) {
+            cfg.theme_mode = if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+        }
+        if let Some(arr) = val.get("accent_rgb").and_then(serde_json::Value::as_array)
+            && arr.len() == 3
+        {
+            let r = arr[0].as_u64().unwrap_or(245) as u8;
+            let g = arr[1].as_u64().unwrap_or(148) as u8;
+            let b = arr[2].as_u64().unwrap_or(66) as u8;
+            cfg.accent_rgb = [r, g, b];
+        }
+        if let Some(obj) = val
+            .get("selected_devices")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (k, v) in obj {
+                if let (Some(ch), Some(id)) = (parse_channel_id(k), v.as_str()) {
+                    cfg.selected_devices.insert(ch, id.to_owned());
+                }
+            }
+        }
+        if let Some(obj) = val
+            .get("assignments")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (k, v) in obj {
+                if let Some(ch_str) = v.as_str()
+                    && let Some(ch) = parse_channel_id(ch_str)
+                {
+                    let norm = normalize_app_key(k);
+                    if !norm.is_empty() {
+                        cfg.assignments.insert(norm, ch);
+                    }
+                }
+            }
+        }
+        if let Some(obj) = val
+            .get("channel_volumes")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (k, v) in obj {
+                if let (Some(ch), Some(vol)) = (parse_channel_id(k), v.as_f64()) {
+                    cfg.volumes.insert(ch, (vol as f32).clamp(0.0, MAX_VOLUME));
+                }
+            }
+        }
+        if let Some(obj) = val
+            .get("channel_mutes")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (k, v) in obj {
+                if let (Some(ch), Some(m)) = (parse_channel_id(k), v.as_bool()) {
+                    cfg.mutes.insert(ch, m);
+                }
+            }
+        }
+        if let Some(bal) = val
+            .get("chat_mix_balance")
+            .and_then(serde_json::Value::as_f64)
+        {
+            cfg.chat_mix = (bal as f32).clamp(-1.0, 1.0);
+        }
+        if let Some(obj) = val
+            .get("playback_pages")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (k, p) in obj {
+                let Some(ch) = parse_channel_id(k) else {
+                    continue;
+                };
+                let mut page = ChannelPageConfig::default();
+                if let Some(b) = p.get("eq_enabled").and_then(serde_json::Value::as_bool) {
+                    page.eq_enabled = b;
+                }
+                if let Some(gains) = p.get("eq_gains_db").and_then(serde_json::Value::as_array) {
+                    for (band, g) in page.bands.iter_mut().zip(gains.iter()) {
+                        if let Some(db) = g.as_f64() {
+                            band.gain_db = (db as f32).clamp(-12.0, 12.0);
+                        }
+                    }
+                }
+                if let Some(b) = p
+                    .get("spatial_enabled")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    page.spatial_enabled = b;
+                }
+                if let Some(b) = p
+                    .get("spatial_headphones")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    page.spatial_target = if b {
+                        SpatialTarget::Headphones
+                    } else {
+                        SpatialTarget::Speakers
+                    };
+                }
+                if let Some(x) = p
+                    .get("spatial_immersion")
+                    .and_then(serde_json::Value::as_f64)
+                {
+                    page.spatial_immersion = (x as f32).clamp(0.0, 1.0);
+                }
+                if let Some(x) = p
+                    .get("spatial_distance")
+                    .and_then(serde_json::Value::as_f64)
+                {
+                    page.spatial_distance = (x as f32).clamp(0.0, 100.0);
+                }
+                if let Some(b) = p.get("boost_enabled").and_then(serde_json::Value::as_bool) {
+                    page.boost_enabled = b;
+                }
+                if let Some(x) = p.get("boost_db").and_then(serde_json::Value::as_f64) {
+                    page.boost_db = (x as f32).clamp(0.0, 12.0);
+                }
+                if let Some(b) = p
+                    .get("smart_vol_enabled")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    page.smart_vol_enabled = b;
+                }
+                if let Some(x) = p.get("smart_vol_level").and_then(serde_json::Value::as_f64) {
+                    page.smart_vol_level = (x as f32).clamp(0.0, 1.0);
+                }
+                cfg.playback_pages.insert(ch, page);
+            }
+        }
+        if let Some(m) = val.get("mic_page") {
+            if let Some(b) = m.get("ai_nc_enabled").and_then(serde_json::Value::as_bool) {
+                cfg.mic_page.nc_enabled = b;
+            }
+            if let Some(x) = m.get("ai_nc_strength").and_then(serde_json::Value::as_f64) {
+                cfg.mic_page.nc_strength = (x as f32).clamp(0.0, 1.0);
+            }
+            if let Some(b) = m.get("gate_enabled").and_then(serde_json::Value::as_bool) {
+                cfg.mic_page.gate_enabled = b;
+            }
+            if let Some(x) = m
+                .get("gate_threshold_db")
+                .and_then(serde_json::Value::as_f64)
+            {
+                cfg.mic_page.gate_threshold_db = (x as f32).clamp(-80.0, -10.0);
+            }
+            if let Some(b) = m
+                .get("compressor_enabled")
+                .and_then(serde_json::Value::as_bool)
+            {
+                cfg.mic_page.compressor_enabled = b;
+            }
+            if let Some(x) = m
+                .get("compressor_level")
+                .and_then(serde_json::Value::as_f64)
+            {
+                cfg.mic_page.compressor_level = (x as f32).clamp(0.0, 1.0);
+            }
+        }
+        if let Some(b) = val
+            .get("start_with_windows")
+            .and_then(serde_json::Value::as_bool)
+        {
+            cfg.start_with_windows = b;
+        }
+        if let Some(b) = val
+            .get("start_in_background")
+            .and_then(serde_json::Value::as_bool)
+        {
+            cfg.start_in_background = b;
+        }
+        if let Some(b) = val
+            .get("minimize_to_tray")
+            .and_then(serde_json::Value::as_bool)
+        {
+            cfg.minimize_to_tray = b;
+        }
+
+        cfg.sanitize();
+        cfg.save();
+        Some(cfg)
     }
 
     fn sanitize(&mut self) {
@@ -464,6 +682,28 @@ impl GpuiConfig {
                 .cloned(),
         );
         out
+    }
+}
+
+pub fn normalize_app_key(raw: &str) -> String {
+    let base = raw.rsplit(['\\', '/']).next().unwrap_or(raw).trim();
+    let lower = base.to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .unwrap_or(&lower)
+        .trim()
+        .to_owned()
+}
+
+fn parse_channel_id(raw: &str) -> Option<ChannelId> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "master" => Some(ChannelId::Master),
+        "game" => Some(ChannelId::Game),
+        "chat" => Some(ChannelId::Chat),
+        "media" => Some(ChannelId::Media),
+        "aux" => Some(ChannelId::Aux),
+        "mic" => Some(ChannelId::Mic),
+        _ => None,
     }
 }
 
