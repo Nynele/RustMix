@@ -1,7 +1,9 @@
-//! Core domain model for `RustMix`: channels, routing rules, profiles,
-//! `ChatMix` math, parametric EQ, presets, audio effects, and versioned persistence.
+//! Core domain model for `RustMix`.
 //!
 //! This crate is platform-agnostic: no Windows COM, no audio device handles.
+//! It defines the concepts the rest of the workspace builds on (channels,
+//! routing rules, profiles, `ChatMix` math, versioned config persistence,
+//! parametric EQ, preset library, and audio effects).
 
 pub mod channel;
 pub mod chatmix;

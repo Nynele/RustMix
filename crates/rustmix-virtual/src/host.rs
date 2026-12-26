@@ -7,14 +7,14 @@
 //! and detaches **only** its own attached ports cleanly on drop/exit.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::mixer::{
-    BridgeControls, BridgeStats, ChannelDspHook, MicDspHook, PcmSink, PcmSource, mix_render_block,
-    process_mic_block,
+    BridgeControls, BridgeControlsState, BridgeStats, ChannelDspHook, MicDspHook, PcmSink,
+    PcmSource, apply_ramp_in, mix_render_block, process_mic_block,
 };
 use crate::ring::{BYTES_PER_MS, DEFAULT_SAMPLE_RATE};
 use crate::usbip_cli::{attach_local, default_usbip_exe, detach_port, parse_attached_port};
@@ -26,6 +26,8 @@ const MAX_BLOCK_FRAMES: usize = (DEFAULT_SAMPLE_RATE as usize * 20) / 1_000;
 const BRIDGE_POLL_MS: u64 = 2;
 /// Minimum frames to mix on a tick so tiny wakeups don't cause excessive overhead.
 const MIN_BLOCK_FRAMES: usize = (DEFAULT_SAMPLE_RATE as usize * 2) / 1_000;
+/// Smooth cold-start ramp-in duration (`200 ms` at 48 kHz) from muted to saved level.
+const STARTUP_RAMP_IN_FRAMES: u64 = (DEFAULT_SAMPLE_RATE as u64 * 200) / 1_000;
 
 /// Configuration for [`VirtualAudioHost`].
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +59,9 @@ pub struct VirtualAudioHost {
     render_thread: Option<JoinHandle<()>>,
     mic_thread: Option<JoinHandle<()>>,
     attached_ports: Vec<u32>,
+    extra_attached_ports: Arc<Mutex<Vec<u32>>>,
+    attach_stop: Arc<AtomicBool>,
+    attach_thread: Option<JoinHandle<()>>,
     usbip_installed: bool,
 }
 
@@ -64,9 +69,30 @@ impl VirtualAudioHost {
     /// Start the USB/IP server, optionally attach all 5 devices via `usbip-win2`,
     /// and launch the bidirectional PCM bridge over the canonical `rustmix-audio`
     /// [`PcmSink`] and [`PcmSource`] streams.
-    #[allow(clippy::too_many_lines)]
     pub fn start(
         config: HostConfig,
+        sink: Option<Box<dyn PcmSink>>,
+        source: Option<Box<dyn PcmSource>>,
+        channel_dsp: Option<ChannelDspHook>,
+        mic_dsp: Option<MicDspHook>,
+    ) -> io::Result<Self> {
+        Self::start_with_controls(
+            config,
+            BridgeControlsState::default(),
+            sink,
+            source,
+            channel_dsp,
+            mic_dsp,
+        )
+    }
+
+    /// Start the USB/IP server and bridge threads with persisted [`BridgeControlsState`]
+    /// already applied **before** the render thread mixes its first sample, plus a
+    /// smooth `200 ms` ramp-in from silence so audio never blasts at 100% on open.
+    #[allow(clippy::too_many_lines)]
+    pub fn start_with_controls(
+        config: HostConfig,
+        initial_controls: BridgeControlsState,
         sink: Option<Box<dyn PcmSink>>,
         source: Option<Box<dyn PcmSource>>,
         channel_dsp: Option<ChannelDspHook>,
@@ -91,16 +117,24 @@ impl VirtualAudioHost {
         if config.auto_attach
             && let Some(ref exe) = usbip_exe
         {
-            for ch in RustMixChannel::ALL {
-                if let Ok(out) = attach_local(exe, bound_port, ch.busid())
-                    && let Some(port_num) = parse_attached_port(&out)
-                {
-                    attached_ports.push(port_num);
-                }
-            }
+            let results: Vec<Option<u32>> = thread::scope(|s| {
+                #[allow(clippy::needless_collect)]
+                let handles: Vec<_> = RustMixChannel::ALL
+                    .into_iter()
+                    .map(|ch| {
+                        s.spawn(move || {
+                            attach_local(exe, bound_port, ch.busid())
+                                .ok()
+                                .and_then(|out| parse_attached_port(&out))
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            attached_ports.extend(results.into_iter().flatten());
         }
 
-        let controls = BridgeControls::new();
+        let controls = BridgeControls::with_initial(initial_controls);
         let bridge_stop = Arc::new(AtomicBool::new(false));
         let bridge_stats = Arc::new(Mutex::new(BridgeStats::default()));
 
@@ -141,7 +175,7 @@ impl VirtualAudioHost {
                         let owed = target_frames.saturating_sub(total_frames_emitted);
 
                         let frames_to_mix = if owed < MIN_BLOCK_FRAMES as u64 {
-                            thread::sleep(Duration::from_millis(BRIDGE_POLL_MS));
+                            thread::sleep(Duration::from_millis(BRIDGE_POLL_MS.min(2)));
                             continue;
                         } else {
                             usize::try_from(owed)
@@ -150,7 +184,7 @@ impl VirtualAudioHost {
                         };
 
                         let snapshot = ctrl.snapshot();
-                        let (ch_peaks, master_peak) = mix_render_block(
+                        let (mut ch_peaks, mut master_peak) = mix_render_block(
                             &render_rings,
                             &snapshot,
                             dsp.as_mut(),
@@ -159,6 +193,19 @@ impl VirtualAudioHost {
                             &mut ch_scratch,
                             &mut mix_out,
                         );
+                        let prev_emitted = total_frames_emitted;
+                        if prev_emitted < STARTUP_RAMP_IN_FRAMES {
+                            apply_ramp_in(&mut mix_out, prev_emitted, STARTUP_RAMP_IN_FRAMES);
+                            #[allow(clippy::cast_precision_loss)]
+                            let end_factor = (prev_emitted.saturating_add(frames_to_mix as u64)
+                                as f32
+                                / STARTUP_RAMP_IN_FRAMES as f32)
+                                .clamp(0.0, 1.0);
+                            for p in &mut ch_peaks {
+                                *p *= end_factor;
+                            }
+                            master_peak = mix_out.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+                        }
                         total_frames_emitted =
                             total_frames_emitted.saturating_add(frames_to_mix as u64);
 
@@ -202,7 +249,7 @@ impl VirtualAudioHost {
                                 st.last_render_error = Some(err);
                             }
                         }
-                        thread::sleep(Duration::from_millis(BRIDGE_POLL_MS));
+                        thread::sleep(Duration::from_millis(BRIDGE_POLL_MS.min(2)));
                     }
 
                     let mut st = stats
@@ -261,7 +308,7 @@ impl VirtualAudioHost {
                                 st.last_mic_error = Some(err);
                             }
                         }
-                        thread::sleep(Duration::from_millis(BRIDGE_POLL_MS));
+                        thread::sleep(Duration::from_millis(BRIDGE_POLL_MS.min(2)));
                     }
 
                     let mut st = stats
@@ -280,8 +327,84 @@ impl VirtualAudioHost {
             render_thread,
             mic_thread,
             attached_ports,
+            extra_attached_ports: Arc::new(Mutex::new(Vec::new())),
+            attach_stop: Arc::new(AtomicBool::new(false)),
+            attach_thread: None,
             usbip_installed,
         })
+    }
+
+    /// Attach all 5 virtual channels in parallel on a background coordinator thread.
+    ///
+    /// Calls `on_progress(done, total, channel_name)` as each attach attempt completes.
+    /// All successfully attached port numbers are tracked so [`shutdown`](Self::shutdown)
+    /// and `Drop` detach **only** `RustMix`'s own ports.
+    pub fn attach_all_in_background<F>(&mut self, on_progress: F)
+    where
+        F: Fn(usize, usize, &str) + Send + Sync + 'static,
+    {
+        if self.attach_thread.is_some() {
+            return;
+        }
+        let Some(exe) = default_usbip_exe() else {
+            on_progress(0, RustMixChannel::ALL.len(), "usbip-win2 not found");
+            return;
+        };
+        let bound_port = self.server.port();
+        let extra_ports = Arc::clone(&self.extra_attached_ports);
+        let stop = Arc::clone(&self.attach_stop);
+        let total = RustMixChannel::ALL.len();
+        let done_count = AtomicUsize::new(0);
+
+        let handle = thread::Builder::new()
+            .name("rustmix-usbip-attach".to_owned())
+            .spawn(move || {
+                thread::scope(|s| {
+                    for ch in RustMixChannel::ALL {
+                        let exe_ref = &exe;
+                        let ports_ref = &extra_ports;
+                        let stop_ref = &stop;
+                        let done_ref = &done_count;
+                        let cb_ref = &on_progress;
+                        s.spawn(move || {
+                            if stop_ref.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let t_ch = Instant::now();
+                            let attach_res = attach_local(exe_ref, bound_port, ch.busid());
+                            let ch_ms = t_ch.elapsed().as_millis();
+                            let port_opt = attach_res
+                                .as_ref()
+                                .ok()
+                                .and_then(|out| parse_attached_port(out));
+                            if let Some(port_num) = port_opt {
+                                ports_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .push(port_num);
+                            }
+                            let done = done_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                            let status = port_opt.map_or_else(
+                                || format!("failed, {ch_ms} ms"),
+                                |p| format!("port {p}, {ch_ms} ms"),
+                            );
+                            cb_ref(done, total, &format!("{} ({status})", ch.product_name()));
+                        });
+                    }
+                });
+            })
+            .ok();
+        self.attach_thread = handle;
+    }
+
+    /// Total virtual USB/IP ports attached by this host (sync + background).
+    pub fn attached_count(&self) -> usize {
+        let extra = self
+            .extra_attached_ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        self.attached_ports.len() + extra
     }
 
     /// Live mixer/routing controls shared with the bridge threads.
@@ -319,6 +442,10 @@ impl VirtualAudioHost {
 
     /// Cleanly stop bridge threads, detach only our own virtual ports, and stop the server.
     pub fn shutdown(&mut self) {
+        self.attach_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.attach_thread.take() {
+            let _ = h.join();
+        }
         self.bridge_stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.render_thread.take() {
             let _ = h.join();
@@ -327,9 +454,21 @@ impl VirtualAudioHost {
             let _ = h.join();
         }
         if let Some(exe) = default_usbip_exe() {
-            for port in self.attached_ports.drain(..) {
-                let _ = detach_port(&exe, port);
-            }
+            let mut ports: Vec<u32> = std::mem::take(&mut self.attached_ports);
+            ports.extend(
+                self.extra_attached_ports
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain(..),
+            );
+            thread::scope(|s| {
+                for port in ports {
+                    let exe_ref = &exe;
+                    s.spawn(move || {
+                        let _ = detach_port(exe_ref, port);
+                    });
+                }
+            });
         }
         self.server.shutdown();
     }

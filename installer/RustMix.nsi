@@ -1,256 +1,315 @@
-; RustMix NSIS Installer Script (MUI2)
-; Builds RustMix-Setup.exe bundling:
+; RustMix NSIS Installer Script (Unicode, DPI-aware, MUI2)
+; License: PolyForm Noncommercial License 1.0.0
+; Bundles:
 ;   - rustmix-winui.exe + self-contained Windows App SDK runtime
-;   - Unmodified WHLK-signed usbip-win2 installer (optional, default on)
-;   - PolyForm Noncommercial 1.0.0 LICENSE + BSD 2-Clause notice for usbip-win2
+;   - Unmodified, Authenticode-signed usbip-win2 (v.0.9.8.1) with BSD 2-Clause notice
 ;
-; Compile with:
-;   makensis /DAPP_VERSION=0.1.0 /DSTAGE_DIR=path\to\stage /DOUT_FILE=path\to\RustMix-Setup.exe installer\RustMix.nsi
+; Build via: installer\build-installer.ps1
+; Or directly: makensis /DAPP_VERSION=0.1.0 /DSTAGE_DIR=...\installer\stage installer\RustMix.nsi
 
-Unicode True
-SetCompressor /SOLID lzma
+Unicode true
 
 !ifndef APP_VERSION
   !define APP_VERSION "0.1.0"
 !endif
-
-!ifndef APP_NAME
-  !define APP_NAME "RustMix"
+!ifndef APP_VI_VERSION
+  !define APP_VI_VERSION "0.1.0.0"
 !endif
-
-!ifndef APP_PUBLISHER
-  !define APP_PUBLISHER "Nynele"
+!ifndef ROOT_DIR
+  !define ROOT_DIR ".."
 !endif
-
-!ifndef APP_URL
-  !define APP_URL "https://github.com/Nynele/RustMix"
-!endif
-
-!ifndef APP_EXE
-  !define APP_EXE "rustmix-winui.exe"
-!endif
-
 !ifndef STAGE_DIR
   !define STAGE_DIR "stage"
 !endif
-
+!ifndef VENDOR_DIR
+  !define VENDOR_DIR "vendor"
+!endif
 !ifndef OUT_FILE
-  !define OUT_FILE "RustMix-Setup.exe"
+  !define OUT_FILE "out\RustMix-Setup.exe"
 !endif
 
+!define APP_NAME "RustMix"
+!define APP_PUBLISHER "Hector De Galdo Munoz"
+!define APP_URL "https://github.com/Nynele/RustMix"
+!define APP_EXE "rustmix-winui.exe"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustMix"
+!define APP_REG_KEY "Software\RustMix"
+!define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define USBIP_INSTALLER "USBip-0.9.8.1-x64.exe"
-!define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
-!define AUTOSTART_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!define USBIP_VERSION "0.9.8.1"
 
-; ---------------------------------------------------------------------------
-; General Attributes
-; ---------------------------------------------------------------------------
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "${OUT_FILE}"
 InstallDir "$PROGRAMFILES64\${APP_NAME}"
-InstallDirRegKey HKLM "${UNINSTALL_REG_KEY}" "InstallLocation"
+InstallDirRegKey HKLM "${APP_REG_KEY}" "InstallDir"
 RequestExecutionLevel admin
-BrandingText "${APP_NAME} Setup — Every app. Its own channel."
+SetCompressor /SOLID lzma
+ManifestDPIAware true
 ShowInstDetails show
 ShowUninstDetails show
-ManifestDPIAware true
+BrandingText "${APP_NAME} ${APP_VERSION} - PolyForm Noncommercial 1.0.0"
 
-; File version metadata
-VIProductVersion "${APP_VERSION}.0"
+; Windows PE Version Information
+VIProductVersion "${APP_VI_VERSION}"
 VIAddVersionKey /LANG=1033 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=1033 "CompanyName" "${APP_PUBLISHER}"
-VIAddVersionKey /LANG=1033 "FileDescription" "${APP_NAME} Setup"
-VIAddVersionKey /LANG=1033 "FileVersion" "${APP_VERSION}.0"
+VIAddVersionKey /LANG=1033 "FileDescription" "${APP_NAME} Windows Audio Mixer Setup"
+VIAddVersionKey /LANG=1033 "FileVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=1033 "ProductVersion" "${APP_VERSION}"
-VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (c) 2026 Nynele (PolyForm Noncommercial 1.0.0)"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (c) 2026 ${APP_PUBLISHER}"
+VIAddVersionKey /LANG=1033 "OriginalFilename" "RustMix-Setup.exe"
 
-; ---------------------------------------------------------------------------
-; Modern UI 2 Configuration
-; ---------------------------------------------------------------------------
 !include "MUI2.nsh"
+!include "x64.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
-!include "x64.nsh"
 
-!define MUI_ABORTWARNING
-!define MUI_ICON "assets\icon.ico"
-!define MUI_UNICON "assets\icon.ico"
-
-; Branding images
-!define MUI_WELCOMEFINISHPAGE_BITMAP "assets\welcome.bmp"
-!define MUI_UNWELCOMEFINISHPAGE_BITMAP "assets\welcome.bmp"
+; MUI2 Branding & Icons
+!define MUI_ICON "${ROOT_DIR}\assets\icon.ico"
+!define MUI_UNICON "${ROOT_DIR}\assets\icon.ico"
 !define MUI_HEADERIMAGE
 !define MUI_HEADERIMAGE_RIGHT
-!define MUI_HEADERIMAGE_BITMAP "assets\header.bmp"
-!define MUI_HEADERIMAGE_UNBITMAP "assets\header.bmp"
+!define MUI_HEADERIMAGE_BITMAP "${ROOT_DIR}\installer\assets\header.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${ROOT_DIR}\installer\assets\welcome.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "${ROOT_DIR}\installer\assets\welcome.bmp"
+!define MUI_ABORTWARNING
 
-; Welcome page copy
+; Welcome Page Copy
 !define MUI_WELCOMEPAGE_TITLE "Welcome to ${APP_NAME} Setup"
-!define MUI_WELCOMEPAGE_TEXT "Every app. Its own channel.$\r$\n$\r$\nThis wizard will install ${APP_NAME} ${APP_VERSION} (native Windows audio mixer with self-contained Windows App SDK runtime) on your computer.$\r$\n$\r$\nIt also offers the unmodified, Microsoft-signed usbip-win2 driver (BSD 2-Clause) for per-channel virtual audio devices.$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "This wizard will install ${APP_NAME} ${APP_VERSION}, a native Windows audio mixer with per-channel routing, DSP, EQ, and virtual audio devices.$\r$\n$\r$\nIncluded in this installer:$\r$\n  - ${APP_NAME} (self-contained Windows App SDK runtime)$\r$\n  - Unmodified, signed usbip-win2 ${USBIP_VERSION} (BSD 2-Clause)$\r$\n$\r$\nClick Next to continue."
 
-; License page copy
+; License Page Copy
 !define MUI_LICENSEPAGE_TEXT_TOP "Please review the PolyForm Noncommercial License 1.0.0 before installing ${APP_NAME}."
 !define MUI_LICENSEPAGE_CHECKBOX
 
-; Components page copy
-!define MUI_COMPONENTSPAGE_SMALLDESC
-
-; Finish page options
-!define MUI_FINISHPAGE_TITLE "${APP_NAME} Setup Complete"
-!define MUI_FINISHPAGE_TEXT "${APP_NAME} ${APP_VERSION} has been installed on your computer.$\r$\n$\r$\nThird-party notice: usbip-win2 is distributed unmodified under the BSD 2-Clause License (see THIRD_PARTY_USBIP_BSD2.txt in the install folder)."
+; Finish Page Options
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"
-!define MUI_FINISHPAGE_LINK "Visit ${APP_NAME} on GitHub"
-!define MUI_FINISHPAGE_LINK_LOCATION "${APP_URL}"
+!define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\THIRD_PARTY_NOTICES.md"
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "View Third-Party Notices (usbip-win2 BSD 2-Clause)"
+!define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
 
-; Pages
+; Installer Pages
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageOnUpdate
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_LICENSE "${STAGE_DIR}\LICENSE"
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageOnUpdate
+!insertmacro MUI_PAGE_LICENSE "${ROOT_DIR}\LICENSE"
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageOnUpdate
 !insertmacro MUI_PAGE_COMPONENTS
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageOnUpdate
 !insertmacro MUI_PAGE_DIRECTORY
+!define MUI_PAGE_CUSTOMFUNCTION_PRE UpdateInstFilesPre
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageOnUpdate
 !insertmacro MUI_PAGE_FINISH
 
 ; Uninstaller Pages
-!insertmacro MUI_UNPAGE_WELCOME
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_UNPAGE_FINISH
 
-; Languages
 !insertmacro MUI_LANGUAGE "English"
 
-; ---------------------------------------------------------------------------
-; Initialization
-; ---------------------------------------------------------------------------
-Function .onInit
-  ${IfNot} ${RunningX64}
-    MessageBox MB_OK|MB_ICONSTOP "${APP_NAME} requires 64-bit Windows 10/11 (x64)."
+; Optional CLI switches for silent/update installs
+Var /GLOBAL FlagNoDesktop
+Var /GLOBAL FlagNoStartMenu
+Var /GLOBAL FlagAutoStart
+Var /GLOBAL FlagSkipUsbip
+Var /GLOBAL FlagUpdate
+
+Function SkipPageOnUpdate
+  ${If} $FlagUpdate == "1"
     Abort
   ${EndIf}
-  SetRegView 64
 FunctionEnd
 
-Function un.onInit
-  SetRegView 64
+Function UpdateInstFilesPre
+  ${If} $FlagUpdate == "1"
+    SetAutoClose true
+  ${EndIf}
 FunctionEnd
 
-; ---------------------------------------------------------------------------
-; Installer Sections
-; ---------------------------------------------------------------------------
-Section "${APP_NAME} Application (required)" SecApp
+Function .onInit
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP|MB_OK "${APP_NAME} requires 64-bit Windows."
+    Abort
+  ${EndIf}
+
+  StrCpy $FlagNoDesktop "0"
+  StrCpy $FlagNoStartMenu "0"
+  StrCpy $FlagAutoStart "0"
+  StrCpy $FlagSkipUsbip "0"
+  StrCpy $FlagUpdate "0"
+
+  ${GetParameters} $R0
+  ${GetOptions} $R0 "/UPDATE" $R1
+  ${IfNot} ${Errors}
+    StrCpy $FlagUpdate "1"
+    SetAutoClose true
+  ${EndIf}
+  ${GetOptions} $R0 "/NODESKTOP" $R1
+  ${IfNot} ${Errors}
+    StrCpy $FlagNoDesktop "1"
+  ${EndIf}
+  ${GetOptions} $R0 "/NOSTARTMENU" $R1
+  ${IfNot} ${Errors}
+    StrCpy $FlagNoStartMenu "1"
+  ${EndIf}
+  ${GetOptions} $R0 "/AUTOSTART" $R1
+  ${IfNot} ${Errors}
+    StrCpy $FlagAutoStart "1"
+  ${EndIf}
+  ${GetOptions} $R0 "/SKIPUSBIP" $R1
+  ${IfNot} ${Errors}
+    StrCpy $FlagSkipUsbip "1"
+  ${EndIf}
+FunctionEnd
+
+Section "${APP_NAME} (required)" SecCore
   SectionIn RO
 
-  ; Close running instance if upgrading/reinstalling
-  DetailPrint "Checking for running ${APP_NAME} process..."
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}" /T'
+  DetailPrint "[10%] Stopping any running ${APP_NAME} instance..."
+  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
+  nsExec::ExecToLog 'taskkill /F /IM "rustmix.exe"'
 
   SetOutPath "$INSTDIR"
-  DetailPrint "Installing ${APP_NAME} and self-contained Windows App SDK runtime..."
-  File /r "${STAGE_DIR}\app\*.*"
+  DetailPrint "[30%] Installing ${APP_NAME} and self-contained Windows App SDK runtime..."
+  File /r "${STAGE_DIR}\*.*"
 
-  DetailPrint "Installing license and third-party notices..."
-  File "${STAGE_DIR}\LICENSE"
-  File "${STAGE_DIR}\THIRD_PARTY_NOTICES.md"
-  File "${STAGE_DIR}\THIRD_PARTY_USBIP_BSD2.txt"
-  File "${STAGE_DIR}\detach-rustmix-devices.ps1"
-  File "assets\icon.ico"
+  DetailPrint "[70%] Installing license and third-party notices..."
+  File "${ROOT_DIR}\LICENSE"
+  File "${ROOT_DIR}\THIRD_PARTY_NOTICES.md"
+  File "/oname=icon.ico" "${ROOT_DIR}\assets\icon.ico"
+  File "${ROOT_DIR}\installer\detach-rustmix.ps1"
 
-  ; Write uninstaller
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  ; Register Add/Remove Programs entry
-  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayName" "${APP_NAME}"
-  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayVersion" "${APP_VERSION}"
-  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "Publisher" "${APP_PUBLISHER}"
-  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "URLInfoAbout" "${APP_URL}"
-  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\icon.ico"
-  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
-  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoModify" 1
-  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoRepair" 1
+  DetailPrint "[85%] Updating registry and uninstall metadata..."
+
+  ; Registry: Install location & Add/Remove Programs
+  WriteRegStr HKLM "${APP_REG_KEY}" "InstallDir" "$INSTDIR"
+  WriteRegStr HKLM "${APP_REG_KEY}" "Version" "${APP_VERSION}"
+
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "Publisher" "${APP_PUBLISHER}"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "URLInfoAbout" "${APP_URL}"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\icon.ico"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoModify" 1
+  WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoRepair" 1
 
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   IntFmt $0 "0x%08X" $0
-  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
-
-  DetailPrint "${APP_NAME} application files installed."
+  WriteRegDWORD HKLM "${UNINSTALL_KEY}" "EstimatedSize" "$0"
 SectionEnd
 
-Section "Virtual Audio Driver (usbip-win2)" SecUsbip
-  DetailPrint "Checking for existing usbip-win2 installation..."
-  ${If} ${FileExists} "$PROGRAMFILES64\USBip\usbip.exe"
-    DetailPrint "usbip-win2 is already installed at $PROGRAMFILES64\USBip\usbip.exe — skipping."
-  ${Else}
-    DetailPrint "Extracting unmodified signed ${USBIP_INSTALLER} (BSD 2-Clause)..."
-    SetOutPath "$PLUGINSDIR"
-    File "${STAGE_DIR}\vendor\${USBIP_INSTALLER}"
-    DetailPrint "Running ${USBIP_INSTALLER} silently..."
-    ExecWait '"$PLUGINSDIR\${USBIP_INSTALLER}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' $0
-    ${If} $0 == 0
-      DetailPrint "usbip-win2 installed successfully."
-    ${Else}
-      DetailPrint "WARNING: ${USBIP_INSTALLER} exited with code $0. You can install usbip-win2 manually later."
-      IfSilent +2 0
-      MessageBox MB_OK|MB_ICONEXCLAMATION "The usbip-win2 driver installer exited with code $0.$\r$\n${APP_NAME} was installed, but virtual audio devices require usbip-win2."
-    ${EndIf}
+Section "usbip-win2 Driver (${USBIP_VERSION}, signed)" SecUsbip
+  ${If} $FlagSkipUsbip == "1"
+    DetailPrint "[92%] Skipping usbip-win2 driver installation (/SKIPUSBIP)."
+    Return
   ${EndIf}
+
+  IfFileExists "$PROGRAMFILES64\USBip\usbip.exe" usbip_already_installed usbip_install
+
+usbip_already_installed:
+  DetailPrint "[92%] usbip-win2 is already installed at $PROGRAMFILES64\USBip\usbip.exe."
+  Goto usbip_done
+
+usbip_install:
+  DetailPrint "Extracting unmodified signed ${USBIP_INSTALLER} (BSD 2-Clause)..."
+  SetOutPath "$PLUGINSDIR"
+  File "${VENDOR_DIR}\${USBIP_INSTALLER}"
+
+  DetailPrint "Installing usbip-win2 ${USBIP_VERSION} silently..."
+  ExecWait '"$PLUGINSDIR\${USBIP_INSTALLER}" /VERYSILENT /NORESTART /SUPPRESSMSGBOXES' $0
+  DetailPrint "usbip-win2 installer exited with code $0."
+  ${If} $0 != 0
+    DetailPrint "Warning: usbip-win2 returned exit code $0. Virtual devices may require reboot or manual setup."
+  ${EndIf}
+
+usbip_done:
+  SetOutPath "$INSTDIR"
 SectionEnd
 
-Section "Start Menu Shortcuts" SecStartMenu
+Section "Start Menu Shortcut" SecStartMenu
+  ${If} $FlagNoStartMenu == "1"
+    DetailPrint "Skipping Start Menu shortcut (/NOSTARTMENU)."
+    Return
+  ${EndIf}
   DetailPrint "Creating Start Menu shortcuts..."
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico" 0
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\Third-Party Notices (usbip-win2 BSD-2).lnk" "$INSTDIR\THIRD_PARTY_USBIP_BSD2.txt"
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\icon.ico" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\icon.ico" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Third-Party Notices.lnk" "$INSTDIR\THIRD_PARTY_NOTICES.md"
 SectionEnd
 
 Section "Desktop Shortcut" SecDesktop
+  ${If} $FlagNoDesktop == "1"
+    DetailPrint "Skipping Desktop shortcut (/NODESKTOP)."
+    Return
+  ${EndIf}
   DetailPrint "Creating Desktop shortcut..."
-  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico" 0
+  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico" 0
 SectionEnd
 
-Section /o "Launch ${APP_NAME} on Windows Startup" SecAutostart
-  DetailPrint "Enabling ${APP_NAME} background tray host autostart for current user..."
-  WriteRegStr HKCU "${AUTOSTART_REG_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --background'
+Section /o "Start ${APP_NAME} with Windows" SecAutostart
+  StrCpy $FlagAutoStart "1"
+  DetailPrint "Enabling Start with Windows (HKCU Run)..."
+  WriteRegStr HKCU "${RUN_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}"'
+  DetailPrint "[100%] ${APP_NAME} installation complete."
 SectionEnd
 
-; Component descriptions
+; Hidden section so /AUTOSTART works in silent installs even when /o is unchecked
+Section "-SilentAutostart"
+  ${If} $FlagAutoStart == "1"
+    DetailPrint "Applying autostart entry (/AUTOSTART)..."
+    WriteRegStr HKCU "${RUN_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}"'
+  ${EndIf}
+SectionEnd
+
+; Component descriptions shown on mouse hover
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecApp} "Installs ${APP_NAME}, the self-contained Windows App SDK runtime, license, and third-party notices."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecUsbip} "Installs the unmodified, Microsoft-signed usbip-win2 driver (BSD 2-Clause) required for per-channel virtual audio devices. Skipped if already installed."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecStartMenu} "Adds shortcuts to the Windows Start Menu."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Adds a shortcut to your Desktop."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "Core ${APP_NAME} application and self-contained Windows App SDK runtime."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecUsbip} "Unmodified, Authenticode-signed usbip-win2 ${USBIP_VERSION} virtual USB/IP client driver (BSD 2-Clause). Skipped if already installed."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecStartMenu} "Creates shortcuts in the Start Menu."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Creates a shortcut on the Desktop."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} "Automatically launches ${APP_NAME} when you sign in to Windows."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
-; ---------------------------------------------------------------------------
-; Uninstaller Section
-; ---------------------------------------------------------------------------
+; Uninstaller
 Section "Uninstall"
-  DetailPrint "Stopping ${APP_NAME} if running..."
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}" /T'
+  DetailPrint "Stopping running ${APP_NAME} processes..."
+  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
+  nsExec::ExecToLog 'taskkill /F /IM "rustmix.exe"'
 
-  ; Detach ONLY RustMix virtual USB/IP ports (VID 1209, PID 524d-5251). Never --all.
-  ${If} ${FileExists} "$INSTDIR\detach-rustmix-devices.ps1"
-    DetailPrint "Detaching active ${APP_NAME} virtual audio devices..."
-    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\detach-rustmix-devices.ps1"'
-  ${EndIf}
+  ; Detach ONLY RustMix virtual USB/IP devices (VID 1209, PID 524x). Never run usbip detach --all.
+  IfFileExists "$PROGRAMFILES64\USBip\usbip.exe" detach_devices skip_detach
 
-  DetailPrint "Removing autostart entry..."
-  DeleteRegValue HKCU "${AUTOSTART_REG_KEY}" "${APP_NAME}"
+detach_devices:
+  DetailPrint "Detaching ${APP_NAME} virtual USB/IP devices (1209:524*)..."
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\detach-rustmix.ps1"'
+  Goto after_detach
+
+skip_detach:
+  DetailPrint "usbip-win2 not found; no virtual devices to detach."
+
+after_detach:
+  DetailPrint "Removing autostart registry entry..."
+  DeleteRegValue HKCU "${RUN_KEY}" "${APP_NAME}"
 
   DetailPrint "Removing shortcuts..."
   Delete "$DESKTOP\${APP_NAME}.lnk"
   RMDir /r "$SMPROGRAMS\${APP_NAME}"
 
-  DetailPrint "Removing Add/Remove Programs registration..."
-  DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"
-
-  DetailPrint "Removing ${APP_NAME} files from $INSTDIR..."
+  DetailPrint "Removing ${APP_NAME} files..."
   RMDir /r "$INSTDIR"
 
-  DetailPrint "Note: usbip-win2 is a shared system driver and was left installed."
-  DetailPrint "${APP_NAME} uninstall complete."
+  DetailPrint "Removing registry keys..."
+  DeleteRegKey HKLM "${UNINSTALL_KEY}"
+  DeleteRegKey HKLM "${APP_REG_KEY}"
+
+  DetailPrint "${APP_NAME} has been uninstalled."
 SectionEnd

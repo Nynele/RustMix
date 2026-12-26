@@ -1,5 +1,5 @@
-use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStringExt;
@@ -8,20 +8,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::time::{Duration, Instant};
 
 use tracing::warn;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, MAX_PATH, PROPERTYKEY,
 };
-use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive,
-    AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl,
-    IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionEvents, IAudioSessionEvents_Impl,
-    IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eConsole, eMultimedia,
-    eRender,
+    AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateExpired, DEVICE_STATE_ACTIVE,
+    EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEnumerator,
+    IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
+    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDeviceEnumerator,
+    ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -32,16 +29,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR, Ref, implement};
 
-use rustmix_core::ChannelId;
-
-use crate::policy_config::{
-    ALL_ROLES, set_app_default_endpoint_all_roles, set_default_endpoint_all_roles,
-};
+use crate::policy_config::{ALL_ROLES, set_default_endpoint_all_roles};
 use crate::{
-    ACTIVE_HOLD_MS, ACTIVE_PEAK_THRESHOLD, AudioBackend, AudioDevice, AudioError, AudioSession,
-    DefaultEndpointStatus, SessionEvent, SessionPeak, VIRTUAL_GAME_DEVICE_NAME,
-    VIRTUAL_MIC_DEVICE_NAME, channel_endpoint_name, clean_display_name, is_system_session,
-    should_show_session,
+    AudioBackend, AudioDevice, AudioError, AudioSession, DefaultEndpointStatus, SessionEvent,
+    VIRTUAL_GAME_DEVICE_NAME, VIRTUAL_MIC_DEVICE_NAME, clean_display_name, is_system_session,
 };
 
 /// Maximum queued live session events before dropping excess notifications.
@@ -167,7 +158,6 @@ impl Drop for SessionEventsHandle {
 pub struct WasapiBackend {
     session_events: Vec<SessionEventsHandle>,
     registered_ids: HashSet<String>,
-    last_emitting: RefCell<HashMap<String, Instant>>,
     session_notifications: Vec<SessionNotificationHandle>,
     managers: Vec<IAudioSessionManager2>,
     enumerator: IMMDeviceEnumerator,
@@ -192,7 +182,6 @@ impl WasapiBackend {
         let mut backend = Self {
             session_events: Vec::new(),
             registered_ids: HashSet::new(),
-            last_emitting: RefCell::new(HashMap::new()),
             session_notifications,
             managers,
             enumerator,
@@ -236,33 +225,6 @@ impl WasapiBackend {
     pub fn set_default_endpoint(&self, device_id: &str) -> Result<(), AudioError> {
         let _ = &self.enumerator;
         set_default_endpoint_all_roles(device_id)
-    }
-
-    /// Reroutes `pid` to the virtual endpoint for `channel` (`RustMix - Game`,
-    /// `Chat`, `Media`, `Aux`, or `Mic`) across all three roles via
-    /// `IAudioPolicyConfigFactory::SetPersistedDefaultAudioEndpoint`.
-    ///
-    /// Returns the target endpoint ID on success.
-    pub fn route_app_to_channel(&self, pid: u32, channel: ChannelId) -> Result<String, AudioError> {
-        let expected_name = channel_endpoint_name(channel).ok_or_else(|| {
-            AudioError::Backend(format!(
-                "channel {channel:?} does not map to a single virtual endpoint"
-            ))
-        })?;
-        let is_capture = channel == ChannelId::Mic;
-        let (flow, default_role) = if is_capture {
-            (eCapture, eConsole)
-        } else {
-            (eRender, eMultimedia)
-        };
-        let endpoints = list_endpoints(&self.enumerator, flow, default_role)?;
-        let target = find_device_by_name(&endpoints, expected_name).ok_or_else(|| {
-            AudioError::NotFound(format!(
-                "Could not find '{expected_name}' in active Windows audio endpoints"
-            ))
-        })?;
-        set_app_default_endpoint_all_roles(pid, &target.id, flow, is_capture)?;
-        Ok(target.id.clone())
     }
 
     /// Finds `RustMix - Game` (playback) and `RustMix - Mic` (recording), sets
@@ -323,41 +285,6 @@ impl WasapiBackend {
             }
         }
         Ok(true)
-    }
-
-    /// Reads live instantaneous peak levels (`0.0..=1.0`) for all active non-system
-    /// render sessions across all active endpoints (including virtual `RustMix - *`
-    /// devices). Callers can pass the result to [`crate::map_session_peaks_to_channels`]
-    /// so channel meters follow drag-and-drop assignments instantaneously.
-    pub fn list_session_peaks(&self) -> Result<Vec<SessionPeak>, AudioError> {
-        let active_managers = enumerate_render_managers(&self.enumerator);
-        let managers: &[IAudioSessionManager2] = if active_managers.is_empty() {
-            &self.managers
-        } else {
-            &active_managers
-        };
-
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for manager in managers {
-            let Ok(enumerator) = (unsafe { manager.GetSessionEnumerator() }) else {
-                continue;
-            };
-            let Ok(count) = (unsafe { enumerator.GetCount() }) else {
-                continue;
-            };
-            for i in 0..count {
-                let Ok(control) = (unsafe { enumerator.GetSession(i) }) else {
-                    continue;
-                };
-                if let Some(sp) = read_session_peak(&control)
-                    && seen.insert(sp.session_id.clone())
-                {
-                    out.push(sp);
-                }
-            }
-        }
-        Ok(out)
     }
 
     /// Scans active sessions across all active render endpoints and registers
@@ -422,18 +349,35 @@ impl WasapiBackend {
         Ok(())
     }
 
+    fn active_managers(&self) -> Vec<IAudioSessionManager2> {
+        let mut managers = Vec::new();
+        if let Ok(collection) = unsafe {
+            self.enumerator
+                .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+        } && let Ok(count) = unsafe { collection.GetCount() }
+        {
+            for i in 0..count {
+                if let Ok(device) = unsafe { collection.Item(i) }
+                    && let Ok(manager) =
+                        unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
+                {
+                    managers.push(manager);
+                }
+            }
+        }
+        if managers.is_empty() {
+            self.managers.clone()
+        } else {
+            managers
+        }
+    }
+
     fn with_session<T>(
         &self,
         session_id: &str,
         f: impl FnOnce(&IAudioSessionControl2, &ISimpleAudioVolume) -> Result<T, AudioError>,
     ) -> Result<T, AudioError> {
-        let active_managers = enumerate_render_managers(&self.enumerator);
-        let managers: &[IAudioSessionManager2] = if active_managers.is_empty() {
-            &self.managers
-        } else {
-            &active_managers
-        };
-        for manager in managers {
+        for manager in self.active_managers() {
             let Ok(enumerator) = (unsafe { manager.GetSessionEnumerator() }) else {
                 continue;
             };
@@ -480,23 +424,30 @@ impl AudioBackend for WasapiBackend {
     }
 
     fn list_sessions(&self) -> Result<Vec<AudioSession>, AudioError> {
-        // Re-enumerate all active render endpoints each call so virtual devices
-        // attached after startup (e.g. RustMix - Game/Media/Chat/Aux) are always included.
-        let active_managers = enumerate_render_managers(&self.enumerator);
-        let managers: &[IAudioSessionManager2] = if active_managers.is_empty() {
+        let mut managers = Vec::new();
+        if let Ok(collection) = unsafe {
+            self.enumerator
+                .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+        } && let Ok(count) = unsafe { collection.GetCount() }
+        {
+            for i in 0..count {
+                if let Ok(device) = unsafe { collection.Item(i) }
+                    && let Ok(manager) =
+                        unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
+                {
+                    managers.push(manager);
+                }
+            }
+        }
+        let managers_iter: &[IAudioSessionManager2] = if managers.is_empty() {
             &self.managers
         } else {
-            &active_managers
+            &managers
         };
-
-        let now = Instant::now();
-        let mut last_emitting = self.last_emitting.borrow_mut();
-        let prune_after = Duration::from_millis(ACTIVE_HOLD_MS.saturating_mul(4));
-        last_emitting.retain(|_, t| now.saturating_duration_since(*t) <= prune_after);
 
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for manager in managers {
+        for manager in managers_iter {
             let enumerator: IAudioSessionEnumerator =
                 match unsafe { manager.GetSessionEnumerator() } {
                     Ok(e) => e,
@@ -516,7 +467,7 @@ impl AudioBackend for WasapiBackend {
                 let Ok(control) = (unsafe { enumerator.GetSession(i) }) else {
                     continue;
                 };
-                if let Some(session) = read_session(&control, &mut last_emitting, now)
+                if let Some(session) = read_session(&control)
                     && seen.insert(session.id.clone())
                 {
                     out.push(session);
@@ -554,69 +505,58 @@ impl AudioBackend for WasapiBackend {
     }
 }
 
-fn read_session_peak(control: &IAudioSessionControl) -> Option<SessionPeak> {
+/// Keeps recently-emitting sessions visible across brief silences between beats/words.
+fn should_show_active_session(session_id: &str, meter_peak: Option<f32>) -> bool {
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    const HOLD: Duration = Duration::from_secs(3);
+    const THRESHOLD: f32 = 1e-5;
+    static LAST_EMIT: LazyLock<Mutex<std::collections::HashMap<String, Instant>>> =
+        LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+    let Some(peak) = meter_peak else {
+        // Endpoint does not expose IAudioMeterInformation: trust AudioSessionStateActive.
+        return true;
+    };
+    let now = Instant::now();
+    let mut map = LAST_EMIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if peak > THRESHOLD {
+        map.insert(session_id.to_owned(), now);
+        return true;
+    }
+    map.get(session_id)
+        .is_some_and(|&last| now.saturating_duration_since(last) <= HOLD)
+}
+
+fn read_session(control: &IAudioSessionControl) -> Option<AudioSession> {
+    use windows::Win32::Media::Audio::AudioSessionStateActive;
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+
     let control2: IAudioSessionControl2 = control.cast().ok()?;
     let state = unsafe { control2.GetState() }.ok()?;
     if state != AudioSessionStateActive {
         return None;
     }
+
+    let pid = unsafe { control2.GetProcessId() }.ok()?;
+    // Never list RustMix's own render/capture process as an app session.
+    if pid == std::process::id() {
+        return None;
+    }
     let session_id = pwstr_to_string_and_free(unsafe { control2.GetSessionIdentifier() }.ok()?);
     if session_id.is_empty() {
         return None;
     }
-    let pid = unsafe { control2.GetProcessId() }.ok()?;
-    let display = pwstr_to_string_lossy(unsafe { control.GetDisplayName() });
-    let (app_path, display_name) = resolve_identity(pid, &display);
-    if is_system_session(pid, &app_path, &display_name) {
-        return None;
-    }
-    let peak = control
+    let meter_peak = control
         .cast::<IAudioMeterInformation>()
         .ok()
-        .and_then(|meter| unsafe { meter.GetPeakValue() }.ok())
-        .filter(|p| p.is_finite())
-        .map_or(0.0, |p| p.clamp(0.0, 1.0));
-    Some(SessionPeak {
-        session_id,
-        pid,
-        app_key: clean_display_name(&display_name).to_ascii_lowercase(),
-        peak,
-    })
-}
-
-fn read_session(
-    control: &IAudioSessionControl,
-    last_emitting: &mut HashMap<String, Instant>,
-    now: Instant,
-) -> Option<AudioSession> {
-    let control2: IAudioSessionControl2 = control.cast().ok()?;
-    let state = unsafe { control2.GetState() }.ok()?;
-    let is_active = state == AudioSessionStateActive;
-    if !is_active {
+        .and_then(|m| unsafe { m.GetPeakValue() }.ok());
+    if !should_show_active_session(&session_id, meter_peak) {
         return None;
     }
-
-    let session_id = pwstr_to_string_and_free(unsafe { control2.GetSessionIdentifier() }.ok()?);
-    if session_id.is_empty() {
-        return None;
-    }
-
-    let peak = control
-        .cast::<IAudioMeterInformation>()
-        .ok()
-        .and_then(|meter| unsafe { meter.GetPeakValue() }.ok());
-    if let Some(p) = peak
-        && p.is_finite()
-        && p > ACTIVE_PEAK_THRESHOLD
-    {
-        last_emitting.insert(session_id.clone(), now);
-    }
-    let last_seen = last_emitting.get(&session_id).copied();
-    if !should_show_session(is_active, peak, last_seen, now) {
-        return None;
-    }
-
-    let pid = unsafe { control2.GetProcessId() }.ok()?;
     let display = pwstr_to_string_lossy(unsafe { control.GetDisplayName() });
     let (app_path, display_name) = resolve_identity(pid, &display);
     if is_system_session(pid, &app_path, &display_name) {
@@ -695,26 +635,6 @@ fn process_path(pid: u32) -> Option<PathBuf> {
 
     let _ = unsafe { CloseHandle(handle) };
     found
-}
-
-fn enumerate_render_managers(enumerator: &IMMDeviceEnumerator) -> Vec<IAudioSessionManager2> {
-    let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
-    else {
-        return Vec::new();
-    };
-    let Ok(count) = (unsafe { collection.GetCount() }) else {
-        return Vec::new();
-    };
-    let mut managers = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
-    for i in 0..count {
-        let Ok(device) = (unsafe { collection.Item(i) }) else {
-            continue;
-        };
-        if let Ok(manager) = unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) } {
-            managers.push(manager);
-        }
-    }
-    managers
 }
 
 fn activate_all_render_managers(

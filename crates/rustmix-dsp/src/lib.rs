@@ -1,4 +1,4 @@
-//! Real-time DSP building blocks for `RustMix`.
+//! DSP building blocks for `RustMix`.
 //!
 //! Pure buffer/sample processing with no Windows COM or audio device handles,
 //! so algorithms are deterministic and testable on any platform.
@@ -28,15 +28,12 @@ pub use mic_preset::{MicPreset, MicPresetError, MicPresetStore};
 pub enum DspError {
     #[error("invalid sample rate: {0}")]
     InvalidSampleRate(u32),
-    #[error("parameter out of range: {0}")]
-    OutOfRange(&'static str),
 }
 
-/// Apply a linear gain factor to an interleaved sample buffer in place.
+/// Apply linear `gain` in-place to a slice of interleaved f32 samples.
 pub fn apply_gain(samples: &mut [f32], gain: f32) {
-    let g = gain.max(0.0);
     for sample in samples {
-        *sample *= g;
+        *sample *= gain;
     }
 }
 
@@ -46,10 +43,11 @@ mod tests {
 
     #[test]
     fn apply_gain_scales_samples() {
-        let mut buf = [0.5_f32, -1.0, 0.25];
-        apply_gain(&mut buf, 0.5);
-        assert!((buf[0] - 0.25).abs() < f32::EPSILON);
-        assert!((buf[1] + 0.5).abs() < f32::EPSILON);
-        assert!((buf[2] - 0.125).abs() < f32::EPSILON);
+        let mut buffer = [0.5_f32, -1.0, 0.0, 0.25];
+        apply_gain(&mut buffer, 0.5);
+        assert!((buffer[0] - 0.25).abs() < f32::EPSILON);
+        assert!((buffer[1] + 0.5).abs() < f32::EPSILON);
+        assert!(buffer[2].abs() < f32::EPSILON);
+        assert!((buffer[3] - 0.125).abs() < f32::EPSILON);
     }
 }

@@ -1763,8 +1763,11 @@ version = "0.1.3"
 dependencies = [
  "rustmix-audio",
  "rustmix-core",
+ "rustmix-dsp",
+ "rustmix-virtual",
  "serde",
  "serde_json",
+ "thiserror 2.0.24",
  "windows-reactor",
  "windows-reactor-setup",
 ]

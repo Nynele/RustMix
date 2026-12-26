@@ -120,6 +120,13 @@ impl BridgeControls {
         Self::default()
     }
 
+    /// Create controls initialized with persisted mixer state before bridge threads start.
+    pub fn with_initial(initial: BridgeControlsState) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(initial)),
+        }
+    }
+
     pub fn snapshot(&self) -> BridgeControlsState {
         self.inner
             .lock()
@@ -303,6 +310,28 @@ pub fn process_mic_block(
     peak
 }
 
+/// Smooth linear ramp-in (`0.0 -> 1.0`) over the first `ramp_frames` frames.
+///
+/// Prevents any initial blast or click after bridge startup and becomes a
+/// zero-cost no-op once `start_frame >= ramp_frames`.
+pub fn apply_ramp_in(samples: &mut [f32], start_frame: u64, ramp_frames: u64) {
+    if ramp_frames == 0 || start_frame >= ramp_frames {
+        return;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let denom = ramp_frames as f32;
+    for (i, frame) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let f = start_frame.saturating_add(i as u64);
+        if f >= ramp_frames {
+            break;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let gain = (f as f32 / denom).clamp(0.0, 1.0);
+        frame[0] *= gain;
+        frame[1] *= gain;
+    }
+}
+
 /// `ChatMix` balance curve matching `rustmix_core::ChatMix`.
 pub const fn chatmix_gains(balance: f32) -> (f32, f32) {
     let b = if balance.is_nan() {
@@ -336,6 +365,98 @@ mod tests {
         assert_eq!(chatmix_gains(1.0), (0.0, 1.0));
         assert!((chatmix_gains(0.5).0 - 0.5).abs() < f32::EPSILON);
         assert!((chatmix_gains(0.5).1 - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn cold_start_media_14_percent_with_200ms_ramp_never_blasts() {
+        let init = BridgeControlsState {
+            channel_gains: [1.0, 1.0, 0.14, 1.0, 1.0],
+            master_gain: 1.0,
+            ..BridgeControlsState::default()
+        };
+        let controls = BridgeControls::with_initial(init);
+        let snap = controls.snapshot();
+
+        let render_rings = [
+            (RustMixChannel::Game, PcmRingBuffer::with_capacity_ms(40)),
+            (RustMixChannel::Chat, PcmRingBuffer::with_capacity_ms(40)),
+            (RustMixChannel::Media, PcmRingBuffer::with_capacity_ms(40)),
+            (RustMixChannel::Aux, PcmRingBuffer::with_capacity_ms(40)),
+        ];
+
+        // Push full-scale (~1.0) stereo PCM into Media only (480 frames = 10 ms).
+        let frames = 480usize;
+        let full_scale = vec![1.0_f32; frames * 2];
+        let mut pcm = Vec::new();
+        f32_to_pcm_s16le(&full_scale, &mut pcm);
+
+        let mut raw = Vec::new();
+        let mut ch = Vec::new();
+        let mut out = Vec::new();
+        let ramp_frames = 9_600u64; // 200 ms at 48 kHz
+
+        // Block 1: t = 0..10 ms -> starts at exact 0.0, never exceeds 14%.
+        render_rings[2].1.push(&pcm);
+        let (peaks0, _) = mix_render_block(
+            &render_rings,
+            &snap,
+            None,
+            frames,
+            &mut raw,
+            &mut ch,
+            &mut out,
+        );
+        assert!(
+            peaks0[2] <= 0.141,
+            "Media pre-ramp peak {} exceeded 0.14",
+            peaks0[2]
+        );
+        apply_ramp_in(&mut out, 0, ramp_frames);
+        assert!(out[0].abs() < f32::EPSILON, "first sample must start muted");
+        assert!(out[1].abs() < f32::EPSILON, "first sample must start muted");
+        let block0_max = out.iter().fold(0.0_f32, |a, &s| a.max(s.abs()));
+        assert!(
+            block0_max < 0.01,
+            "first 10ms should be well under 1%, got {block0_max}"
+        );
+
+        // Block at halfway (t = 100 ms): ~0.07 (half of 14%).
+        render_rings[2].1.push(&pcm);
+        mix_render_block(
+            &render_rings,
+            &snap,
+            None,
+            frames,
+            &mut raw,
+            &mut ch,
+            &mut out,
+        );
+        apply_ramp_in(&mut out, 4_800, ramp_frames);
+        assert!(
+            (out[0] - 0.07).abs() < 0.005,
+            "expected ~0.07 at 100ms, got {}",
+            out[0]
+        );
+
+        // Block after ramp completes (t = 200 ms+): exact 14%, never 100%.
+        render_rings[2].1.push(&pcm);
+        let (peaks_done, master_done) = mix_render_block(
+            &render_rings,
+            &snap,
+            None,
+            frames,
+            &mut raw,
+            &mut ch,
+            &mut out,
+        );
+        apply_ramp_in(&mut out, ramp_frames, ramp_frames);
+        assert!(
+            (out[0] - 0.14).abs() < 0.005,
+            "expected ~0.14 after ramp, got {}",
+            out[0]
+        );
+        assert!((peaks_done[2] - 0.14).abs() < 0.005);
+        assert!((master_done - 0.14).abs() < 0.005);
     }
 
     #[test]

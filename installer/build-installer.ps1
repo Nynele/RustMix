@@ -1,143 +1,138 @@
-# Builds RustMix-Setup.exe reproducibly using NSIS (makensis).
-# Stages:
-#   - rustmix-winui.exe + self-contained Windows App SDK runtime DLLs/PRIs/locales
-#   - Unmodified WHLK-signed USBip-0.9.8.1-x64.exe (SHA-256 verified)
-#   - LICENSE (PolyForm Noncommercial 1.0.0), THIRD_PARTY_NOTICES.md, THIRD_PARTY_USBIP_BSD2.txt
-[CmdletBinding()]
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Builds the RustMix NSIS installer (RustMix-Setup.exe).
+.DESCRIPTION
+    1. Ensures pinned, unmodified usbip-win2 installer is present and matches SHA-256.
+    2. Builds rustmix-winui with --release --features self-contained (unless -SkipBuild).
+    3. Stages rustmix-winui.exe + self-contained Windows App SDK runtime DLLs.
+    4. Compiles installer\RustMix.nsi via makensis into installer\out\RustMix-Setup.exe.
+#>
 param(
     [string]$Version = "0.1.0",
-    [string]$ReleaseDir,
-    [string]$UsbipInstallerPath,
-    [string]$LicensePath,
-    [string]$ThirdPartyNoticesPath,
-    [string]$OutFile,
-    [switch]$DownloadUsbipIfMissing
+    [switch]$SkipBuild,
+    [switch]$SkipUsbipDownload
 )
 
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = "Stop"
 
-$InstallerRoot = $PSScriptRoot
-$RepoRoot = Split-Path -Parent $InstallerRoot
-$StageDir = Join-Path $InstallerRoot 'stage'
+$RootDir   = Resolve-Path (Join-Path $PSScriptRoot "..")
+$StageDir  = Join-Path $PSScriptRoot "stage"
+$VendorDir = Join-Path $PSScriptRoot "vendor"
+$OutDir    = Join-Path $PSScriptRoot "out"
+$OutFile   = Join-Path $OutDir "RustMix-Setup.exe"
 
-$ExpectedUsbipSha256 = '38CAD6D4432B52D5BB9409D9AD03B72FDFFC4ADA4CD3A48FBECA1A2752A8518A'
-$UsbipFileName = 'USBip-0.9.8.1-x64.exe'
-$UsbipDownloadUrl = 'https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe'
+$UsbipFile = "USBip-0.9.8.1-x64.exe"
+$UsbipUrl  = "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/$UsbipFile"
+$UsbipHash = "38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a"
 
-if (-not $ReleaseDir) {
-    $ReleaseDir = Join-Path $RepoRoot 'target\release'
-}
-if (-not $UsbipInstallerPath) {
-    $UsbipInstallerPath = Join-Path $InstallerRoot "vendor\$UsbipFileName"
-}
-if (-not $LicensePath) {
-    $LicensePath = Join-Path $RepoRoot 'LICENSE'
-}
-if (-not $ThirdPartyNoticesPath) {
-    $ThirdPartyNoticesPath = Join-Path $RepoRoot 'THIRD_PARTY_NOTICES.md'
-}
-if (-not $OutFile) {
-    $OutFile = Join-Path $InstallerRoot 'dist\RustMix-Setup.exe'
-}
+New-Item -ItemType Directory -Force -Path $VendorDir, $OutDir | Out-Null
 
-# Locate makensis
-$Makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
-if (-not $Makensis) {
-    $candidates = @(
-        "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
-        "$env:ProgramFiles\NSIS\makensis.exe"
-    )
-    $Makensis = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-}
-if (-not $Makensis) {
-    throw "makensis.exe not found. Install NSIS (e.g. winget install NSIS.NSIS)."
-}
-
-# Verify app binary
-$AppExe = Join-Path $ReleaseDir 'rustmix-winui.exe'
-if (-not (Test-Path -LiteralPath $AppExe)) {
-    throw "rustmix-winui.exe not found at '$AppExe'. Build with: cargo build --release -p rustmix-winui --features self-contained"
-}
-
-# Obtain and verify unmodified usbip-win2 installer
-if (-not (Test-Path -LiteralPath $UsbipInstallerPath)) {
-    if ($DownloadUsbipIfMissing) {
-        $vendorDir = Split-Path -Parent $UsbipInstallerPath
-        New-Item -ItemType Directory -Force -Path $vendorDir | Out-Null
-        Write-Host "Downloading unmodified usbip-win2 installer from $UsbipDownloadUrl..."
-        Invoke-WebRequest -Uri $UsbipDownloadUrl -OutFile $UsbipInstallerPath -UseBasicParsing
+# 1. Verify / download unmodified signed usbip-win2
+$UsbipPath = Join-Path $VendorDir $UsbipFile
+if (-not (Test-Path $UsbipPath)) {
+    if ($SkipUsbipDownload) {
+        throw "Missing $UsbipPath and -SkipUsbipDownload was set."
     }
-    else {
-        throw "usbip-win2 installer not found at '$UsbipInstallerPath'. Pass -UsbipInstallerPath or -DownloadUsbipIfMissing."
+    Write-Host "Downloading $UsbipUrl ..."
+    Invoke-WebRequest -Uri $UsbipUrl -OutFile $UsbipPath -UseBasicParsing
+}
+$ActualHash = (Get-FileHash -Path $UsbipPath -Algorithm SHA256).Hash.ToLower()
+if ($ActualHash -ne $UsbipHash) {
+    throw "SHA-256 mismatch for $UsbipFile!`nExpected: $UsbipHash`nActual:   $ActualHash"
+}
+Write-Host "Verified $UsbipFile SHA-256: $ActualHash"
+
+# 1b. Verify Cargo.toml workspace version matches installer -Version
+$CargoTomlPath = Join-Path $RootDir "Cargo.toml"
+$CargoToml = Get-Content -Path $CargoTomlPath -Raw
+if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+    $CargoVer = $Matches[1].Trim()
+    $CleanParamVer = ($Version -replace '^v', '').Trim()
+    $CargoCore = $CargoVer -replace '-.*$', ''
+    $ParamCore = $CleanParamVer -replace '-.*$', ''
+    if ($CargoCore -ne $ParamCore) {
+        throw "Version mismatch! Cargo.toml has '$CargoVer' but -Version is '$Version'. Bump Cargo.toml before building an installer."
     }
+    Write-Host "Verified Cargo.toml version '$CargoVer' matches installer core '$ParamCore'."
 }
 
-$actualHash = (Get-FileHash -LiteralPath $UsbipInstallerPath -Algorithm SHA256).Hash
-if ($actualHash -ne $ExpectedUsbipSha256) {
-    throw "SHA-256 mismatch for $UsbipFileName! Expected $ExpectedUsbipSha256, got $actualHash."
+# 2. Build self-contained release binary
+if (-not $SkipBuild) {
+    Write-Host "Building rustmix-winui (--release --features self-contained)..."
+    & cargo build --manifest-path (Join-Path $RootDir "Cargo.toml") -p rustmix-winui --release --features self-contained
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 }
 
-$sig = Get-AuthenticodeSignature -LiteralPath $UsbipInstallerPath
-if ($sig.Status -ne 'Valid') {
-    throw "Authenticode signature for $UsbipFileName is not Valid (Status: $($sig.Status))."
+# 3. Stage app + self-contained Windows App SDK runtime
+$ReleaseDir = Join-Path $RootDir "target\release"
+$ExePath = Join-Path $ReleaseDir "rustmix-winui.exe"
+if (-not (Test-Path $ExePath)) {
+    throw "Missing built binary: $ExePath"
 }
-Write-Host "Verified $UsbipFileName (SHA-256 OK, Authenticode Valid: $($sig.SignerCertificate.Subject))"
 
-# Prepare clean staging directory
-if (Test-Path -LiteralPath $StageDir) {
-    Remove-Item -LiteralPath $StageDir -Recurse -Force
-}
-$StageApp = Join-Path $StageDir 'app'
-$StageVendor = Join-Path $StageDir 'vendor'
-New-Item -ItemType Directory -Force -Path $StageApp, $StageVendor | Out-Null
+if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-# Stage rustmix-winui.exe + self-contained Windows App SDK runtime root files
-Write-Host "Staging rustmix-winui.exe and self-contained Windows App SDK runtime..."
-Copy-Item -LiteralPath $AppExe -Destination (Join-Path $StageApp 'rustmix-winui.exe') -Force
+Copy-Item -Path $ExePath -Destination $StageDir -Force
 
-$RuntimeExtensions = @('.dll', '.pri', '.winmd', '.xbf')
-Get-ChildItem -LiteralPath $ReleaseDir -File | Where-Object {
-    $RuntimeExtensions -contains $_.Extension.ToLowerInvariant()
+# Copy self-contained Windows App SDK runtime files from target/release
+$RuntimeExclude = @("*.pdb", "*.d", "*.rlib", "*.lib", "*.exp", "*.lock", "rustmix.exe", "rustmix-winui.exe")
+Get-ChildItem -Path $ReleaseDir -File | Where-Object {
+    $name = $_.Name
+    $skip = $false
+    foreach ($pat in $RuntimeExclude) {
+        if ($name -like $pat) { $skip = $true; break }
+    }
+    -not $skip
 } | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $StageApp $_.Name) -Force
+    Copy-Item -Path $_.FullName -Destination $StageDir -Force
 }
 
-# Stage Windows App SDK runtime subdirectories (Microsoft.UI.Xaml + locale resource dirs)
-$ExcludeDirs = @('.fingerprint', 'build', 'deps', 'examples', 'incremental', 'tmp')
-Get-ChildItem -LiteralPath $ReleaseDir -Directory | Where-Object {
-    $ExcludeDirs -notcontains $_.Name
+# Also copy any runtime subdirectories created by windows-reactor-setup (excluding cargo dirs)
+$CargoDirs = @(".fingerprint", "build", "deps", "examples", "incremental")
+Get-ChildItem -Path $ReleaseDir -Directory | Where-Object {
+    $CargoDirs -notcontains $_.Name
 } | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $StageApp $_.Name) -Recurse -Force
+    Copy-Item -Path $_.FullName -Destination $StageDir -Recurse -Force
 }
 
-# Stage license, notices, and helper script
-Copy-Item -LiteralPath $LicensePath -Destination (Join-Path $StageDir 'LICENSE') -Force
-if (Test-Path -LiteralPath $ThirdPartyNoticesPath) {
-    Copy-Item -LiteralPath $ThirdPartyNoticesPath -Destination (Join-Path $StageDir 'THIRD_PARTY_NOTICES.md') -Force
-}
-else {
-    Copy-Item -LiteralPath (Join-Path $InstallerRoot 'THIRD_PARTY_USBIP_BSD2.txt') -Destination (Join-Path $StageDir 'THIRD_PARTY_NOTICES.md') -Force
-}
-Copy-Item -LiteralPath (Join-Path $InstallerRoot 'THIRD_PARTY_USBIP_BSD2.txt') -Destination (Join-Path $StageDir 'THIRD_PARTY_USBIP_BSD2.txt') -Force
-Copy-Item -LiteralPath (Join-Path $InstallerRoot 'detach-rustmix-devices.ps1') -Destination (Join-Path $StageDir 'detach-rustmix-devices.ps1') -Force
+Write-Host "Staged files in ${StageDir}:"
+$StagedItems = Get-ChildItem -Path $StageDir -Recurse -File
+Write-Host ("  {0} files, {1:N2} MB total" -f $StagedItems.Count, (($StagedItems | Measure-Object Length -Sum).Sum / 1MB))
 
-# Stage unmodified usbip-win2 installer
-Copy-Item -LiteralPath $UsbipInstallerPath -Destination (Join-Path $StageVendor $UsbipFileName) -Force
-
-# Ensure output directory exists
-$OutDir = Split-Path -Parent $OutFile
-if ($OutDir) {
-    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+# 4. Find makensis and compile
+$Makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+if (-not $Makensis) {
+    $DefaultMakensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+    if (Test-Path $DefaultMakensis) { $Makensis = $DefaultMakensis }
+}
+if (-not $Makensis) {
+    throw "makensis.exe not found. Install NSIS (winget install NSIS.NSIS or choco install nsis)."
 }
 
-# Compile NSIS installer
-$NsiScript = Join-Path $InstallerRoot 'RustMix.nsi'
-Write-Host "Compiling $OutFile with NSIS ($Makensis)..."
-& $Makensis "/DAPP_VERSION=$Version" "/DSTAGE_DIR=$StageDir" "/DOUT_FILE=$OutFile" $NsiScript
-if ($LASTEXITCODE -ne 0) {
-    throw "makensis failed with exit code $LASTEXITCODE"
-}
+# Compute 4-part VIProductVersion from semver (strip leading 'v' and any prerelease suffix)
+$CleanVer = ($Version -replace '^v', '') -replace '-.*$', ''
+$Parts = $CleanVer.Split('.')
+while ($Parts.Count -lt 4) { $Parts += '0' }
+$ViVersion = ($Parts[0..3] -join '.')
 
-$outInfo = Get-Item -LiteralPath $OutFile
-$sizeMb = [Math]::Round($outInfo.Length / 1MB, 2)
-Write-Host "SUCCESS: Built $($outInfo.FullName) ($sizeMb MB)"
+Write-Host "Compiling installer with $Makensis (version=$CleanVer, vi=$ViVersion)..."
+& $Makensis `
+    "/V2" `
+    "/DAPP_VERSION=$CleanVer" `
+    "/DAPP_VI_VERSION=$ViVersion" `
+    "/DROOT_DIR=$RootDir" `
+    "/DSTAGE_DIR=$StageDir" `
+    "/DVENDOR_DIR=$VendorDir" `
+    "/DOUT_FILE=$OutFile" `
+    (Join-Path $PSScriptRoot "RustMix.nsi")
+
+if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+
+$Info = Get-Item $OutFile
+$SetupHash = (Get-FileHash -Path $OutFile -Algorithm SHA256).Hash.ToLower()
+Write-Host ""
+Write-Host "Built:   $($Info.FullName)"
+Write-Host ("Size:    {0:N2} MB ({1} bytes)" -f ($Info.Length / 1MB), $Info.Length)
+Write-Host "SHA-256: $SetupHash"
