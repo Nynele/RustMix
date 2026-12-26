@@ -86,6 +86,8 @@ struct RustMixApp {
     show_settings: bool,
     default_status: DefaultEndpointStatus,
     dragging_app: Option<DragPayload>,
+    card_rects: HashMap<ChannelId, egui::Rect>,
+    drop_flash: Option<(ChannelId, f64)>,
     banner_message: Option<String>,
     last_error: Option<String>,
 }
@@ -115,6 +117,8 @@ impl RustMixApp {
             show_settings: false,
             default_status: DefaultEndpointStatus::default(),
             dragging_app: None,
+            card_rects: HashMap::new(),
+            drop_flash: None,
             banner_message: None,
             last_error: None,
         };
@@ -129,11 +133,17 @@ impl RustMixApp {
 
         match audio.list_devices() {
             Ok(devices) => {
-                if let Some(default_dev) = devices.iter().find(|d| d.is_default) {
-                    for ch in &self.channels {
+                let default_dev = devices.iter().find(|d| d.is_default);
+                for ch in &self.channels {
+                    let target_name = format!("RustMix - {}", ch.label);
+                    let matched = devices
+                        .iter()
+                        .find(|d| d.name.eq_ignore_ascii_case(&target_name))
+                        .or(default_dev);
+                    if let Some(dev) = matched {
                         self.selected_devices
                             .entry(ch.id)
-                            .or_insert_with(|| default_dev.id.clone());
+                            .or_insert_with(|| dev.id.clone());
                     }
                 }
                 self.devices = devices;
@@ -154,7 +164,7 @@ impl RustMixApp {
         match audio.list_sessions() {
             Ok(sessions) => {
                 for session in &sessions {
-                    if is_system_session(session.pid, &session.app_path, &session.display_name) {
+                    if is_hidden_session(session) {
                         continue;
                     }
                     if !self.assignments.contains_key(&session.id) {
@@ -629,14 +639,43 @@ impl RustMixApp {
         }
     }
 
+    fn hovered_drop_target(&self, pointer_pos: Option<egui::Pos2>) -> Option<ChannelId> {
+        let drag = self.dragging_app.as_ref()?;
+        let pos = pointer_pos?;
+        self.channels.iter().find_map(|ch| {
+            let rect = self.card_rects.get(&ch.id)?;
+            (ch.kind == ChannelKind::Playback && ch.id != drag.source_channel && rect.contains(pos))
+                .then_some(ch.id)
+        })
+    }
+
+    fn flash_alpha_for(&self, channel_id: ChannelId, now: f64) -> Option<f32> {
+        let (id, start) = self.drop_flash?;
+        let elapsed = now - start;
+        if id != channel_id || !(0.0..0.35).contains(&elapsed) {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let alpha = (1.0 - elapsed / 0.35) as f32;
+        Some(alpha)
+    }
+
     fn draw_mixer_columns(&mut self, ctx: &egui::Context) {
         let mut dirty_channels: Vec<ChannelId> = Vec::new();
         let mut reassignments: Vec<(String, Vec<String>, ChannelId)> = Vec::new();
         let mut started_drag: Option<DragPayload> = None;
         let theme_accent = accent_color(self.config.accent_rgb);
-        let active_drag = self.dragging_app.clone();
-        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.dragging_app = None;
+        }
+        let pointer_pos = ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
         let pointer_released = ctx.input(|i| i.pointer.any_released());
+        let now = ctx.input(|i| i.time);
+        if self.dragging_app.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        let hovered_drop_channel = self.hovered_drop_target(pointer_pos);
 
         egui::CentralPanel::default()
             .frame(
@@ -659,6 +698,8 @@ impl RustMixApp {
                     ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
 
                     for idx in 0..self.channels.len() {
+                        let channel_id = self.channels[idx].id;
+                        let flash_alpha = self.flash_alpha_for(channel_id, now);
                         let channel = &self.channels[idx];
                         let state = &mut self.states[idx];
                         let selected_device = self.selected_devices.get_mut(&channel.id);
@@ -668,9 +709,8 @@ impl RustMixApp {
                             .filter(|s| self.assignments.get(&s.id) == Some(&channel.id))
                             .collect();
                         let groups = group_sessions(&assigned_sessions);
-                        let is_drop_target = active_drag.as_ref().is_some_and(|d| {
-                            channel.kind == ChannelKind::Playback && d.source_channel != channel.id
-                        });
+                        let is_hovered_target = hovered_drop_channel == Some(channel.id);
+                        let dragged_key = self.dragging_app.as_ref().map(|d| d.key.as_str());
 
                         let (change, card_rect) = draw_channel_strip(
                             ui,
@@ -683,14 +723,11 @@ impl RustMixApp {
                             theme_accent,
                             col_width,
                             avail_h,
-                            is_drop_target
-                                && pointer_pos.is_some_and(|p| {
-                                    // We check containment inside draw_channel_strip below as well
-                                    let _ = p;
-                                    true
-                                }),
-                            pointer_pos,
+                            is_hovered_target,
+                            dragged_key,
+                            flash_alpha,
                         );
+                        self.card_rects.insert(channel.id, card_rect);
 
                         if change.audio_dirty {
                             dirty_channels.push(channel.id);
@@ -701,17 +738,6 @@ impl RustMixApp {
                         if let Some(drag) = change.started_drag {
                             started_drag = Some(drag);
                         }
-                        if pointer_released
-                            && is_drop_target
-                            && let Some(drag) = &active_drag
-                            && pointer_pos.is_some_and(|p| card_rect.contains(p))
-                        {
-                            reassignments.push((
-                                drag.key.clone(),
-                                drag.session_ids.clone(),
-                                channel.id,
-                            ));
-                        }
                     }
                 });
             });
@@ -719,9 +745,21 @@ impl RustMixApp {
         if let Some(drag) = started_drag {
             self.dragging_app = Some(drag);
         }
+        if pointer_released
+            && let (Some(drag), Some(target_id)) = (&self.dragging_app, hovered_drop_channel)
+        {
+            reassignments.push((drag.key.clone(), drag.session_ids.clone(), target_id));
+            self.drop_flash = Some((target_id, now));
+        }
         self.draw_drag_ghost(ctx, pointer_pos, theme_accent);
         if pointer_released {
             self.dragging_app = None;
+        }
+        if self.drop_flash.is_some_and(|(_, t)| now - t >= 0.35) {
+            self.drop_flash = None;
+        }
+        if self.dragging_app.is_some() || self.drop_flash.is_some() {
+            ctx.request_repaint();
         }
         self.apply_reassignments(reassignments, &mut dirty_channels);
     }
@@ -733,23 +771,51 @@ impl RustMixApp {
         accent: egui::Color32,
     ) {
         if let (Some(drag), Some(pos)) = (&self.dragging_app, pointer_pos) {
+            let chip_color = session_chip_color(&drag.key);
+            let initial = drag
+                .label
+                .chars()
+                .next()
+                .map_or_else(|| "?".to_string(), |c| c.to_uppercase().to_string());
+            let ghost_pos = pos + egui::vec2(10.0, -14.0);
+
             egui::Area::new(egui::Id::new("drag_app_ghost"))
                 .order(egui::Order::Tooltip)
-                .fixed_pos(pos + egui::vec2(12.0, -10.0))
+                .fixed_pos(ghost_pos)
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::none()
                         .fill(Palette::PANEL_ALT)
                         .stroke(egui::Stroke::new(1.5_f32, accent))
-                        .rounding(egui::Rounding::same(6.0))
-                        .inner_margin(egui::Margin::symmetric(SP_MD, SP_SM))
+                        .rounding(egui::Rounding::same(8.0))
+                        .shadow(egui::epaint::Shadow {
+                            offset: egui::vec2(0.0, 4.0),
+                            blur: 10.0,
+                            spread: 0.0,
+                            color: egui::Color32::from_black_alpha(120),
+                        })
+                        .inner_margin(egui::Margin::symmetric(SP_MD, 6.0))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(&drag.label)
-                                    .size(12.0)
-                                    .strong()
-                                    .color(Palette::TEXT),
-                            );
+                            ui.horizontal(|ui| {
+                                let (badge_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(18.0, 18.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(badge_rect, 4.0, chip_color);
+                                ui.painter().text(
+                                    badge_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    initial,
+                                    egui::FontId::proportional(10.5),
+                                    Palette::BG,
+                                );
+                                ui.label(
+                                    egui::RichText::new(&drag.label)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Palette::TEXT),
+                                );
+                            });
                         });
                 });
         }
@@ -814,8 +880,9 @@ fn draw_channel_strip(
     theme_accent: egui::Color32,
     col_width: f32,
     avail_height: f32,
-    can_accept_drop: bool,
-    pointer_pos: Option<egui::Pos2>,
+    is_hovered_target: bool,
+    dragged_key: Option<&str>,
+    flash_alpha: Option<f32>,
 ) -> (StripChange, egui::Rect) {
     let mut change = StripChange::default();
     let accent = channel_accent(channel.id);
@@ -828,16 +895,22 @@ fn draw_channel_strip(
     let header_and_controls_est = 166.0_f32;
     let fader_height = (content_height - apps_height - header_and_controls_est).clamp(140.0, 320.0);
 
-    let est_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(col_width, card_height));
-    let drop_hover = can_accept_drop && pointer_pos.is_some_and(|p| est_rect.contains(p));
-    let border_stroke = if drop_hover {
-        egui::Stroke::new(2.0_f32, theme_accent)
+    let (border_stroke, card_fill) = if is_hovered_target {
+        (
+            egui::Stroke::new(2.0_f32, theme_accent),
+            Palette::PANEL.lerp_to_gamma(theme_accent, 0.08),
+        )
+    } else if let Some(alpha) = flash_alpha {
+        (
+            egui::Stroke::new(1.5_f32, theme_accent.linear_multiply(alpha)),
+            Palette::PANEL.lerp_to_gamma(theme_accent, 0.12 * alpha),
+        )
     } else {
-        egui::Stroke::new(1.0_f32, Palette::BORDER)
+        (egui::Stroke::new(1.0_f32, Palette::BORDER), Palette::PANEL)
     };
 
     let frame = egui::Frame::none()
-        .fill(Palette::PANEL)
+        .fill(card_fill)
         .stroke(border_stroke)
         .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::same(inner_pad));
@@ -873,7 +946,7 @@ fn draw_channel_strip(
                 ui.separator();
                 ui.add_space(SP_SM);
                 let (reassign, drag) =
-                    draw_assigned_apps(ui, channel, groups, all_channels, apps_height);
+                    draw_assigned_apps(ui, channel, groups, all_channels, apps_height, dragged_key);
                 change.reassign = reassign;
                 change.started_drag = drag;
             },
@@ -1187,6 +1260,7 @@ fn draw_assigned_apps(
     groups: &[AppGroup],
     all_channels: &[Channel],
     apps_height: f32,
+    dragged_key: Option<&str>,
 ) -> AssignedAppsResult {
     ui.horizontal(|ui| {
         ui.label(
@@ -1240,7 +1314,9 @@ fn draw_assigned_apps(
 
                 ui.spacing_mut().item_spacing.y = SP_SM;
                 for group in groups {
-                    let (target, dragged) = draw_app_group_row(ui, channel.id, group, all_channels);
+                    let is_being_dragged = dragged_key == Some(group.key.as_str());
+                    let (target, dragged) =
+                        draw_app_group_row(ui, channel.id, group, all_channels, is_being_dragged);
                     if let Some(target_ch) = target {
                         reassign = Some((group.key.clone(), group.session_ids.clone(), target_ch));
                     }
@@ -1264,12 +1340,15 @@ fn draw_app_group_row(
     current_channel: ChannelId,
     group: &AppGroup,
     all_channels: &[Channel],
+    is_being_dragged: bool,
 ) -> (Option<ChannelId>, bool) {
     let mut target_channel = None;
     let mut drag_started = false;
+    let alpha = if is_being_dragged { 0.35 } else { 1.0 };
+
     ui.horizontal(|ui| {
         // Rounded initial badge (replaces plain square until Win32 .exe icon extraction lands in rustmix-audio).
-        let chip_color = session_chip_color(&group.key);
+        let chip_color = session_chip_color(&group.key).linear_multiply(alpha);
         let (badge_rect, badge_resp) =
             ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click_and_drag());
         ui.painter().rect_filled(badge_rect, 4.0, chip_color);
@@ -1283,7 +1362,7 @@ fn draw_app_group_row(
             egui::Align2::CENTER_CENTER,
             initial,
             egui::FontId::proportional(10.0),
-            Palette::BG,
+            Palette::BG.linear_multiply(alpha),
         );
 
         let label_text = if group.session_ids.len() > 1 {
@@ -1296,7 +1375,7 @@ fn draw_app_group_row(
             egui::Label::new(
                 egui::RichText::new(label_text)
                     .size(11.5)
-                    .color(Palette::TEXT),
+                    .color(Palette::TEXT.linear_multiply(alpha)),
             )
             .truncate()
             .sense(egui::Sense::click_and_drag()),
@@ -1304,7 +1383,7 @@ fn draw_app_group_row(
         if resp.drag_started() || badge_resp.drag_started() {
             drag_started = true;
         }
-        if resp.hovered() || badge_resp.hovered() {
+        if !is_being_dragged && (resp.hovered() || badge_resp.hovered()) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
         resp.on_hover_text(format!(
@@ -1414,11 +1493,24 @@ fn compact_device_name(name: &str) -> &str {
     trimmed
 }
 
-/// Groups multiple WASAPI sessions belonging to the same app (e.g. `Discord ×2`), skipping system processes.
+/// Hides Windows system processes and `RustMix` itself from the mixer's app list.
+fn is_hidden_session(session: &AudioSession) -> bool {
+    if session.pid == std::process::id() {
+        return true;
+    }
+    let name = session.display_name.trim().to_ascii_lowercase();
+    let path = session.app_path.to_ascii_lowercase();
+    if name == "rustmix" || name == "rustmix.exe" || path.ends_with("rustmix.exe") {
+        return true;
+    }
+    is_system_session(session.pid, &session.app_path, &session.display_name)
+}
+
+/// Groups multiple WASAPI sessions belonging to the same app (e.g. `Discord ×2`), skipping hidden processes.
 fn group_sessions(sessions: &[&AudioSession]) -> Vec<AppGroup> {
     let mut map: BTreeMap<String, AppGroup> = BTreeMap::new();
     for session in sessions {
-        if is_system_session(session.pid, &session.app_path, &session.display_name) {
+        if is_hidden_session(session) {
             continue;
         }
         let label = friendly_session_name(session);
