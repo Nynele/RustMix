@@ -439,6 +439,19 @@ struct DragState {
 }
 
 #[derive(Clone, Debug)]
+struct DmDragState {
+    name: String,
+    source_idx: usize,
+    target_idx: Option<usize>,
+    target_name: Option<String>,
+    connector: device_manager::DeviceConnector,
+    connected: bool,
+    x: f64,
+    y: f64,
+    start_y: f64,
+}
+
+#[derive(Clone, Debug)]
 enum Msg {
     Noop,
     Tick,
@@ -546,6 +559,9 @@ enum Msg {
     ToggleColorWheel,
     ResetAccent,
     ToggleSettingsSection(usize),
+    OpenSettingsCategory(Option<SettingsCategory>),
+    OpenDeviceManagerForChannel(ChannelId),
+    HoverSettingsCategory(Option<SettingsCategory>),
     HoverNav(Option<&'static str>),
     HoverLogo(bool),
     HoverUpdate(bool),
@@ -561,10 +577,22 @@ enum Msg {
         name: String,
         delta: isize,
     },
-    StartDeviceDrag(String),
+    StartDeviceDrag {
+        name: String,
+        source_idx: usize,
+        connector: device_manager::DeviceConnector,
+        connected: bool,
+        x: f64,
+        y: f64,
+    },
+    MoveDeviceDrag {
+        x: f64,
+        y: f64,
+    },
+    HoverDeviceRow(Option<usize>),
     DropDevicePriority {
         channel: ChannelId,
-        target_index: usize,
+        target_name: Option<String>,
     },
     EndDeviceDrag,
     ToggleDropdown(DropdownId),
@@ -584,6 +612,13 @@ enum DropdownId {
     Theme,
     Backdrop,
     UpdateChannel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsCategory {
+    Application,
+    System,
+    Devices,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -636,6 +671,7 @@ struct RustMixWinUi {
     pending_defaults_rx:
         Option<std::sync::mpsc::Receiver<Result<DefaultEndpointStatus, rustmix_audio::AudioError>>>,
     last_defaults_retry: Option<Instant>,
+    last_device_auto_check: Instant,
     page: Page,
     pane_open: bool,
     pane_w_anim: f64,
@@ -643,8 +679,11 @@ struct RustMixWinUi {
     tour_step: Option<usize>,
     show_color_wheel: bool,
     settings_open: [bool; 5],
+    settings_category: Option<SettingsCategory>,
+    hovered_settings_cat: Option<SettingsCategory>,
     dm_channel: ChannelId,
-    dm_drag_device: Option<String>,
+    dm_drag: Option<DmDragState>,
+    dm_hover_row: Option<usize>,
     hovered_nav: Option<&'static str>,
     nav_hover_y: f64,
     nav_hover_target_y: f64,
@@ -744,6 +783,101 @@ impl RustMixWinUi {
             });
     }
 
+    /// Apply Device Manager priority across all channels and rebind the physical WASAPI bridge.
+    ///
+    /// Runs whenever a device disconnects, reconnects, is excluded/restored, or priority changes.
+    fn apply_device_manager_priority_all_channels(&mut self) {
+        if !self.config.device_manager.auto_switch_fallback {
+            return;
+        }
+        let live_pb_names: Vec<String> = self.devices.iter().map(|d| d.name.clone()).collect();
+        let live_cap_names: Vec<String> = self
+            .capture_devices
+            .iter()
+            .map(|d| d.name.clone())
+            .collect();
+
+        for ch in [
+            ChannelId::Master,
+            ChannelId::Game,
+            ChannelId::Chat,
+            ChannelId::Media,
+            ChannelId::Aux,
+        ] {
+            if let Some(best) = self
+                .config
+                .device_manager
+                .resolve_best_device(ch, &live_pb_names)
+                && let Some(pos) = self.devices.iter().position(|d| d.name == best)
+            {
+                let changed = self.selected_device_idx.get(&ch).copied() != Some(pos);
+                if changed {
+                    self.selected_device_idx.insert(ch, pos);
+                    if ch == ChannelId::Master
+                        && let Some(dsp) = self.dsp.as_ref()
+                    {
+                        let dev = &self.devices[pos];
+                        let cur_bridge_id = dsp
+                            .target_output
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_ref()
+                            .map(|(id, _)| id.clone());
+                        if cur_bridge_id.as_deref() != Some(dev.id.as_str()) {
+                            dsp.set_physical_output(dev.id.clone(), dev.name.clone());
+                            log_line(&format!(
+                                "[device-manager] auto-switched bridge output -> \"{}\"",
+                                dev.name
+                            ));
+                        }
+                    } else {
+                        log_line(&format!(
+                            "[device-manager] auto-switched {ch:?} -> \"{}\"",
+                            self.devices[pos].name
+                        ));
+                    }
+                } else if ch == ChannelId::Master
+                    && let Some(dsp) = self.dsp.as_ref()
+                {
+                    let dev = &self.devices[pos];
+                    let cur_bridge_id = dsp
+                        .target_output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .map(|(id, _)| id.clone());
+                    if cur_bridge_id.as_deref() != Some(dev.id.as_str()) {
+                        dsp.set_physical_output(dev.id.clone(), dev.name.clone());
+                        log_line(&format!(
+                            "[device-manager] rebound bridge output -> \"{}\"",
+                            dev.name
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(best) = self
+            .config
+            .device_manager
+            .resolve_best_device(ChannelId::Mic, &live_cap_names)
+            && let Some(pos) = self.capture_devices.iter().position(|d| d.name == best)
+        {
+            let changed = self.selected_device_idx.get(&ChannelId::Mic).copied() != Some(pos);
+            if changed {
+                self.selected_device_idx.insert(ChannelId::Mic, pos);
+                if let Some(dsp) = self.dsp.as_ref() {
+                    let dev = &self.capture_devices[pos];
+                    dsp.set_physical_mic(dev.id.clone(), dev.name.clone());
+                    log_line(&format!(
+                        "[device-manager] auto-switched Mic -> \"{}\"",
+                        dev.name
+                    ));
+                }
+            }
+        }
+    }
+
     fn refresh_audio(&mut self) {
         let Some(audio) = self.audio.as_ref() else {
             return;
@@ -818,39 +952,15 @@ impl RustMixWinUi {
             self.config
                 .device_manager
                 .sync_connected_devices(&live_playback_names, &live_capture_names);
-            // Auto-switch fallback: when enabled, ensure Master/playback target is the
-            // highest-priority connected, non-excluded physical device if current is missing/excluded.
-            if self.config.device_manager.auto_switch_fallback
-                && let Some(best) = self
-                    .config
-                    .device_manager
-                    .resolve_best_device(ChannelId::Master, &live_playback_names)
-                && let Some(best_dev) = self.devices.iter().find(|d| d.name == best)
-            {
-                let cur_id = self
-                    .config
-                    .selected_devices
-                    .get(&ChannelId::Master)
-                    .cloned();
-                let cur_valid = cur_id.as_deref().is_some_and(|id| {
-                    self.devices
-                        .iter()
-                        .any(|d| d.id == id && !self.config.device_manager.is_excluded(&d.name))
-                });
-                if !cur_valid && let Some(dsp) = self.dsp.as_ref() {
-                    dsp.set_physical_output(best_dev.id.clone(), best_dev.name.clone());
-                    self.config
-                        .selected_devices
-                        .insert(ChannelId::Master, best_dev.id.clone());
-                    if let Some(pos) = self.devices.iter().position(|d| d.id == best_dev.id) {
-                        self.selected_device_idx.insert(ChannelId::Master, pos);
-                    }
-                    log_line(&format!(
-                        "[device-manager] auto-switched playback fallback to \"{}\"",
-                        best_dev.name
-                    ));
-                }
-            }
+            // Also merge ALL Windows endpoint states (incl. disconnected/non-present Bluetooth devices)
+            // with bus/interface metadata for accurate Windows-style connector icons.
+            let all_pb = rustmix_audio::enumerate_all_endpoints_with_bus(false).unwrap_or_default();
+            let all_cap = rustmix_audio::enumerate_all_endpoints_with_bus(true).unwrap_or_default();
+            self.config
+                .device_manager
+                .merge_all_endpoints_with_bus(&all_pb, &all_cap);
+            // Auto-switch fallback runs once at the end of refresh_audio() after both
+            // playback and capture lists are synced.
         }
 
         if let Ok(all_capture) = audio.list_capture_devices() {
@@ -910,37 +1020,13 @@ impl RustMixWinUi {
             self.config
                 .device_manager
                 .sync_connected_devices(&live_playback_names, &live_capture_names);
-            if self.config.device_manager.auto_switch_fallback
-                && let Some(best) = self
-                    .config
-                    .device_manager
-                    .resolve_best_device(ChannelId::Mic, &live_capture_names)
-                && let Some(best_dev) = self.capture_devices.iter().find(|d| d.name == best)
-            {
-                let cur_id = self.config.selected_devices.get(&ChannelId::Mic).cloned();
-                let cur_valid = cur_id.as_deref().is_some_and(|id| {
-                    self.capture_devices
-                        .iter()
-                        .any(|d| d.id == id && !self.config.device_manager.is_excluded(&d.name))
-                });
-                if !cur_valid && let Some(dsp) = self.dsp.as_ref() {
-                    dsp.set_physical_mic(best_dev.id.clone(), best_dev.name.clone());
-                    self.config
-                        .selected_devices
-                        .insert(ChannelId::Mic, best_dev.id.clone());
-                    if let Some(pos) = self
-                        .capture_devices
-                        .iter()
-                        .position(|d| d.id == best_dev.id)
-                    {
-                        self.selected_device_idx.insert(ChannelId::Mic, pos);
-                    }
-                    log_line(&format!(
-                        "[device-manager] auto-switched mic fallback to \"{}\"",
-                        best_dev.name
-                    ));
-                }
-            }
+            // Also merge ALL Windows endpoint states (incl. disconnected/non-present Bluetooth devices)
+            // with bus/interface metadata for accurate Windows-style connector icons.
+            let all_pb = rustmix_audio::enumerate_all_endpoints_with_bus(false).unwrap_or_default();
+            let all_cap = rustmix_audio::enumerate_all_endpoints_with_bus(true).unwrap_or_default();
+            self.config
+                .device_manager
+                .merge_all_endpoints_with_bus(&all_pb, &all_cap);
         }
 
         if let Ok(status) = audio.check_rustmix_defaults() {
@@ -950,6 +1036,7 @@ impl RustMixWinUi {
             }
         }
 
+        self.apply_device_manager_priority_all_channels();
         self.refresh_sessions_only();
     }
 
@@ -1696,7 +1783,7 @@ impl RustMixWinUi {
                         .unwrap_or(0.0)
                         .clamp(0.0, 1.0)
                 };
-                let meter_h = 260.0_f64;
+                let meter_h = current_fader_height();
                 let meter_fill_h = (f64::from(meter_peak) * meter_h).clamp(0.0, meter_h);
                 let hold_top =
                     ((1.0 - f64::from(hold_peak)) * meter_h - 1.0).clamp(0.0, meter_h - 2.0);
@@ -1938,7 +2025,7 @@ impl RustMixWinUi {
                     })
                     .border_thickness(if is_drop_target { 2.0 } else { 1.0 })
                     .corner_radius(8.0)
-                    .padding(12.0)
+                    .padding(10.0)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .vertical_alignment(VerticalAlignment::Stretch)
                     .grid_column(i32::try_from(idx).unwrap_or(0))
@@ -1961,9 +2048,9 @@ impl RustMixWinUi {
                                 GridLength::Auto,
                                 GridLength::Auto,
                                 GridLength::Auto,
-                                GridLength::Pixel(104.0),
+                                GridLength::Pixel(86.0),
                             ])
-                            .row_spacing(8.0)
+                            .row_spacing(6.0)
                             .children((
                                 Grid::new()
                                     .columns([GridLength::Star(1.0), GridLength::Auto])
@@ -2915,13 +3002,24 @@ impl RustMixWinUi {
         let lang = self.config.language;
         match id {
             DropdownId::Device(ch_id) => {
-                let names = if ch_id == ChannelId::Mic {
-                    self.cached_capture_names.clone()
+                let live_devs = if ch_id == ChannelId::Mic {
+                    &self.capture_devices
                 } else {
-                    self.cached_playback_names.clone()
+                    &self.devices
                 };
-                let sel = self.selected_device_idx.get(&ch_id).copied();
-                (names, sel)
+                let sel_raw = self.selected_device_idx.get(&ch_id).copied();
+                let mut names = Vec::new();
+                let mut sel_filtered = None;
+                for (raw_idx, dev) in live_devs.iter().enumerate() {
+                    if self.config.device_manager.is_excluded(&dev.name) {
+                        continue;
+                    }
+                    if sel_raw == Some(raw_idx) {
+                        sel_filtered = Some(names.len());
+                    }
+                    names.push(compact_device_name(&dev.name).to_string());
+                }
+                (names, sel_filtered)
             }
             DropdownId::EqPreset(ch_id) => {
                 let names = EQ_PRESETS
@@ -3521,7 +3619,8 @@ impl RustMixWinUi {
 
         let sidebar_w: f64 = if self.pane_open { 200.0 } else { 52.0 };
         let content_w: f64 = (win_w - sidebar_w).max(400.0);
-        let row_h: f64 = 32.0;
+        let row_h: f64 = 24.0;
+        let max_label_chars = items.iter().map(|s| s.chars().count()).max().unwrap_or(16) as f64;
 
         // Anchor each popup strictly to its own trigger column/rect (immune to click X inside trigger).
         let (raw_left, menu_w): (f64, f64) = match id {
@@ -3537,9 +3636,11 @@ impl RustMixWinUi {
                 let pad_x = 20.0;
                 let col_gap = 10.0;
                 let col_w = (content_w - pad_x * 2.0 - col_gap * 5.0) / 6.0;
-                let col_left = sidebar_w + pad_x + col_idx * (col_w + col_gap) + 12.0;
-                let trigger_w = (col_w - 24.0).max(140.0);
-                (col_left, trigger_w.max(216.0))
+                let col_left = sidebar_w + pad_x + col_idx * (col_w + col_gap) + 10.0;
+                let trigger_w = (col_w - 20.0).max(140.0);
+                // Auto-fit width tightly to longest device name so full names display with no waste.
+                let fit_w = (max_label_chars * 7.2 + 44.0).clamp(trigger_w.max(180.0), 420.0);
+                (col_left, fit_w)
             }
             DropdownId::EqPreset(_) => {
                 // EQ Preset sits immediately left of the On/Off toggle + Reset button in the card header.
@@ -3570,13 +3671,19 @@ impl RustMixWinUi {
                 (sidebar_w + CHANNEL_PAGE_PADDING + 16.0, col_w)
             }
         };
-        let actual_h: f64 =
-            (items.len() as f64) * row_h + ((items.len().saturating_sub(1)) as f64) * 2.0 + 8.0;
+        let extra_footer_h = if matches!(id, DropdownId::Device(_)) {
+            row_h + 3.0
+        } else {
+            0.0
+        };
+        let actual_h: f64 = (items.len() as f64) * row_h + extra_footer_h + 6.0;
         let left = raw_left.clamp(12.0, (win_w - menu_w - 12.0).max(12.0));
         // Native WinUI style: subtract the WinUI frame titlebar offset so every popup hugs its trigger (4px gap).
         const FRAME_TOP_OFFSET: f64 = 26.0;
         let ay_local = (ay - FRAME_TOP_OFFSET).max(0.0);
         let (trigger_top, trigger_bottom): (f64, f64) = match id {
+            // Mixer Device dropdown triggers sit at a fixed Y below the header + channel label.
+            DropdownId::Device(_) => (134.0, 166.0),
             DropdownId::EqPreset(_) => (92.0, 124.0),
             _ => (ay_local - 14.0, ay_local + 14.0),
         };
@@ -3659,7 +3766,52 @@ impl RustMixWinUi {
                 );
             rows.push(row.into());
         }
-        let list = StackPanel::new().spacing(2.0).children(rows);
+        if let DropdownId::Device(ch_id) = id {
+            rows.push(
+                Rectangle::new()
+                    .height(1.0)
+                    .fill(menu_border)
+                    .margin(windows_reactor::Thickness::new(6.0, 1.0, 6.0, 1.0))
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .into(),
+            );
+            rows.push(
+                Border::new()
+                    .height(row_h)
+                    .corner_radius(5.0)
+                    .padding(windows_reactor::Thickness::new(10.0, 0.0, 10.0, 0.0))
+                    .background(Color {
+                        a: 0,
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                    })
+                    .pointer_cursor(InputSystemCursorShape::Arrow)
+                    .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
+                        Msg::OpenDeviceManagerForChannel(ch_id)
+                    }))
+                    .content(
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(7.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .children((
+                                FontIcon::new()
+                                    .glyph("\u{E713}")
+                                    .font_size(12.0)
+                                    .foreground(accent)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                                TextBlock::new()
+                                    .text(self.config.language.tr("Configure…", "Configurar…"))
+                                    .font_size(12.0)
+                                    .foreground(accent)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                            )),
+                    )
+                    .into(),
+            );
+        }
+        let list = StackPanel::new().spacing(0.0).children(rows);
 
         let menu = Border::new()
             .width(menu_w)
@@ -3667,7 +3819,7 @@ impl RustMixWinUi {
             .border_thickness(1.0)
             .border_brush(menu_border)
             .background(menu_bg)
-            .padding(4.0)
+            .padding(3.0)
             .pointer_cursor(InputSystemCursorShape::Arrow)
             .content(list)
             .margin(windows_reactor::Thickness::new(left, top, 0.0, 0.0))
@@ -4757,10 +4909,21 @@ impl RustMixWinUi {
             );
         } else {
             for (idx, entry) in entries.into_iter().enumerate() {
-                let is_dragging = self
-                    .dm_drag_device
-                    .as_deref()
-                    .is_some_and(|d| d.eq_ignore_ascii_case(&entry.name));
+                let drag_ref = self.dm_drag.as_ref();
+                let is_dragging =
+                    drag_ref.is_some_and(|d| d.name.eq_ignore_ascii_case(&entry.name));
+                let active_target_idx = drag_ref.and_then(|d| d.target_idx);
+                let drag_source_idx = drag_ref.map(|d| d.source_idx);
+                let is_hovered = self.dm_hover_row == Some(idx);
+                let is_drop_target = drag_ref.is_some()
+                    && !is_dragging
+                    && active_target_idx.unwrap_or(usize::MAX) == idx;
+                let indicator_above =
+                    is_drop_target && drag_source_idx.is_some_and(|src| idx < src);
+                let indicator_below =
+                    is_drop_target && drag_source_idx.is_some_and(|src| idx > src);
+                let es = lang == AppLanguage::Spanish;
+                let connector = entry.connector;
                 let role_badge = if entry.connected {
                     connected_seen += 1;
                     match connected_seen {
@@ -4786,7 +4949,38 @@ impl RustMixWinUi {
                         b: 158,
                     }
                 };
+                let icon_box_bg = if entry.connected {
+                    Color {
+                        a: if is_dark { 30 } else { 20 },
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                    }
+                } else {
+                    Color {
+                        a: if is_dark { 18 } else { 12 },
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                    }
+                };
+                let icon_fg = if entry.connected {
+                    if connector == device_manager::DeviceConnector::Bluetooth {
+                        Color {
+                            a: 255,
+                            r: 86,
+                            g: 166,
+                            b: 255,
+                        }
+                    } else {
+                        text_fg
+                    }
+                } else {
+                    self.muted_text()
+                };
                 let name_drag = entry.name.clone();
+                let name_drop = entry.name.clone();
+                let entry_connected = entry.connected;
                 let name_up = entry.name.clone();
                 let name_down = entry.name.clone();
                 let name_excl = entry.name.clone();
@@ -4823,106 +5017,204 @@ impl RustMixWinUi {
                     Rectangle::new().width(0.0).height(0.0).into()
                 };
 
+                let row_bg_eff = if is_drop_target {
+                    Color {
+                        a: if is_dark { 44 } else { 28 },
+                        r: accent.r,
+                        g: accent.g,
+                        b: accent.b,
+                    }
+                } else if is_hovered {
+                    if is_dark {
+                        Color {
+                            a: 38,
+                            r: 255,
+                            g: 255,
+                            b: 255,
+                        }
+                    } else {
+                        Color {
+                            a: 24,
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                        }
+                    }
+                } else {
+                    row_bg
+                };
+
+                let row_border = if is_drop_target || is_dragging {
+                    accent
+                } else if is_hovered {
+                    Color {
+                        a: if is_dark { 58 } else { 42 },
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                    }
+                } else {
+                    subtle_border
+                };
+
+                let drop_indicator_top: View = if indicator_above {
+                    Rectangle::new()
+                        .height(2.5)
+                        .fill(accent)
+                        .radius_x(1.25)
+                        .radius_y(1.25)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .into()
+                } else {
+                    Rectangle::new().height(0.0).into()
+                };
+                let drop_indicator_bottom: View = if indicator_below {
+                    Rectangle::new()
+                        .height(2.5)
+                        .fill(accent)
+                        .radius_x(1.25)
+                        .radius_y(1.25)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .into()
+                } else {
+                    Rectangle::new().height(0.0).into()
+                };
+
+                let row_card = Border::new()
+                    .corner_radius(7.0)
+                    .padding(windows_reactor::Thickness::new(10.0, 7.0, 8.0, 7.0))
+                    .background(row_bg_eff)
+                    .border_brush(row_border)
+                    .border_thickness(if is_drop_target { 1.5 } else { 1.0 })
+                    .opacity(if is_dragging { 0.40 } else { 1.0 })
+                    .pointer_cursor(InputSystemCursorShape::Arrow)
+                    .on_pointer_entered(
+                        ctx.callback(move |_: PointerEventInfo| Msg::HoverDeviceRow(Some(idx))),
+                    )
+                    .on_pointer_exited(
+                        ctx.callback(move |_: PointerEventInfo| Msg::HoverDeviceRow(None)),
+                    )
+                    .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
+                        Msg::StartDeviceDrag {
+                            name: name_drag.clone(),
+                            source_idx: idx,
+                            connector,
+                            connected: entry_connected,
+                            x: ev.window_x,
+                            y: ev.window_y,
+                        }
+                    }))
+                    .on_pointer_released(ctx.callback(move |_: PointerEventInfo| {
+                        Msg::DropDevicePriority {
+                            channel: active_ch,
+                            target_name: Some(name_drop.clone()),
+                        }
+                    }))
+                    .content(
+                        Grid::new()
+                            .columns([
+                                GridLength::Auto,
+                                GridLength::Auto,
+                                GridLength::Auto,
+                                GridLength::Auto,
+                                GridLength::Star(1.0),
+                                GridLength::Auto,
+                                GridLength::Auto,
+                            ])
+                            .column_spacing(9.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .children((
+                                FontIcon::new()
+                                    .glyph("\u{E700}")
+                                    .font_size(11.0)
+                                    .foreground(if is_hovered {
+                                        text_fg
+                                    } else {
+                                        self.muted_text()
+                                    })
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(0),
+                                TextBlock::new()
+                                    .text(format!("{}", idx + 1))
+                                    .font_size(11.5)
+                                    .foreground(self.muted_text())
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(1),
+                                Border::new()
+                                    .width(28.0)
+                                    .height(28.0)
+                                    .corner_radius(6.0)
+                                    .background(icon_box_bg)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(2)
+                                    .content(
+                                        FontIcon::new()
+                                            .glyph(connector.glyph())
+                                            .font_size(14.0)
+                                            .foreground(icon_fg)
+                                            .horizontal_alignment(HorizontalAlignment::Center)
+                                            .vertical_alignment(VerticalAlignment::Center),
+                                    ),
+                                Ellipse::new()
+                                    .width(7.0)
+                                    .height(7.0)
+                                    .fill(dot_color)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(3),
+                                StackPanel::new()
+                                    .spacing(1.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(4)
+                                    .children((
+                                        TextBlock::new()
+                                            .text(entry.name)
+                                            .font_size(12.5)
+                                            .foreground(if entry.connected {
+                                                text_fg
+                                            } else {
+                                                self.muted_text()
+                                            }),
+                                        TextBlock::new()
+                                            .text(connector.label(es))
+                                            .font_size(10.5)
+                                            .foreground(self.muted_text()),
+                                    )),
+                                Border::new()
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .content(badge_view)
+                                    .grid_column(5),
+                                StackPanel::new()
+                                    .orientation(Orientation::Horizontal)
+                                    .spacing(4.0)
+                                    .grid_column(6)
+                                    .children((
+                                        Button::new().content("↑").is_enabled(idx > 0).on_click(
+                                            ctx.message(Msg::MoveDevicePriority {
+                                                channel: active_ch,
+                                                name: name_up,
+                                                delta: -1,
+                                            }),
+                                        ),
+                                        Button::new()
+                                            .content("↓")
+                                            .is_enabled(idx + 1 < total)
+                                            .on_click(ctx.message(Msg::MoveDevicePriority {
+                                                channel: active_ch,
+                                                name: name_down,
+                                                delta: 1,
+                                            })),
+                                        Button::new()
+                                            .content(lang.tr("Exclude", "Excluir"))
+                                            .on_click(ctx.message(Msg::ExcludeDevice(name_excl))),
+                                    )),
+                            )),
+                    );
+
                 priority_rows.push(
-                    Border::new()
-                        .corner_radius(7.0)
-                        .padding(windows_reactor::Thickness::new(10.0, 7.0, 8.0, 7.0))
-                        .background(if is_dragging {
-                            Color {
-                                a: if is_dark { 52 } else { 34 },
-                                r: accent.r,
-                                g: accent.g,
-                                b: accent.b,
-                            }
-                        } else {
-                            row_bg
-                        })
-                        .border_brush(if is_dragging { accent } else { subtle_border })
-                        .border_thickness(1.0)
-                        .pointer_cursor(InputSystemCursorShape::Arrow)
-                        .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
-                            Msg::StartDeviceDrag(name_drag.clone())
-                        }))
-                        .on_pointer_released(ctx.callback(move |_: PointerEventInfo| {
-                            Msg::DropDevicePriority {
-                                channel: active_ch,
-                                target_index: idx,
-                            }
-                        }))
-                        .content(
-                            Grid::new()
-                                .columns([
-                                    GridLength::Auto,
-                                    GridLength::Auto,
-                                    GridLength::Auto,
-                                    GridLength::Star(1.0),
-                                    GridLength::Auto,
-                                    GridLength::Auto,
-                                ])
-                                .column_spacing(9.0)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .children((
-                                    FontIcon::new()
-                                        .glyph("\u{E700}")
-                                        .font_size(11.0)
-                                        .foreground(self.muted_text())
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .grid_column(0),
-                                    TextBlock::new()
-                                        .text(format!("{}", idx + 1))
-                                        .font_size(11.5)
-                                        .foreground(self.muted_text())
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .grid_column(1),
-                                    Ellipse::new()
-                                        .width(8.0)
-                                        .height(8.0)
-                                        .fill(dot_color)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .grid_column(2),
-                                    TextBlock::new()
-                                        .text(entry.name)
-                                        .font_size(12.5)
-                                        .foreground(if entry.connected {
-                                            text_fg
-                                        } else {
-                                            self.muted_text()
-                                        })
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .grid_column(3),
-                                    Border::new()
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .content(badge_view)
-                                        .grid_column(4),
-                                    StackPanel::new()
-                                        .orientation(Orientation::Horizontal)
-                                        .spacing(4.0)
-                                        .grid_column(5)
-                                        .children((
-                                            Button::new()
-                                                .content("↑")
-                                                .is_enabled(idx > 0)
-                                                .on_click(ctx.message(Msg::MoveDevicePriority {
-                                                    channel: active_ch,
-                                                    name: name_up,
-                                                    delta: -1,
-                                                })),
-                                            Button::new()
-                                                .content("↓")
-                                                .is_enabled(idx + 1 < total)
-                                                .on_click(ctx.message(Msg::MoveDevicePriority {
-                                                    channel: active_ch,
-                                                    name: name_down,
-                                                    delta: 1,
-                                                })),
-                                            Button::new()
-                                                .content(lang.tr("Exclude", "Excluir"))
-                                                .on_click(
-                                                    ctx.message(Msg::ExcludeDevice(name_excl)),
-                                                ),
-                                        )),
-                                )),
-                        )
+                    StackPanel::new()
+                        .spacing(3.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .children((drop_indicator_top, row_card, drop_indicator_bottom))
                         .into(),
                 );
             }
@@ -4943,6 +5235,8 @@ impl RustMixWinUi {
                 .iter()
                 .map(|name| {
                     let restore_name = name.clone();
+                    let excl_conn = dm.connector_for(name, active_ch == ChannelId::Mic);
+                    let es = lang == AppLanguage::Spanish;
                     Border::new()
                         .corner_radius(7.0)
                         .padding(windows_reactor::Thickness::new(10.0, 6.0, 8.0, 6.0))
@@ -4951,20 +5245,52 @@ impl RustMixWinUi {
                         .border_thickness(1.0)
                         .content(
                             Grid::new()
-                                .columns([GridLength::Star(1.0), GridLength::Auto])
-                                .column_spacing(8.0)
+                                .columns([
+                                    GridLength::Auto,
+                                    GridLength::Star(1.0),
+                                    GridLength::Auto,
+                                ])
+                                .column_spacing(9.0)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .children((
-                                    TextBlock::new()
-                                        .text(name.clone())
-                                        .font_size(12.5)
-                                        .foreground(self.muted_text())
+                                    Border::new()
+                                        .width(26.0)
+                                        .height(26.0)
+                                        .corner_radius(6.0)
+                                        .background(Color {
+                                            a: if is_dark { 18 } else { 12 },
+                                            r: 255,
+                                            g: 255,
+                                            b: 255,
+                                        })
                                         .vertical_alignment(VerticalAlignment::Center)
-                                        .grid_column(0),
+                                        .grid_column(0)
+                                        .content(
+                                            FontIcon::new()
+                                                .glyph(excl_conn.glyph())
+                                                .font_size(13.0)
+                                                .foreground(self.muted_text())
+                                                .horizontal_alignment(HorizontalAlignment::Center)
+                                                .vertical_alignment(VerticalAlignment::Center),
+                                        ),
+                                    StackPanel::new()
+                                        .spacing(1.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(1)
+                                        .children((
+                                            TextBlock::new()
+                                                .text(name.clone())
+                                                .font_size(12.5)
+                                                .foreground(self.muted_text()),
+                                            TextBlock::new()
+                                                .text(excl_conn.label(es))
+                                                .font_size(10.5)
+                                                .foreground(self.muted_text()),
+                                        )),
                                     Button::new()
                                         .content(lang.tr("Restore", "Restaurar"))
                                         .on_click(ctx.message(Msg::RestoreDevice(restore_name)))
-                                        .grid_column(1),
+                                        .grid_column(2),
                                 )),
                         )
                         .into()
@@ -4974,7 +5300,16 @@ impl RustMixWinUi {
 
         Border::new()
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .on_pointer_released(ctx.callback(|_: PointerEventInfo| Msg::EndDeviceDrag))
+            .on_pointer_moved(ctx.callback(|ev: PointerEventInfo| Msg::MoveDeviceDrag {
+                x: ev.window_x,
+                y: ev.window_y,
+            }))
+            .on_pointer_released(ctx.callback(move |_: PointerEventInfo| {
+                Msg::DropDevicePriority {
+                    channel: active_ch,
+                    target_name: None,
+                }
+            }))
             .content(
                 StackPanel::new()
                     .spacing(12.0)
@@ -5404,6 +5739,333 @@ impl RustMixWinUi {
             ))
             .into();
 
+        let is_dark = self.config.effective_theme() != ThemeMode::Light;
+        let heading_fg = if is_dark {
+            Color {
+                a: 255,
+                r: 242,
+                g: 244,
+                b: 248,
+            }
+        } else {
+            Color {
+                a: 255,
+                r: 22,
+                g: 24,
+                b: 30,
+            }
+        };
+
+        let page_content: View = if let Some(cat) = self.settings_category {
+            let (cat_glyph, cat_title, cat_sub, cat_body): (&'static str, &str, &str, View) =
+                match cat {
+                    SettingsCategory::Application => (
+                        "\u{E790}",
+                        lang.tr("Application", "Aplicación"),
+                        lang.tr(
+                            "Appearance, window material, accent colour, language, and debug status",
+                            "Apariencia, material de ventana, color de acento, idioma y depuración",
+                        ),
+                        StackPanel::new()
+                            .spacing(16.0)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .children((
+                                general_body,
+                                Rectangle::new()
+                                    .height(1.0)
+                                    .fill(self.card_border())
+                                    .horizontal_alignment(HorizontalAlignment::Stretch),
+                                appearance_body,
+                            ))
+                            .into(),
+                    ),
+                    SettingsCategory::System => (
+                        "\u{E7E8}",
+                        lang.tr("System", "Sistema"),
+                        lang.tr(
+                            "Updates, Windows startup, and system tray behavior",
+                            "Actualizaciones, inicio con Windows y comportamiento en bandeja",
+                        ),
+                        StackPanel::new()
+                            .spacing(16.0)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .children((
+                                updates_body,
+                                Rectangle::new()
+                                    .height(1.0)
+                                    .fill(self.card_border())
+                                    .horizontal_alignment(HorizontalAlignment::Stretch),
+                                startup_body,
+                            ))
+                            .into(),
+                    ),
+                    SettingsCategory::Devices => (
+                        "\u{E7F4}",
+                        lang.tr("Devices", "Dispositivos"),
+                        lang.tr(
+                            "Device Manager: per-channel priority, disconnected history, fallback & exclusions",
+                            "Gestor de dispositivos: prioridad por canal, historial, respaldo y exclusiones",
+                        ),
+                        self.build_device_manager_body(ctx),
+                    ),
+                };
+
+            let back_btn = Border::new()
+                .width(34.0)
+                .height(34.0)
+                .corner_radius(6.0)
+                .background(if is_dark {
+                    Color {
+                        a: 24,
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                    }
+                } else {
+                    Color {
+                        a: 18,
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                    }
+                })
+                .border_brush(self.card_border())
+                .border_thickness(1.0)
+                .vertical_alignment(VerticalAlignment::Center)
+                .pointer_cursor(InputSystemCursorShape::Arrow)
+                .on_pointer_pressed(
+                    ctx.callback(|_: PointerEventInfo| Msg::OpenSettingsCategory(None)),
+                )
+                .content(
+                    FontIcon::new()
+                        .glyph("\u{E72B}")
+                        .font_size(14.0)
+                        .foreground(heading_fg)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                );
+
+            let breadcrumb_root = Border::new()
+                .background(Color {
+                    a: 1,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                })
+                .pointer_cursor(InputSystemCursorShape::Arrow)
+                .vertical_alignment(VerticalAlignment::Center)
+                .on_pointer_pressed(
+                    ctx.callback(|_: PointerEventInfo| Msg::OpenSettingsCategory(None)),
+                )
+                .content(
+                    TextBlock::new()
+                        .text(lang.tr("Settings", "Ajustes"))
+                        .font_size(24.0)
+                        .foreground(self.muted_text())
+                        .vertical_alignment(VerticalAlignment::Center),
+                );
+
+            StackPanel::new()
+                .spacing(16.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            back_btn,
+                            breadcrumb_root,
+                            FontIcon::new()
+                                .glyph("\u{E76C}")
+                                .font_size(13.0)
+                                .foreground(self.muted_text())
+                                .vertical_alignment(VerticalAlignment::Center),
+                            TextBlock::new()
+                                .text(cat_title)
+                                .font_size(26.0)
+                                .foreground(heading_fg)
+                                .vertical_alignment(VerticalAlignment::Center),
+                        )),
+                    self.settings_card(
+                        StackPanel::new()
+                            .spacing(14.0)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .children((
+                                StackPanel::new()
+                                    .orientation(Orientation::Horizontal)
+                                    .spacing(12.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .children((
+                                        FontIcon::new()
+                                            .glyph(cat_glyph)
+                                            .font_size(18.0)
+                                            .foreground(accent)
+                                            .vertical_alignment(VerticalAlignment::Center),
+                                        StackPanel::new().spacing(2.0).children((
+                                            TextBlock::new()
+                                                .text(cat_title)
+                                                .font_size(16.0)
+                                                .foreground(heading_fg),
+                                            TextBlock::new()
+                                                .text(cat_sub)
+                                                .font_size(12.0)
+                                                .foreground(self.muted_text()),
+                                        )),
+                                    )),
+                                Rectangle::new()
+                                    .height(1.0)
+                                    .fill(self.card_border())
+                                    .horizontal_alignment(HorizontalAlignment::Stretch),
+                                cat_body,
+                            ))
+                            .into(),
+                    ),
+                ))
+                .into()
+        } else {
+            let categories: [(SettingsCategory, &'static str, &str, &str); 3] = [
+                (
+                    SettingsCategory::Application,
+                    "\u{E790}",
+                    lang.tr("Application", "Aplicación"),
+                    lang.tr(
+                        "Appearance, window material, accent colour, language, and debug status",
+                        "Apariencia, material de ventana, color de acento, idioma y depuración",
+                    ),
+                ),
+                (
+                    SettingsCategory::System,
+                    "\u{E7E8}",
+                    lang.tr("System", "Sistema"),
+                    lang.tr(
+                        "Updates, Windows startup, and system tray behavior",
+                        "Actualizaciones, inicio con Windows y comportamiento en bandeja",
+                    ),
+                ),
+                (
+                    SettingsCategory::Devices,
+                    "\u{E7F4}",
+                    lang.tr("Devices", "Dispositivos"),
+                    lang.tr(
+                        "Device Manager: per-channel priority, disconnected history, fallback & exclusions",
+                        "Gestor de dispositivos: prioridad por canal, historial, respaldo y exclusiones",
+                    ),
+                ),
+            ];
+            let cards: Vec<View> = categories
+                .into_iter()
+                .map(|(cat, glyph, title, sub)| {
+                    let hovered = self.hovered_settings_cat == Some(cat);
+                    Border::new()
+                        .corner_radius(10.0)
+                        .padding(windows_reactor::Thickness::new(18.0, 16.0, 16.0, 16.0))
+                        .background(if hovered {
+                            if is_dark {
+                                Color {
+                                    a: 42,
+                                    r: 255,
+                                    g: 255,
+                                    b: 255,
+                                }
+                            } else {
+                                Color {
+                                    a: 24,
+                                    r: 0,
+                                    g: 0,
+                                    b: 0,
+                                }
+                            }
+                        } else {
+                            self.card_bg()
+                        })
+                        .border_brush(if hovered { accent } else { self.card_border() })
+                        .border_thickness(1.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .pointer_cursor(InputSystemCursorShape::Arrow)
+                        .on_pointer_entered(ctx.callback(move |_: PointerEventInfo| {
+                            Msg::HoverSettingsCategory(Some(cat))
+                        }))
+                        .on_pointer_exited(
+                            ctx.callback(|_: PointerEventInfo| Msg::HoverSettingsCategory(None)),
+                        )
+                        .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
+                            Msg::OpenSettingsCategory(Some(cat))
+                        }))
+                        .content(
+                            Grid::new()
+                                .columns([
+                                    GridLength::Auto,
+                                    GridLength::Star(1.0),
+                                    GridLength::Auto,
+                                ])
+                                .column_spacing(16.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .children((
+                                    Border::new()
+                                        .width(40.0)
+                                        .height(40.0)
+                                        .corner_radius(8.0)
+                                        .background(Color {
+                                            a: if is_dark { 36 } else { 24 },
+                                            r: accent.r,
+                                            g: accent.g,
+                                            b: accent.b,
+                                        })
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .content(
+                                            FontIcon::new()
+                                                .glyph(glyph)
+                                                .font_size(18.0)
+                                                .foreground(accent)
+                                                .horizontal_alignment(HorizontalAlignment::Center)
+                                                .vertical_alignment(VerticalAlignment::Center),
+                                        )
+                                        .grid_column(0),
+                                    StackPanel::new()
+                                        .spacing(3.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(1)
+                                        .children((
+                                            TextBlock::new()
+                                                .text(title)
+                                                .font_size(15.5)
+                                                .foreground(heading_fg),
+                                            TextBlock::new()
+                                                .text(sub)
+                                                .font_size(12.0)
+                                                .foreground(self.muted_text()),
+                                        )),
+                                    FontIcon::new()
+                                        .glyph("\u{E76C}")
+                                        .font_size(12.0)
+                                        .foreground(if hovered {
+                                            accent
+                                        } else {
+                                            self.muted_text()
+                                        })
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(2),
+                                )),
+                        )
+                        .into()
+                })
+                .collect();
+
+            StackPanel::new()
+                .spacing(10.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    TextBlock::new()
+                        .text(lang.tr("Settings", "Ajustes"))
+                        .font_size(28.0)
+                        .foreground(heading_fg),
+                    Rectangle::new().height(4.0).width(0.0),
+                    StackPanel::new().spacing(10.0).children(cards),
+                ))
+                .into()
+        };
+
         ScrollViewer::new()
             .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
@@ -5412,71 +6074,7 @@ impl RustMixWinUi {
                 Border::new()
                     .padding(CHANNEL_PAGE_PADDING)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .content(
-                        StackPanel::new()
-                            .spacing(12.0)
-                            .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .children((
-                                TextBlock::new()
-                                    .text(lang.tr("Settings", "Ajustes"))
-                                    .font_size(28.0),
-                                self.collapsible_settings_section(
-                                    0,
-                                    "\u{E774}",
-                                    lang.tr("General", "General"),
-                                    lang.tr(
-                                        "Language, theme, and window material",
-                                        "Idioma, tema y material de ventana",
-                                    ),
-                                    general_body,
-                                    ctx,
-                                ),
-                                self.collapsible_settings_section(
-                                    1,
-                                    "\u{E790}",
-                                    lang.tr("Appearance & Accent", "Apariencia y acento"),
-                                    lang.tr(
-                                        "Click the logo to open the chromatic colour wheel",
-                                        "Pulsa el logo para abrir la rueda cromática",
-                                    ),
-                                    appearance_body,
-                                    ctx,
-                                ),
-                                self.collapsible_settings_section(
-                                    2,
-                                    "\u{E7E8}",
-                                    lang.tr("Startup & System Tray", "Inicio y bandeja"),
-                                    lang.tr(
-                                        "Windows launch and background behavior",
-                                        "Inicio con Windows y comportamiento en segundo plano",
-                                    ),
-                                    startup_body,
-                                    ctx,
-                                ),
-                                self.collapsible_settings_section(
-                                    3,
-                                    "\u{E896}",
-                                    lang.tr("Updates", "Actualizaciones"),
-                                    lang.tr(
-                                        "Release channel, changelog, and SHA-256 verification",
-                                        "Canal de versión, novedades y verificación SHA-256",
-                                    ),
-                                    updates_body,
-                                    ctx,
-                                ),
-                                self.collapsible_settings_section(
-                                    4,
-                                    "\u{E7F4}",
-                                    lang.tr("Device Manager", "Gestor de dispositivos"),
-                                    lang.tr(
-                                        "Per-channel priority, disconnected history, fallback & exclusions",
-                                        "Prioridad por canal, historial desconectado, respaldo y exclusiones",
-                                    ),
-                                    self.build_device_manager_body(ctx),
-                                    ctx,
-                                ),
-                            )),
-                    ),
+                    .content(page_content),
             )
             .into()
     }
@@ -5740,6 +6338,7 @@ impl Component for RustMixWinUi {
             pending_auto_defaults_until: None,
             pending_defaults_rx: None,
             last_defaults_retry: None,
+            last_device_auto_check: Instant::now(),
             page: Page::Mixer,
             pane_open: true,
             pane_w_anim: 200.0,
@@ -5747,8 +6346,11 @@ impl Component for RustMixWinUi {
             tour_step: None,
             show_color_wheel: false,
             settings_open: [true, true, false, false, true],
+            settings_category: None,
+            hovered_settings_cat: None,
             dm_channel: ChannelId::Master,
-            dm_drag_device: None,
+            dm_drag: None,
+            dm_hover_row: None,
             hovered_nav: None,
             nav_hover_y: 0.0,
             nav_hover_target_y: 0.0,
@@ -5905,6 +6507,66 @@ impl Component for RustMixWinUi {
                         "[startup] ui_adopted_runtime={startup_elapsed} ms ({})",
                         self.virtual_status
                     ));
+                }
+                // Live hot-plug check: detect disconnected/reconnected headphones & mics every ~1.2s
+                // and auto-switch ALL channels + physical WASAPI bridge immediately.
+                if self.last_device_auto_check.elapsed() >= Duration::from_millis(1200)
+                    && let Some(audio) = self.audio.as_ref()
+                {
+                    self.last_device_auto_check = Instant::now();
+                    let new_pb: Vec<AudioDevice> = audio
+                        .list_devices()
+                        .ok()
+                        .map(|list| {
+                            list.into_iter()
+                                .filter(|d| !is_virtual_device(&d.name))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let new_cap: Vec<AudioDevice> = audio
+                        .list_capture_devices()
+                        .ok()
+                        .map(|list| {
+                            list.into_iter()
+                                .filter(|d| !is_virtual_device(&d.name))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let pb_changed = !new_pb.is_empty()
+                        && (new_pb.len() != self.devices.len()
+                            || new_pb
+                                .iter()
+                                .zip(self.devices.iter())
+                                .any(|(a, b)| a.id != b.id));
+                    let cap_changed = new_cap.len() != self.capture_devices.len()
+                        || new_cap
+                            .iter()
+                            .zip(self.capture_devices.iter())
+                            .any(|(a, b)| a.id != b.id);
+                    if pb_changed || cap_changed {
+                        if !new_pb.is_empty() {
+                            self.devices = new_pb;
+                        }
+                        self.capture_devices = new_cap;
+                        let live_pb_names: Vec<String> =
+                            self.devices.iter().map(|d| d.name.clone()).collect();
+                        let live_cap_names: Vec<String> = self
+                            .capture_devices
+                            .iter()
+                            .map(|d| d.name.clone())
+                            .collect();
+                        self.config
+                            .device_manager
+                            .sync_connected_devices(&live_pb_names, &live_cap_names);
+                        let all_pb = rustmix_audio::enumerate_all_endpoints_with_bus(false)
+                            .unwrap_or_default();
+                        let all_cap = rustmix_audio::enumerate_all_endpoints_with_bus(true)
+                            .unwrap_or_default();
+                        self.config
+                            .device_manager
+                            .merge_all_endpoints_with_bus(&all_pb, &all_cap);
+                        self.apply_device_manager_priority_all_channels();
+                    }
                 }
                 // Retry queued "auto set defaults" until RustMix - Game & Mic enumerate or timeout expires
                 if let Some(deadline) = self.pending_auto_defaults_until {
@@ -6216,7 +6878,10 @@ impl Component for RustMixWinUi {
                             Page::Mixer
                         }
                         "changelog" => Page::Changelog,
-                        "settings" => Page::Settings,
+                        "settings" => {
+                            self.settings_category = None;
+                            Page::Settings
+                        }
                         _ => self.page,
                     };
                     if self.page != prev_page {
@@ -6547,6 +7212,21 @@ impl Component for RustMixWinUi {
                     *slot = !*slot;
                 }
             }
+            Msg::OpenSettingsCategory(cat) => {
+                self.settings_category = cat;
+                self.open_dropdown = None;
+                self.hovered_dropdown_item = None;
+            }
+            Msg::OpenDeviceManagerForChannel(ch_id) => {
+                self.open_dropdown = None;
+                self.hovered_dropdown_item = None;
+                self.dm_channel = ch_id;
+                self.settings_category = Some(SettingsCategory::Devices);
+                self.page = Page::Settings;
+            }
+            Msg::HoverSettingsCategory(cat) => {
+                self.hovered_settings_cat = cat;
+            }
             Msg::HoverNav(tag) => {
                 let prev_in_top = matches!(
                     self.hovered_nav,
@@ -6597,7 +7277,8 @@ impl Component for RustMixWinUi {
             }
             Msg::SelectDmChannel(ch) => {
                 self.dm_channel = ch;
-                self.dm_drag_device = None;
+                self.dm_drag = None;
+                self.dm_hover_row = None;
             }
             Msg::ExcludeDevice(name) => {
                 self.config.device_manager.exclude_device(&name);
@@ -6617,24 +7298,94 @@ impl Component for RustMixWinUi {
                 self.config
                     .device_manager
                     .nudge_priority(channel, &name, delta);
+                self.apply_device_manager_priority_all_channels();
                 save_config = true;
             }
-            Msg::StartDeviceDrag(name) => {
-                self.dm_drag_device = Some(name);
+            Msg::StartDeviceDrag {
+                name,
+                source_idx,
+                connector,
+                connected,
+                x,
+                y,
+            } => {
+                self.dm_drag = Some(DmDragState {
+                    name,
+                    source_idx,
+                    target_idx: None,
+                    target_name: None,
+                    connector,
+                    connected,
+                    x,
+                    y,
+                    start_y: y,
+                });
+            }
+            Msg::MoveDeviceDrag { x, y } => {
+                if let Some(drag) = &mut self.dm_drag {
+                    drag.x = x;
+                    drag.y = y;
+                    // Compute live drop target index from pointer Y delta so dragging upward OR
+                    // downward works smoothly even when WinUI swallows sibling PointerEntered events.
+                    let entries = self
+                        .config
+                        .device_manager
+                        .priority_entries_for(self.dm_channel);
+                    if !entries.is_empty() {
+                        const ROW_STRIDE_DIP: f64 = 58.0;
+                        let delta_rows = ((y - drag.start_y) / ROW_STRIDE_DIP).round() as isize;
+                        let target_idx = (drag.source_idx as isize + delta_rows)
+                            .clamp(0, entries.len().saturating_sub(1) as isize)
+                            as usize;
+                        if target_idx == drag.source_idx {
+                            drag.target_idx = None;
+                            drag.target_name = None;
+                        } else {
+                            drag.target_idx = Some(target_idx);
+                            drag.target_name = entries.get(target_idx).map(|e| e.name.clone());
+                        }
+                    }
+                }
+            }
+            Msg::HoverDeviceRow(row) => {
+                self.dm_hover_row = row;
+                if let Some(drag) = &mut self.dm_drag {
+                    if let Some(idx) = row {
+                        if idx != drag.source_idx {
+                            let entries = self
+                                .config
+                                .device_manager
+                                .priority_entries_for(self.dm_channel);
+                            drag.target_idx = Some(idx);
+                            drag.target_name = entries.get(idx).map(|e| e.name.clone());
+                        } else {
+                            drag.target_idx = None;
+                            drag.target_name = None;
+                        }
+                    }
+                }
             }
             Msg::DropDevicePriority {
                 channel,
-                target_index,
+                target_name,
             } => {
-                if let Some(name) = self.dm_drag_device.take() {
-                    self.config
-                        .device_manager
-                        .move_priority(channel, &name, target_index);
-                    save_config = true;
+                if let Some(drag) = self.dm_drag.take() {
+                    let resolved_target = target_name.or(drag.target_name);
+                    if let Some(target) = resolved_target
+                        && !target.eq_ignore_ascii_case(&drag.name)
+                    {
+                        self.config
+                            .device_manager
+                            .move_priority_to_target(channel, &drag.name, &target);
+                        self.apply_device_manager_priority_all_channels();
+                        save_config = true;
+                    }
                 }
+                self.dm_hover_row = None;
             }
             Msg::EndDeviceDrag => {
-                self.dm_drag_device = None;
+                self.dm_drag = None;
+                self.dm_hover_row = None;
             }
             Msg::ToggleDropdown(id) => {
                 if self.open_dropdown.is_some_and(|(cur, ..)| cur == id) {
@@ -6662,7 +7413,26 @@ impl Component for RustMixWinUi {
                 self.hovered_dropdown_item = None;
                 match id {
                     DropdownId::Device(ch_id) => {
-                        self.update(Msg::SelectDevice { id: ch_id, index }, context);
+                        let live_devs = if ch_id == ChannelId::Mic {
+                            &self.capture_devices
+                        } else {
+                            &self.devices
+                        };
+                        let real_idx = live_devs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, d)| !self.config.device_manager.is_excluded(&d.name))
+                            .nth(index)
+                            .map(|(i, _)| i);
+                        if let Some(raw) = real_idx {
+                            self.update(
+                                Msg::SelectDevice {
+                                    id: ch_id,
+                                    index: raw,
+                                },
+                                context,
+                            );
+                        }
                         return;
                     }
                     DropdownId::EqPreset(ch_id) => {
@@ -7492,6 +8262,79 @@ impl Component for RustMixWinUi {
         if let Some(dd_overlay) = self.build_dropdown_overlay(ctx) {
             layers.push(dd_overlay);
         }
+        if let Some(drag) = &self.dm_drag {
+            let accent = self.accent_color();
+            let ghost_left = (drag.x - 16.0).max(0.0);
+            let ghost_top = (drag.y - 22.0).max(0.0);
+            let ghost_fg = if drag.connected {
+                Color {
+                    a: 255,
+                    r: 244,
+                    g: 246,
+                    b: 250,
+                }
+            } else {
+                Color {
+                    a: 220,
+                    r: 190,
+                    g: 196,
+                    b: 208,
+                }
+            };
+            let ghost = Border::new()
+                .background(Color {
+                    a: 240,
+                    r: 30,
+                    g: 32,
+                    b: 40,
+                })
+                .border_brush(accent)
+                .border_thickness(1.5)
+                .corner_radius(8.0)
+                .padding(windows_reactor::Thickness::new(10.0, 7.0, 12.0, 7.0))
+                .opacity(0.96)
+                .is_hit_test_visible(false)
+                .canvas_left(ghost_left)
+                .canvas_top(ghost_top)
+                .content(
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(8.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            FontIcon::new()
+                                .glyph(drag.connector.glyph())
+                                .font_size(14.0)
+                                .foreground(
+                                    if drag.connector == device_manager::DeviceConnector::Bluetooth
+                                    {
+                                        Color {
+                                            a: 255,
+                                            r: 86,
+                                            g: 166,
+                                            b: 255,
+                                        }
+                                    } else {
+                                        ghost_fg
+                                    },
+                                )
+                                .vertical_alignment(VerticalAlignment::Center),
+                            TextBlock::new()
+                                .text(&drag.name)
+                                .font_size(12.5)
+                                .foreground(ghost_fg)
+                                .vertical_alignment(VerticalAlignment::Center),
+                        )),
+                );
+            layers.push(
+                Canvas::new()
+                    .is_hit_test_visible(false)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .children((ghost,))
+                    .into(),
+            );
+        }
         let final_root: View = if layers.len() == 1 {
             layers.pop().unwrap()
         } else {
@@ -7905,19 +8748,31 @@ fn draw_logo_mark(accent: Color, size: f64) -> View {
         .into()
 }
 
-const FADER_HEIGHT: f64 = 260.0;
 const EQ_GRAPH_W: f64 = 640.0;
 const EQ_GRAPH_H: f64 = 200.0;
 const EQ_PAD_TOP: f64 = 18.0;
 const EQ_PAD_BOTTOM: f64 = 18.0;
 
+fn current_fader_height() -> f64 {
+    #[cfg(target_os = "windows")]
+    let win_h = flyout_win32::main_client_size_dip()
+        .map(|(_, h)| h)
+        .unwrap_or(720.0);
+    #[cfg(not(target_os = "windows"))]
+    let win_h = 720.0_f64;
+    // Reserve ~400px for titlebar + header + channel title + device picker + %/mute + Assigned apps + padding.
+    (win_h - 400.0).clamp(210.0, 620.0)
+}
+
 fn fader_y_from_pct(pct: f64) -> f64 {
+    let h = current_fader_height();
     let clamped = pct.clamp(0.0, 150.0);
-    FADER_HEIGHT * (1.0 - clamped / 150.0)
+    h * (1.0 - clamped / 150.0)
 }
 
 fn fader_y_to_pct(y: f64) -> f64 {
-    let norm = (1.0 - y / FADER_HEIGHT).clamp(0.0, 1.0);
+    let h = current_fader_height();
+    let norm = (1.0 - y / h).clamp(0.0, 1.0);
     norm * 150.0
 }
 
@@ -8349,7 +9204,7 @@ fn compact_device_name(name: &str) -> &str {
         .trim();
     if let Some((prefix, rest)) = trimmed.split_once(" (") {
         let p = prefix.trim();
-        let inside = rest.trim_end_matches(')').trim();
+        let inside = rest.strip_suffix(')').unwrap_or(rest).trim();
         if matches!(
             p.to_lowercase().as_str(),
             "speakers" | "headphones" | "headset" | "microphone"
@@ -8621,7 +9476,28 @@ mod flyout_win32 {
         }
         let mut buf = [0u16; 64];
         let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), 64) };
-        if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "RustMix" {
+        let is_named = len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "RustMix";
+        #[repr(C)]
+        struct WinRc {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetWindowRect(hwnd: isize, rect: *mut WinRc) -> i32;
+        }
+        let mut rc = WinRc {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let is_main_size = unsafe { GetWindowRect(hwnd, &raw mut rc) } != 0
+            && (rc.right - rc.left) >= 400
+            && (rc.bottom - rc.top) >= 300;
+        if is_named || is_main_size {
             ctx.found_hwnd = hwnd;
             return 0;
         }

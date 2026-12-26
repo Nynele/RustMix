@@ -10,6 +10,166 @@ use std::collections::HashMap;
 use rustmix_core::ChannelId;
 use serde::{Deserialize, Serialize};
 
+/// Windows-style physical connector classification for an audio endpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceConnector {
+    Bluetooth,
+    Usb,
+    HdmiDisplay,
+    Headphones,
+    Headset,
+    Microphone,
+    Webcam,
+    Speakers,
+    Optical,
+    #[default]
+    Generic,
+}
+
+impl DeviceConnector {
+    /// Segoe Fluent Icons glyph matching Windows 11 Sound settings.
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::Bluetooth => "\u{E702}",
+            Self::Usb => "\u{ECF0}",
+            Self::HdmiDisplay => "\u{E7F4}",
+            Self::Headphones => "\u{E7F6}",
+            Self::Headset => "\u{E95B}",
+            Self::Microphone => "\u{E720}",
+            Self::Webcam => "\u{E714}",
+            Self::Speakers | Self::Generic => "\u{E7F5}",
+            Self::Optical => "\u{E950}",
+        }
+    }
+
+    /// Short localized label describing the connector type.
+    pub const fn label(self, es: bool) -> &'static str {
+        match self {
+            Self::Bluetooth => "Bluetooth",
+            Self::Usb => "USB",
+            Self::HdmiDisplay => "HDMI / DP",
+            Self::Headphones => {
+                if es {
+                    "Auriculares"
+                } else {
+                    "Headphones"
+                }
+            }
+            Self::Headset => {
+                if es {
+                    "Auricular c/ mic."
+                } else {
+                    "Headset"
+                }
+            }
+            Self::Microphone => {
+                if es {
+                    "Micrófono"
+                } else {
+                    "Microphone"
+                }
+            }
+            Self::Webcam => {
+                if es {
+                    "Cámara"
+                } else {
+                    "Camera"
+                }
+            }
+            Self::Speakers => {
+                if es {
+                    "Altavoces"
+                } else {
+                    "Speakers"
+                }
+            }
+            Self::Optical => {
+                if es {
+                    "Digital / Óptico"
+                } else {
+                    "Digital / Optical"
+                }
+            }
+            Self::Generic => "Audio",
+        }
+    }
+}
+
+/// Generically infer an endpoint's physical connector from Windows bus/interface metadata
+/// and standard endpoint naming patterns (never hardcoding device brands).
+pub fn infer_connector(name: &str, bus_hint: Option<&str>, is_capture: bool) -> DeviceConnector {
+    let lower_name = name.to_ascii_lowercase();
+    let lower_bus = bus_hint.unwrap_or("").to_ascii_lowercase();
+    let combined = format!("{lower_name} {lower_bus}");
+
+    if combined.contains("bthenum")
+        || combined.contains("bthhfenum")
+        || combined.contains("bthle")
+        || combined.contains("bluetooth")
+        || combined.contains("a2dp")
+        || combined.contains("hands-free")
+        || combined.contains("avrcp")
+        || lower_name.contains("buds")
+        || lower_name.contains("airpods")
+        || (lower_name.contains("wireless") && !lower_bus.contains("usb"))
+    {
+        return DeviceConnector::Bluetooth;
+    }
+    if lower_name.contains("webcam")
+        || lower_name.contains("camera")
+        || lower_name.contains("iriun")
+        || lower_name.contains("camo")
+        || lower_name.contains("obs virtual")
+    {
+        return DeviceConnector::Webcam;
+    }
+    if combined.contains("s/pdif")
+        || combined.contains("spdif")
+        || combined.contains("optical")
+        || combined.contains("toslink")
+        || lower_name.contains("digital output")
+        || lower_name.contains("digital audio")
+    {
+        return DeviceConnector::Optical;
+    }
+    if combined.contains("nvidia high definition")
+        || combined.contains("amd high definition")
+        || combined.contains("intel(r) display")
+        || combined.contains("display audio")
+        || combined.contains("hdmi")
+        || combined.contains("displayport")
+    {
+        return DeviceConnector::HdmiDisplay;
+    }
+    if lower_bus.contains("usb") || lower_name.contains("usb") || lower_bus.contains("uac") {
+        return DeviceConnector::Usb;
+    }
+    if lower_name.contains("headset") {
+        return DeviceConnector::Headset;
+    }
+    if lower_name.contains("headphone")
+        || lower_name.contains("auricular")
+        || lower_name.contains("earphone")
+        || lower_name.contains("earbud")
+    {
+        return DeviceConnector::Headphones;
+    }
+    if is_capture
+        || lower_name.contains("microphone")
+        || lower_name.contains("micrófono")
+        || lower_name.contains("line in")
+    {
+        return DeviceConnector::Microphone;
+    }
+    if lower_name.contains("speaker")
+        || lower_name.contains("altavoz")
+        || lower_name.contains("realtek")
+    {
+        return DeviceConnector::Speakers;
+    }
+    DeviceConnector::Generic
+}
+
 /// A physical audio endpoint remembered across sessions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceHistoryEntry {
@@ -17,6 +177,8 @@ pub struct DeviceHistoryEntry {
     pub is_capture: bool,
     #[serde(default)]
     pub connected: bool,
+    #[serde(default)]
+    pub connector: DeviceConnector,
 }
 
 /// Persisted Device Manager configuration & device history.
@@ -118,6 +280,54 @@ impl DeviceManagerState {
         append_missing_unique(mic_list, &self.capture_history);
     }
 
+    /// Merge all Windows endpoints across every state (`ACTIVE`, `UNPLUGGED`, `NOTPRESENT`,
+    /// `DISABLED`) so historical disconnected Bluetooth/USB devices appear automatically.
+    pub fn merge_all_endpoints(&mut self, playback: &[(String, bool)], capture: &[(String, bool)]) {
+        let pb_bus: Vec<(String, bool, String)> = playback
+            .iter()
+            .map(|(n, c)| (n.clone(), *c, String::new()))
+            .collect();
+        let cap_bus: Vec<(String, bool, String)> = capture
+            .iter()
+            .map(|(n, c)| (n.clone(), *c, String::new()))
+            .collect();
+        self.merge_all_endpoints_with_bus(&pb_bus, &cap_bus);
+    }
+
+    /// Merge all Windows endpoints along with their bus/interface hint so connector icons
+    /// reflect real Windows metadata (`BTHENUM`, `USB`, `HDMI`, etc.) even after disconnect.
+    pub fn merge_all_endpoints_with_bus(
+        &mut self,
+        playback: &[(String, bool, String)],
+        capture: &[(String, bool, String)],
+    ) {
+        for (name, connected, bus_hint) in playback {
+            merge_history_entry(
+                &mut self.playback_history,
+                name,
+                false,
+                *connected,
+                bus_hint,
+            );
+        }
+        for (name, connected, bus_hint) in capture {
+            merge_history_entry(&mut self.capture_history, name, true, *connected, bus_hint);
+        }
+        let playback_channels = [
+            ChannelId::Master,
+            ChannelId::Game,
+            ChannelId::Chat,
+            ChannelId::Media,
+            ChannelId::Aux,
+        ];
+        for ch in playback_channels {
+            let list = self.channel_priority.entry(ch).or_default();
+            append_missing_unique(list, &self.playback_history);
+        }
+        let mic_list = self.channel_priority.entry(ChannelId::Mic).or_default();
+        append_missing_unique(mic_list, &self.capture_history);
+    }
+
     /// Return the ordered priority entries for a channel, optionally hiding disconnected ones.
     pub fn priority_entries_for(&self, channel: ChannelId) -> Vec<DeviceHistoryEntry> {
         let history = if channel == ChannelId::Mic {
@@ -132,10 +342,12 @@ impl DeviceManagerState {
                 if self.is_excluded(name) {
                     continue;
                 }
-                let connected = history
-                    .iter()
-                    .find(|h| h.name.eq_ignore_ascii_case(name))
-                    .is_some_and(|h| h.connected);
+                let existing = history.iter().find(|h| h.name.eq_ignore_ascii_case(name));
+                let connected = existing.is_some_and(|h| h.connected);
+                let connector = existing
+                    .map(|h| h.connector)
+                    .filter(|c| *c != DeviceConnector::Generic)
+                    .unwrap_or_else(|| infer_connector(name, None, channel == ChannelId::Mic));
                 if self.only_connected_devices && !connected {
                     continue;
                 }
@@ -143,6 +355,7 @@ impl DeviceManagerState {
                     name: name.clone(),
                     is_capture: channel == ChannelId::Mic,
                     connected,
+                    connector,
                 });
             }
         }
@@ -178,16 +391,52 @@ impl DeviceManagerState {
         list.insert(target, item);
     }
 
-    /// Move a device one step earlier (`-1`) or later (`+1`) in a channel's priority list.
+    /// Reorder `from_name` relative to `target_name` in a channel's priority list.
+    ///
+    /// Works accurately even when excluded or disconnected devices sit between them:
+    /// dragging downward places `from_name` right after `target_name`, and dragging upward
+    /// places `from_name` right before `target_name`.
+    pub fn move_priority_to_target(
+        &mut self,
+        channel: ChannelId,
+        from_name: &str,
+        target_name: &str,
+    ) {
+        if from_name.eq_ignore_ascii_case(target_name) {
+            return;
+        }
+        let list = self.channel_priority.entry(channel).or_default();
+        let Some(from_idx) = list.iter().position(|n| n.eq_ignore_ascii_case(from_name)) else {
+            return;
+        };
+        let Some(target_idx) = list
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(target_name))
+        else {
+            return;
+        };
+        let item = list.remove(from_idx);
+        // Removing `from_idx` when `from_idx < target_idx` shifts `target_name` left by 1,
+        // so inserting at `target_idx` places `item` immediately AFTER `target_name`.
+        list.insert(target_idx, item);
+    }
+
+    /// Move a device one step earlier (`-1`) or later (`+1`) relative to visible entries.
     pub fn nudge_priority(&mut self, channel: ChannelId, name: &str, delta: isize) {
-        let Some(list) = self.channel_priority.get(&channel) else {
+        let visible = self.priority_entries_for(channel);
+        let Some(vis_idx) = visible
+            .iter()
+            .position(|e| e.name.eq_ignore_ascii_case(name))
+        else {
             return;
         };
-        let Some(idx) = list.iter().position(|n| n.eq_ignore_ascii_case(name)) else {
+        let next_vis =
+            (vis_idx as isize + delta).clamp(0, visible.len().saturating_sub(1) as isize) as usize;
+        if next_vis == vis_idx {
             return;
-        };
-        let next = (idx as isize + delta).clamp(0, list.len().saturating_sub(1) as isize) as usize;
-        self.move_priority(channel, name, next);
+        }
+        let target_name = visible[next_vis].name.clone();
+        self.move_priority_to_target(channel, name, &target_name);
     }
 
     /// Choose the highest-priority connected, non-excluded physical device for `channel`.
@@ -215,6 +464,34 @@ impl DeviceManagerState {
             .cloned()
     }
 
+    /// Return the remembered connector type for a device name.
+    pub fn connector_for(&self, name: &str, is_capture: bool) -> DeviceConnector {
+        let history = if is_capture {
+            &self.capture_history
+        } else {
+            &self.playback_history
+        };
+        history
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.connector)
+            .filter(|c| *c != DeviceConnector::Generic)
+            .unwrap_or_else(|| {
+                // Also check the opposite list in case excluded list mixes capture/playback.
+                let other = if is_capture {
+                    &self.playback_history
+                } else {
+                    &self.capture_history
+                };
+                other
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case(name))
+                    .map(|h| h.connector)
+                    .filter(|c| *c != DeviceConnector::Generic)
+                    .unwrap_or_else(|| infer_connector(name, None, is_capture))
+            })
+    }
+
     /// Filter a live device name list to exclude blocked and virtual devices.
     pub fn filter_allowed(&self, names: &[String]) -> Vec<String> {
         names
@@ -239,13 +516,48 @@ fn sync_history_vec(history: &mut Vec<DeviceHistoryEntry>, live: &[String], is_c
             .find(|h| h.name.eq_ignore_ascii_case(trimmed))
         {
             existing.connected = true;
+            if existing.connector == DeviceConnector::Generic {
+                existing.connector = infer_connector(trimmed, None, is_capture);
+            }
         } else {
             history.push(DeviceHistoryEntry {
                 name: trimmed.to_owned(),
                 is_capture,
                 connected: true,
+                connector: infer_connector(trimmed, None, is_capture),
             });
         }
+    }
+}
+
+fn merge_history_entry(
+    history: &mut Vec<DeviceHistoryEntry>,
+    name: &str,
+    is_capture: bool,
+    connected: bool,
+    bus_hint: &str,
+) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || is_virtual_rustmix_device(trimmed) {
+        return;
+    }
+    let bus = (!bus_hint.trim().is_empty()).then_some(bus_hint);
+    let detected = infer_connector(trimmed, bus, is_capture);
+    if let Some(existing) = history
+        .iter_mut()
+        .find(|h| h.name.eq_ignore_ascii_case(trimmed))
+    {
+        existing.connected = connected;
+        if bus.is_some() || existing.connector == DeviceConnector::Generic {
+            existing.connector = detected;
+        }
+    } else {
+        history.push(DeviceHistoryEntry {
+            name: trimmed.to_owned(),
+            is_capture,
+            connected,
+            connector: detected,
+        });
     }
 }
 
@@ -364,6 +676,103 @@ mod tests {
             )
             .as_deref(),
             Some("Monitor C")
+        );
+    }
+
+    #[test]
+    fn infers_windows_connector_icons_generically() {
+        assert_eq!(
+            infer_connector("Headphones (BT Device)", Some("BTHENUM"), false),
+            DeviceConnector::Bluetooth
+        );
+        assert_eq!(
+            infer_connector("Microphone (USB Audio)", Some("USB"), true),
+            DeviceConnector::Usb
+        );
+        assert_eq!(
+            infer_connector(
+                "Monitor (NVIDIA High Definition Audio)",
+                Some("HDAUDIO"),
+                false
+            ),
+            DeviceConnector::HdmiDisplay
+        );
+        assert_eq!(
+            infer_connector("Realtek Digital Output", None, false),
+            DeviceConnector::Optical
+        );
+        assert_eq!(
+            infer_connector("Microphone (Virtual Webcam)", None, true),
+            DeviceConnector::Webcam
+        );
+        assert_eq!(
+            infer_connector("Speakers (Realtek(R) Audio)", Some("HDAUDIO"), false),
+            DeviceConnector::Speakers
+        );
+    }
+
+    #[test]
+    fn downward_and_upward_reorder_skip_excluded_devices() {
+        let mut dm = DeviceManagerState::default();
+        dm.sync_connected_devices(
+            &[
+                "Display A".to_owned(),
+                "Hidden Excl 1".to_owned(),
+                "Hidden Excl 2".to_owned(),
+                "Headphones B".to_owned(),
+                "Display C".to_owned(),
+            ],
+            &[],
+        );
+        dm.exclude_device("Hidden Excl 1");
+        dm.exclude_device("Hidden Excl 2");
+
+        // Drag row 0 ("Display A") downward onto visible row 1 ("Headphones B")
+        dm.move_priority_to_target(ChannelId::Master, "Display A", "Headphones B");
+        let names_after_down: Vec<String> = dm
+            .priority_entries_for(ChannelId::Master)
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names_after_down,
+            vec!["Headphones B", "Display A", "Display C"]
+        );
+
+        // Drag "Headphones B" downward past "Display C"
+        dm.move_priority_to_target(ChannelId::Master, "Headphones B", "Display C");
+        let names_after_down2: Vec<String> = dm
+            .priority_entries_for(ChannelId::Master)
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names_after_down2,
+            vec!["Display A", "Display C", "Headphones B"]
+        );
+
+        // Drag "Headphones B" upward onto "Display A"
+        dm.move_priority_to_target(ChannelId::Master, "Headphones B", "Display A");
+        let names_after_up: Vec<String> = dm
+            .priority_entries_for(ChannelId::Master)
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names_after_up,
+            vec!["Headphones B", "Display A", "Display C"]
+        );
+
+        // Nudge downward from 0 -> 1 skips excluded devices
+        dm.nudge_priority(ChannelId::Master, "Headphones B", 1);
+        let names_after_nudge: Vec<String> = dm
+            .priority_entries_for(ChannelId::Master)
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names_after_nudge,
+            vec!["Display A", "Headphones B", "Display C"]
         );
     }
 }
