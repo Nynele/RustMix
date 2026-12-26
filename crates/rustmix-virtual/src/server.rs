@@ -325,15 +325,22 @@ fn handle_iso_urb(
         .iso_packets_handled
         .fetch_add(pkt_count as u64, Ordering::Relaxed);
 
-    // Pace isochronous completions at ~1 ms per Full-Speed packet so `usbaudio.sys`
-    // sees steady 48 kHz timing without spinning CPU.
+    // Pace isochronous completions at exact 1 ms per Full-Speed packet using a
+    // monotonic deadline so `usbaudio.sys` sees steady 48 kHz timing even when
+    // the OS sleep timer granularity is coarse (e.g. 15.6 ms on Windows).
     if pkt_count > 0 {
         let now = Instant::now();
-        let min_base = now.checked_sub(Duration::from_millis(50)).unwrap_or(now);
+        let min_base = now.checked_sub(Duration::from_millis(24)).unwrap_or(now);
         let target =
             next_deadline.unwrap_or(now).max(min_base) + Duration::from_millis(pkt_count as u64);
         if target > now {
-            thread::sleep(target - now);
+            let remaining = target - now;
+            if remaining > Duration::from_millis(2) {
+                thread::sleep(remaining.saturating_sub(Duration::from_millis(2)));
+            }
+            while Instant::now() < target {
+                thread::yield_now();
+            }
         }
         *next_deadline = Some(target);
     }

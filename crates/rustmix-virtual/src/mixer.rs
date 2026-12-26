@@ -203,6 +203,12 @@ pub struct BridgeStats {
     pub render_device_name: Option<String>,
     pub render_frames_written: u64,
     pub render_errors: u64,
+    /// Cumulative ring-buffer underruns across the four virtual render channels.
+    pub render_underruns: u64,
+    /// Cumulative ring-buffer overruns across the four virtual render channels.
+    pub render_overruns: u64,
+    /// Estimated buffered virtual playback latency in milliseconds.
+    pub estimated_latency_ms: f32,
     pub mic_running: bool,
     pub mic_device_name: Option<String>,
     pub mic_frames_pushed: u64,

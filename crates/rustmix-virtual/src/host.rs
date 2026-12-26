@@ -10,20 +10,22 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::mixer::{
     BridgeControls, BridgeStats, ChannelDspHook, MicDspHook, PcmSink, PcmSource, mix_render_block,
     process_mic_block,
 };
-use crate::ring::DEFAULT_SAMPLE_RATE;
+use crate::ring::{BYTES_PER_MS, DEFAULT_SAMPLE_RATE};
 use crate::usbip_cli::{attach_local, default_usbip_exe, detach_port, parse_attached_port};
 use crate::{RustMixChannel, ServerStats, UsbIpServer, create_all_channels};
 
-/// Bridge pump interval (5 ms = 240 stereo frames at 48 kHz).
-const BRIDGE_POLL_MS: u64 = 5;
-/// Stereo frames mixed per 5 ms render pump tick at 48 kHz.
-const RENDER_BLOCK_FRAMES: usize = (DEFAULT_SAMPLE_RATE as usize * 5) / 1_000;
+/// Maximum stereo frames drained per single render pump tick (20 ms at 48 kHz).
+const MAX_BLOCK_FRAMES: usize = (DEFAULT_SAMPLE_RATE as usize * 20) / 1_000;
+/// Target steady sleep interval between pump iterations.
+const BRIDGE_POLL_MS: u64 = 2;
+/// Minimum frames to mix on a tick so tiny wakeups don't cause excessive overhead.
+const MIN_BLOCK_FRAMES: usize = (DEFAULT_SAMPLE_RATE as usize * 2) / 1_000;
 
 /// Configuration for [`VirtualAudioHost`].
 #[derive(Clone, Copy, Debug)]
@@ -40,7 +42,7 @@ impl Default for HostConfig {
     fn default() -> Self {
         Self {
             tcp_port: 0,
-            buffer_ms: 40,
+            buffer_ms: 28,
             auto_attach: true,
         }
     }
@@ -123,27 +125,62 @@ impl VirtualAudioHost {
                         st.render_running = true;
                     }
 
-                    let mut raw_scratch = Vec::with_capacity(RENDER_BLOCK_FRAMES * 4);
-                    let mut ch_scratch = Vec::with_capacity(RENDER_BLOCK_FRAMES * 2);
-                    let mut mix_out = Vec::with_capacity(RENDER_BLOCK_FRAMES * 2);
+                    let mut raw_scratch = Vec::with_capacity(MAX_BLOCK_FRAMES * 4);
+                    let mut ch_scratch = Vec::with_capacity(MAX_BLOCK_FRAMES * 2);
+                    let mut mix_out = Vec::with_capacity(MAX_BLOCK_FRAMES * 2);
+
+                    let start = Instant::now();
+                    let mut total_frames_emitted = 0u64;
 
                     while !stop.load(Ordering::Relaxed) {
+                        // Monotonic clock-accurate frame count owed at 48 kHz.
+                        let elapsed_us =
+                            u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        let target_frames =
+                            (elapsed_us.saturating_mul(u64::from(DEFAULT_SAMPLE_RATE))) / 1_000_000;
+                        let owed = target_frames.saturating_sub(total_frames_emitted);
+
+                        let frames_to_mix = if owed < MIN_BLOCK_FRAMES as u64 {
+                            thread::sleep(Duration::from_millis(BRIDGE_POLL_MS));
+                            continue;
+                        } else {
+                            usize::try_from(owed)
+                                .unwrap_or(MAX_BLOCK_FRAMES)
+                                .min(MAX_BLOCK_FRAMES)
+                        };
+
                         let snapshot = ctrl.snapshot();
                         let (ch_peaks, master_peak) = mix_render_block(
                             &render_rings,
                             &snapshot,
                             dsp.as_mut(),
-                            RENDER_BLOCK_FRAMES,
+                            frames_to_mix,
                             &mut raw_scratch,
                             &mut ch_scratch,
                             &mut mix_out,
                         );
+                        total_frames_emitted =
+                            total_frames_emitted.saturating_add(frames_to_mix as u64);
+
+                        let (mut underruns, mut overruns, mut max_buffered) = (0u64, 0u64, 0usize);
+                        for (_, ring) in &render_rings {
+                            let rs = ring.stats();
+                            underruns = underruns.saturating_add(rs.underruns);
+                            overruns = overruns.saturating_add(rs.overruns);
+                            max_buffered = max_buffered.max(rs.buffered_bytes);
+                        }
+                        #[allow(clippy::cast_precision_loss)]
+                        let latency_ms = max_buffered as f32 / BYTES_PER_MS as f32;
+
                         {
                             let mut st = stats
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             st.channel_peaks[..4].copy_from_slice(&ch_peaks);
                             st.master_peak = master_peak;
+                            st.render_underruns = underruns;
+                            st.render_overruns = overruns;
+                            st.estimated_latency_ms = latency_ms;
                             if let Some(name) = pcm_sink.device_name() {
                                 st.render_device_name = Some(name.to_owned());
                             }
@@ -155,7 +192,7 @@ impl VirtualAudioHost {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 st.render_frames_written = st
                                     .render_frames_written
-                                    .saturating_add(RENDER_BLOCK_FRAMES as u64);
+                                    .saturating_add(frames_to_mix as u64);
                             }
                             Err(err) => {
                                 let mut st = stats
@@ -192,8 +229,8 @@ impl VirtualAudioHost {
                         st.mic_device_name = pcm_source.device_name().map(str::to_owned);
                     }
 
-                    let mut captured = Vec::with_capacity(RENDER_BLOCK_FRAMES * 2);
-                    let mut pcm_out = Vec::with_capacity(RENDER_BLOCK_FRAMES * 4);
+                    let mut captured = Vec::with_capacity(MAX_BLOCK_FRAMES * 2);
+                    let mut pcm_out = Vec::with_capacity(MAX_BLOCK_FRAMES * 4);
 
                     while !stop.load(Ordering::Relaxed) {
                         match pcm_source.drain_samples(&mut captured) {
