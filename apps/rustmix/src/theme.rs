@@ -216,6 +216,7 @@ pub const fn channel_accent(id: ChannelId) -> egui::Color32 {
         ChannelId::Chat => egui::Color32::from_rgb(76, 166, 255),
         ChannelId::Media => egui::Color32::from_rgb(72, 198, 120),
         ChannelId::Aux => egui::Color32::from_rgb(172, 118, 248),
+        ChannelId::Master => egui::Color32::from_rgb(245, 148, 66),
         ChannelId::Mic => egui::Color32::from_rgb(64, 198, 184),
     }
 }

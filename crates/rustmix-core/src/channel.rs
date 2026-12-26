@@ -1,9 +1,10 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Stable identifier for a mixer channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelId {
+    Master,
     Game,
     Chat,
     Media,
@@ -12,9 +13,36 @@ pub enum ChannelId {
 }
 
 impl ChannelId {
-    /// Returns the role (`Playback` or `Capture`) for this channel.
+    pub const ALL: [Self; 6] = [
+        Self::Master,
+        Self::Game,
+        Self::Chat,
+        Self::Media,
+        Self::Aux,
+        Self::Mic,
+    ];
+
+    pub const OUTPUTS: [Self; 4] = [Self::Game, Self::Chat, Self::Media, Self::Aux];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Master => "Master",
+            Self::Game => "Game",
+            Self::Chat => "Chat",
+            Self::Media => "Media",
+            Self::Aux => "Aux",
+            Self::Mic => "Mic",
+        }
+    }
+
+    pub const fn is_playback(self) -> bool {
+        matches!(self, Self::Game | Self::Chat | Self::Media | Self::Aux)
+    }
+
+    /// Returns the role (`Master`, `Playback`, or `Capture`) for this channel.
     pub const fn kind(self) -> ChannelKind {
         match self {
+            Self::Master => ChannelKind::Master,
             Self::Game | Self::Chat | Self::Media | Self::Aux => ChannelKind::Playback,
             Self::Mic => ChannelKind::Capture,
         }
@@ -25,13 +53,15 @@ impl ChannelId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelKind {
+    /// Global master output bus.
+    Master,
     /// Playback channel mixed to a physical output.
     Playback,
     /// Capture/input channel (microphone path).
     Capture,
 }
 
-/// User-visible channel definition.
+/// Static description of a channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: ChannelId,
@@ -48,9 +78,10 @@ impl Channel {
         }
     }
 
-    /// Default `RustMix` channel set.
+    /// Default `RustMix` channel set (Master, Game, Chat, Media, Aux, Mic).
     pub fn defaults() -> Vec<Self> {
         vec![
+            Self::new(ChannelId::Master, "Master", ChannelKind::Master),
             Self::new(ChannelId::Game, "Game", ChannelKind::Playback),
             Self::new(ChannelId::Chat, "Chat", ChannelKind::Playback),
             Self::new(ChannelId::Media, "Media", ChannelKind::Playback),
@@ -103,6 +134,10 @@ impl ChannelState {
         };
     }
 
+    pub const fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+
     #[must_use]
     pub const fn with_volume(mut self, volume: f32) -> Self {
         self.set_volume(volume);
@@ -115,10 +150,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_include_five_channels() {
+    fn defaults_include_all_six_channels() {
         let channels = Channel::defaults();
-        assert_eq!(channels.len(), 5);
+        assert_eq!(channels.len(), 6);
+        assert!(channels.iter().any(|c| c.id == ChannelId::Master));
         assert!(channels.iter().any(|c| c.id == ChannelId::Game));
+        assert!(channels.iter().any(|c| c.id == ChannelId::Chat));
+        assert!(channels.iter().any(|c| c.id == ChannelId::Media));
+        assert!(channels.iter().any(|c| c.id == ChannelId::Aux));
         assert!(channels.iter().any(|c| c.id == ChannelId::Mic));
     }
 

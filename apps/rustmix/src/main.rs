@@ -1272,6 +1272,7 @@ fn draw_strip_header(
     ui.horizontal(|ui| {
         let role = match channel.kind {
             ChannelKind::Playback => "Playback",
+            ChannelKind::Master => "Master",
             ChannelKind::Capture => "Capture",
         };
         ui.label(egui::RichText::new(role).size(TYPE_CAPTION).color(accent));
@@ -1573,6 +1574,7 @@ fn draw_assigned_apps(
             if groups.is_empty() {
                 let msg = match channel.kind {
                     ChannelKind::Capture => "No active capture input",
+                    ChannelKind::Master => "Master bus",
                     ChannelKind::Playback => "Drop an app here",
                 };
                 ui.vertical_centered(|ui| {

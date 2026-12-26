@@ -368,6 +368,7 @@ impl RustMixWinUi {
                     let apps_panel: View = if apps.is_empty() {
                         let empty = match ch.kind {
                             ChannelKind::Playback => "No active apps",
+                            ChannelKind::Master => "All playback channels",
                             ChannelKind::Capture => "No capture input",
                         };
                         TextBlock::new().text(empty).font_size(12.0).into()
@@ -471,6 +472,7 @@ impl RustMixWinUi {
             ChannelId::Chat => "Chat",
             ChannelId::Media => "Media",
             ChannelId::Aux => "Aux",
+            ChannelId::Master => "Master",
             ChannelId::Mic => "Mic",
         };
         let page = self

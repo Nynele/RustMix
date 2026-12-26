@@ -477,6 +477,7 @@ const fn channel_title(id: ChannelId) -> &'static str {
         ChannelId::Chat => "Chat",
         ChannelId::Media => "Media",
         ChannelId::Aux => "Aux",
+        ChannelId::Master => "Master",
         ChannelId::Mic => "Mic",
     }
 }
