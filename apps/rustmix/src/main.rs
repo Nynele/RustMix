@@ -133,14 +133,15 @@ impl RustMixApp {
 
         match audio.list_devices() {
             Ok(devices) => {
-                let default_dev = devices.iter().find(|d| d.is_default);
-                for ch in &self.channels {
-                    let target_name = format!("RustMix - {}", ch.label);
-                    let matched = devices
-                        .iter()
-                        .find(|d| d.name.eq_ignore_ascii_case(&target_name))
-                        .or(default_dev);
-                    if let Some(dev) = matched {
+                // Default each channel to a physical output device (e.g. headphones/speakers),
+                // never a RustMix virtual endpoint.
+                let physical_default = devices
+                    .iter()
+                    .find(|d| d.is_default && !is_rustmix_virtual_device(&d.name))
+                    .or_else(|| devices.iter().find(|d| !is_rustmix_virtual_device(&d.name)))
+                    .or_else(|| devices.iter().find(|d| d.is_default));
+                if let Some(dev) = physical_default {
+                    for ch in &self.channels {
                         self.selected_devices
                             .entry(ch.id)
                             .or_insert_with(|| dev.id.clone());
@@ -693,11 +694,12 @@ impl RustMixApp {
                 #[allow(clippy::cast_precision_loss)]
                 let col_width = (avail_w - total_gaps) / count as f32;
 
-                // Equal-width columns with no horizontal scrollbar: all channels fit 980px..∞.
+                // Open, borderless equal-width columns separated only by subtle hairlines.
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
 
-                    for idx in 0..self.channels.len() {
+                    let total_channels = self.channels.len();
+                    for idx in 0..total_channels {
                         let channel_id = self.channels[idx].id;
                         let flash_alpha = self.flash_alpha_for(channel_id, now);
                         let channel = &self.channels[idx];
@@ -728,6 +730,11 @@ impl RustMixApp {
                             flash_alpha,
                         );
                         self.card_rects.insert(channel.id, card_rect);
+
+                        // Subtle vertical hairline divider between sibling columns.
+                        if idx + 1 < total_channels {
+                            draw_column_divider(ui, card_rect, gap);
+                        }
 
                         if change.audio_dirty {
                             dirty_channels.push(channel.id);
@@ -868,6 +875,16 @@ struct StripChange {
     started_drag: Option<DragPayload>,
 }
 
+fn draw_column_divider(ui: &egui::Ui, card_rect: egui::Rect, gap: f32) {
+    let div_x = gap.mul_add(0.5, card_rect.right());
+    let line_top = card_rect.top() + SP_LG;
+    let line_bottom = card_rect.bottom() - SP_LG;
+    ui.painter().line_segment(
+        [egui::pos2(div_x, line_top), egui::pos2(div_x, line_bottom)],
+        egui::Stroke::new(1.0_f32, Palette::BORDER.linear_multiply(0.5)),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_channel_strip(
     ui: &mut egui::Ui,
@@ -895,18 +912,19 @@ fn draw_channel_strip(
     let header_and_controls_est = 166.0_f32;
     let fader_height = (content_height - apps_height - header_and_controls_est).clamp(140.0, 320.0);
 
+    // Open Sonar-style surface: sit directly on the background; only hover/drag shows a surface.
     let (border_stroke, card_fill) = if is_hovered_target {
         (
-            egui::Stroke::new(2.0_f32, theme_accent),
-            Palette::PANEL.lerp_to_gamma(theme_accent, 0.08),
+            egui::Stroke::new(1.5_f32, theme_accent),
+            theme_accent.linear_multiply(0.07),
         )
     } else if let Some(alpha) = flash_alpha {
         (
             egui::Stroke::new(1.5_f32, theme_accent.linear_multiply(alpha)),
-            Palette::PANEL.lerp_to_gamma(theme_accent, 0.12 * alpha),
+            theme_accent.linear_multiply(0.10 * alpha),
         )
     } else {
-        (egui::Stroke::new(1.0_f32, Palette::BORDER), Palette::PANEL)
+        (egui::Stroke::NONE, egui::Color32::TRANSPARENT)
     };
 
     let frame = egui::Frame::none()
@@ -1282,55 +1300,48 @@ fn draw_assigned_apps(
 
     let mut reassign: Option<(String, Vec<String>, ChannelId)> = None;
     let mut started_drag: Option<DragPayload> = None;
-    let well_frame = egui::Frame::none()
-        .fill(Palette::INPUT_BG)
-        .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER))
-        .rounding(egui::Rounding::same(6.0))
-        .inner_margin(egui::Margin::same(SP_MD));
+    // Borderless assigned-apps region with internal scroll so columns breathe.
+    let well_h = (apps_height - 20.0).max(64.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("apps_scroll", channel.id))
+        .max_height(well_h)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if groups.is_empty() {
+                let msg = match channel.kind {
+                    ChannelKind::Capture => "No active capture input",
+                    ChannelKind::Playback => "Drop an app here",
+                };
+                ui.vertical_centered(|ui| {
+                    ui.add_space((well_h - 18.0).max(0.0) * 0.5);
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .size(11.0)
+                            .italics()
+                            .color(Palette::TEXT_DIM.linear_multiply(0.7)),
+                    );
+                });
+                return;
+            }
 
-    well_frame.show(ui, |ui| {
-        let well_h = (SP_MD.mul_add(-2.0, apps_height) - 20.0).max(64.0);
-        egui::ScrollArea::vertical()
-            .id_salt(("apps_scroll", channel.id))
-            .max_height(well_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if groups.is_empty() {
-                    let msg = match channel.kind {
-                        ChannelKind::Capture => "No active capture input",
-                        ChannelKind::Playback => "Drop an app here",
-                    };
-                    ui.vertical_centered(|ui| {
-                        ui.add_space((well_h - 18.0).max(0.0) * 0.5);
-                        ui.label(
-                            egui::RichText::new(msg)
-                                .size(11.0)
-                                .italics()
-                                .color(Palette::TEXT_DIM),
-                        );
+            ui.spacing_mut().item_spacing.y = SP_SM;
+            for group in groups {
+                let is_being_dragged = dragged_key == Some(group.key.as_str());
+                let (target, dragged) =
+                    draw_app_group_row(ui, channel.id, group, all_channels, is_being_dragged);
+                if let Some(target_ch) = target {
+                    reassign = Some((group.key.clone(), group.session_ids.clone(), target_ch));
+                }
+                if dragged {
+                    started_drag = Some(DragPayload {
+                        key: group.key.clone(),
+                        label: group.label.clone(),
+                        session_ids: group.session_ids.clone(),
+                        source_channel: channel.id,
                     });
-                    return;
                 }
-
-                ui.spacing_mut().item_spacing.y = SP_SM;
-                for group in groups {
-                    let is_being_dragged = dragged_key == Some(group.key.as_str());
-                    let (target, dragged) =
-                        draw_app_group_row(ui, channel.id, group, all_channels, is_being_dragged);
-                    if let Some(target_ch) = target {
-                        reassign = Some((group.key.clone(), group.session_ids.clone(), target_ch));
-                    }
-                    if dragged {
-                        started_drag = Some(DragPayload {
-                            key: group.key.clone(),
-                            label: group.label.clone(),
-                            session_ids: group.session_ids.clone(),
-                            source_channel: channel.id,
-                        });
-                    }
-                }
-            });
-    });
+            }
+        });
 
     (reassign, started_drag)
 }
@@ -1491,6 +1502,11 @@ fn compact_device_name(name: &str) -> &str {
         }
     }
     trimmed
+}
+
+/// Returns `true` for virtual endpoints exposed by `RustMix` itself.
+fn is_rustmix_virtual_device(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("rustmix - ")
 }
 
 /// Hides Windows system processes and `RustMix` itself from the mixer's app list.
