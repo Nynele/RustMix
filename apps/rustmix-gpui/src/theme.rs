@@ -77,16 +77,16 @@ impl Palette {
         let bg_alpha = match material {
             MaterialKind::Mica => {
                 if dark {
-                    28
+                    242
                 } else {
-                    44
+                    246
                 }
             }
             MaterialKind::Acrylic => {
                 if dark {
-                    60
+                    232
                 } else {
-                    78
+                    238
                 }
             }
             MaterialKind::Opaque => 255,
@@ -95,28 +95,10 @@ impl Palette {
         if dark {
             Self {
                 dark: true,
-                window_bg: rgba_u8(16, 18, 22, bg_alpha),
-                nav_bg: rgba_u8(12, 14, 18, bg_alpha.saturating_add(36)),
-                card_bg: rgba_u8(
-                    28,
-                    30,
-                    36,
-                    if material == MaterialKind::Opaque {
-                        242
-                    } else {
-                        162
-                    },
-                ),
-                card_bg_alt: rgba_u8(
-                    36,
-                    39,
-                    46,
-                    if material == MaterialKind::Opaque {
-                        248
-                    } else {
-                        180
-                    },
-                ),
+                window_bg: rgba_u8(20, 21, 24, bg_alpha),
+                nav_bg: rgba_u8(16, 17, 20, 250),
+                card_bg: rgba_u8(32, 34, 39, 242),
+                card_bg_alt: rgba_u8(38, 41, 47, 246),
                 control_bg: rgba_u8(46, 49, 56, 240),
                 control_hover: rgba_u8(58, 62, 71, 245),
                 border: rgba_u8(255, 255, 255, 28),
