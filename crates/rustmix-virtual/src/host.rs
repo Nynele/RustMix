@@ -1,15 +1,29 @@
 //! High-level RAII host for `rustmix.exe`.
 //!
 //! Starts the loopback USB/IP server, auto-attaches all 5 `RustMix` virtual
-//! endpoints via unmodified `usbip-win2`, runs the bidirectional WASAPI audio
-//! bridge, and detaches **only** its own attached ports cleanly on drop/exit.
+//! endpoints via unmodified `usbip-win2`, runs the pure-Rust bidirectional
+//! PCM bridge against the caller's canonical [`PcmSink`] / [`PcmSource`]
+//! (implemented over `rustmix-audio`'s `AudioRenderStream` / `AudioCaptureStream`),
+//! and detaches **only** its own attached ports cleanly on drop/exit.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use crate::mixer::{BridgeControls, BridgeStats, ChannelDspHook, MicDspHook};
+use crate::mixer::{
+    BridgeControls, BridgeStats, ChannelDspHook, MicDspHook, PcmSink, PcmSource, mix_render_block,
+    process_mic_block,
+};
+use crate::ring::DEFAULT_SAMPLE_RATE;
 use crate::usbip_cli::{attach_local, default_usbip_exe, detach_port, parse_attached_port};
-use crate::wasapi_bridge::WasapiBridgeHandle;
 use crate::{RustMixChannel, ServerStats, UsbIpServer, create_all_channels};
+
+/// Bridge pump interval (5 ms = 240 stereo frames at 48 kHz).
+const BRIDGE_POLL_MS: u64 = 5;
+/// Stereo frames mixed per 5 ms render pump tick at 48 kHz.
+const RENDER_BLOCK_FRAMES: usize = (DEFAULT_SAMPLE_RATE as usize * 5) / 1_000;
 
 /// Configuration for [`VirtualAudioHost`].
 #[derive(Clone, Copy, Debug)]
@@ -35,17 +49,24 @@ impl Default for HostConfig {
 /// Complete virtual audio subsystem owned by `rustmix.exe`.
 pub struct VirtualAudioHost {
     server: UsbIpServer,
-    bridge: WasapiBridgeHandle,
     controls: BridgeControls,
+    bridge_stop: Arc<AtomicBool>,
+    bridge_stats: Arc<Mutex<BridgeStats>>,
+    render_thread: Option<JoinHandle<()>>,
+    mic_thread: Option<JoinHandle<()>>,
     attached_ports: Vec<u32>,
     usbip_installed: bool,
 }
 
 impl VirtualAudioHost {
     /// Start the USB/IP server, optionally attach all 5 devices via `usbip-win2`,
-    /// and launch the bidirectional WASAPI render + capture bridge.
+    /// and launch the bidirectional PCM bridge over the canonical `rustmix-audio`
+    /// [`PcmSink`] and [`PcmSource`] streams.
+    #[allow(clippy::too_many_lines)]
     pub fn start(
         config: HostConfig,
+        sink: Option<Box<dyn PcmSink>>,
+        source: Option<Box<dyn PcmSource>>,
         channel_dsp: Option<ChannelDspHook>,
         mic_dsp: Option<MicDspHook>,
     ) -> io::Result<Self> {
@@ -78,18 +99,138 @@ impl VirtualAudioHost {
         }
 
         let controls = BridgeControls::new();
-        let bridge = WasapiBridgeHandle::start(
-            render_rings,
-            mic_ring,
-            controls.clone(),
-            channel_dsp,
-            mic_dsp,
-        );
+        let bridge_stop = Arc::new(AtomicBool::new(false));
+        let bridge_stats = Arc::new(Mutex::new(BridgeStats::default()));
+
+        let render_thread = sink.and_then(|mut pcm_sink| {
+            let stop = Arc::clone(&bridge_stop);
+            let stats = Arc::clone(&bridge_stats);
+            let ctrl = controls.clone();
+            let mut dsp = channel_dsp;
+            thread::Builder::new()
+                .name("rustmix-virtual-render".to_owned())
+                .spawn(move || {
+                    if let Some(name) = pcm_sink.device_name() {
+                        let mut st = stats
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        st.render_running = true;
+                        st.render_device_name = Some(name.to_owned());
+                    } else {
+                        let mut st = stats
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        st.render_running = true;
+                    }
+
+                    let mut raw_scratch = Vec::with_capacity(RENDER_BLOCK_FRAMES * 4);
+                    let mut ch_scratch = Vec::with_capacity(RENDER_BLOCK_FRAMES * 2);
+                    let mut mix_out = Vec::with_capacity(RENDER_BLOCK_FRAMES * 2);
+
+                    while !stop.load(Ordering::Relaxed) {
+                        let snapshot = ctrl.snapshot();
+                        mix_render_block(
+                            &render_rings,
+                            &snapshot,
+                            dsp.as_mut(),
+                            RENDER_BLOCK_FRAMES,
+                            &mut raw_scratch,
+                            &mut ch_scratch,
+                            &mut mix_out,
+                        );
+                        match pcm_sink.push_samples(&mix_out) {
+                            Ok(()) => {
+                                let mut st = stats
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                st.render_frames_written = st
+                                    .render_frames_written
+                                    .saturating_add(RENDER_BLOCK_FRAMES as u64);
+                            }
+                            Err(err) => {
+                                let mut st = stats
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                st.render_errors = st.render_errors.saturating_add(1);
+                                st.last_render_error = Some(err);
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(BRIDGE_POLL_MS));
+                    }
+
+                    let mut st = stats
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.render_running = false;
+                })
+                .ok()
+        });
+
+        let mic_thread = source.and_then(|mut pcm_source| {
+            let stop = Arc::clone(&bridge_stop);
+            let stats = Arc::clone(&bridge_stats);
+            let ctrl = controls.clone();
+            let mut dsp = mic_dsp;
+            thread::Builder::new()
+                .name("rustmix-virtual-mic".to_owned())
+                .spawn(move || {
+                    {
+                        let mut st = stats
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        st.mic_running = true;
+                        st.mic_device_name = pcm_source.device_name().map(str::to_owned);
+                    }
+
+                    let mut captured = Vec::with_capacity(RENDER_BLOCK_FRAMES * 2);
+                    let mut pcm_out = Vec::with_capacity(RENDER_BLOCK_FRAMES * 4);
+
+                    while !stop.load(Ordering::Relaxed) {
+                        match pcm_source.drain_samples(&mut captured) {
+                            Ok(()) => {
+                                if !captured.is_empty() {
+                                    let snapshot = ctrl.snapshot();
+                                    let frames = (captured.len() / 2) as u64;
+                                    process_mic_block(
+                                        &mic_ring,
+                                        &snapshot,
+                                        dsp.as_mut(),
+                                        &mut captured,
+                                        &mut pcm_out,
+                                    );
+                                    let mut st = stats
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    st.mic_frames_pushed =
+                                        st.mic_frames_pushed.saturating_add(frames);
+                                }
+                            }
+                            Err(err) => {
+                                let mut st = stats
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                st.mic_errors = st.mic_errors.saturating_add(1);
+                                st.last_mic_error = Some(err);
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(BRIDGE_POLL_MS));
+                    }
+
+                    let mut st = stats
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.mic_running = false;
+                })
+                .ok()
+        });
 
         Ok(Self {
             server,
-            bridge,
             controls,
+            bridge_stop,
+            bridge_stats,
+            render_thread,
+            mic_thread,
             attached_ports,
             usbip_installed,
         })
@@ -120,14 +261,23 @@ impl VirtualAudioHost {
         self.server.stats()
     }
 
-    /// Bidirectional WASAPI bridge health counters.
+    /// Bidirectional PCM bridge health counters.
     pub fn bridge_stats(&self) -> BridgeStats {
-        self.bridge.stats()
+        self.bridge_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Cleanly stop bridge threads, detach only our own virtual ports, and stop the server.
     pub fn shutdown(&mut self) {
-        self.bridge.shutdown();
+        self.bridge_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.render_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.mic_thread.take() {
+            let _ = h.join();
+        }
         if let Some(exe) = default_usbip_exe() {
             for port in self.attached_ports.drain(..) {
                 let _ = detach_port(&exe, port);

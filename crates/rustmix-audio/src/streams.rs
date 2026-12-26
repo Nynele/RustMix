@@ -271,10 +271,8 @@ fn run_capture_loop(
                 let bytes =
                     unsafe { std::slice::from_raw_parts(data_ptr, sample_count.saturating_mul(4)) };
                 bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&b| f32::from_le_bytes(b))
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                     .collect()
             };
 
@@ -372,9 +370,9 @@ impl AudioRenderStream {
                     let out = unsafe {
                         std::slice::from_raw_parts_mut(data_ptr, sample_count.saturating_mul(4))
                     };
-                    for slot in out.as_chunks_mut::<4>().0 {
+                    for slot in out.chunks_exact_mut(4) {
                         let sample = pending.pop_front().unwrap_or(0.0);
-                        *slot = sample.to_le_bytes();
+                        slot.copy_from_slice(&sample.to_le_bytes());
                     }
 
                     let _ = unsafe { render.ReleaseBuffer(available_frames, 0) };

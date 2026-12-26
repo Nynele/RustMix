@@ -13,12 +13,14 @@ pub mod ring;
 pub mod server;
 pub mod uac1;
 pub mod usbip_cli;
-pub mod wasapi_bridge;
 
 use std::fmt;
 
 pub use host::{HostConfig, VirtualAudioHost};
-pub use mixer::{BridgeControls, BridgeControlsState, BridgeStats, ChannelDspHook, MicDspHook};
+pub use mixer::{
+    BridgeControls, BridgeControlsState, BridgeStats, ChannelDspHook, MicDspHook, PcmSink,
+    PcmSource,
+};
 pub use ring::{
     BYTES_PER_FRAME, BYTES_PER_MS, CHANNELS, DEFAULT_SAMPLE_RATE, PcmBufferStats, PcmRingBuffer,
 };

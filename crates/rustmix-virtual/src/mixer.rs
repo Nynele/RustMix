@@ -6,6 +6,35 @@ use std::sync::{Arc, Mutex};
 use crate::RustMixChannel;
 use crate::ring::{PcmRingBuffer, f32_to_pcm_s16le, pcm_s16le_to_f32};
 
+/// Canonical playback sink matching `rustmix_audio::AudioRenderStream::push_samples`.
+///
+/// The host app (`rustmix.exe`) implements this trait over the single canonical
+/// WASAPI render stream from `rustmix-audio`, avoiding duplicate COM code.
+pub trait PcmSink: Send {
+    /// Enqueue interleaved stereo `f32` PCM samples (48 kHz) for physical output.
+    fn push_samples(&mut self, samples: &[f32]) -> Result<(), String>;
+
+    /// Optional human-readable name of the active physical output endpoint.
+    fn device_name(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// Canonical capture source matching `rustmix_audio::AudioCaptureStream`.
+///
+/// The host app (`rustmix.exe`) implements this trait over the single canonical
+/// WASAPI capture stream from `rustmix-audio`, avoiding duplicate COM code.
+pub trait PcmSource: Send {
+    /// Non-blocking drain of interleaved stereo `f32` PCM samples (48 kHz)
+    /// into `out`. Implementations should clear `out` before appending.
+    fn drain_samples(&mut self, out: &mut Vec<f32>) -> Result<(), String>;
+
+    /// Optional human-readable name of the active physical capture endpoint.
+    fn device_name(&self) -> Option<&str> {
+        None
+    }
+}
+
 /// Optional per-channel audio processing hook invoked on interleaved stereo `f32`
 /// frames (48 kHz) before mixing.
 pub type ChannelDspHook = Box<dyn FnMut(RustMixChannel, &mut [f32]) + Send>;

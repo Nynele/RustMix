@@ -1,4 +1,5 @@
 mod theme;
+mod virtual_bridge;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -7,7 +8,8 @@ use std::time::Duration;
 use eframe::egui;
 use rustmix_audio::{AudioBackend, AudioDevice, AudioSession, SessionEvent, WasapiThread};
 use rustmix_core::{Channel, ChannelId, ChannelKind, ChannelState, ChatMix};
-use rustmix_virtual::{HostConfig, RustMixChannel, VirtualAudioHost};
+use rustmix_virtual::{RustMixChannel, VirtualAudioHost};
+use virtual_bridge::{DspHookControls, start_virtual_host};
 use theme::{
     ACCENT_PRESETS, DEFAULT_ACCENT, Palette, UiConfig, accent_color, accent_dim, apply_theme,
     channel_accent, draw_logo_mark, load_app_icon, session_chip_color,
@@ -76,6 +78,7 @@ struct AppGroup {
 struct RustMixApp {
     audio: Option<WasapiThread>,
     virtual_host: Option<VirtualAudioHost>,
+    _dsp_controls: Option<DspHookControls>,
     audio_status: String,
     audio_live: bool,
     channels: Vec<Channel>,
@@ -102,18 +105,18 @@ impl RustMixApp {
             Err(err) => (None, format!("Audio unavailable: {err}"), false),
         };
 
-        let virtual_host =
-            match VirtualAudioHost::start(HostConfig::default(), None, None, None, None) {
-            Ok(host) => Some(host),
+        let (virtual_host, dsp_controls) = match start_virtual_host() {
+            Ok((host, dsp)) => (Some(host), Some(dsp)),
             Err(err) => {
                 eprintln!("Virtual audio host unavailable: {err}");
-                None
+                (None, None)
             }
         };
 
         let mut app = Self {
             audio,
             virtual_host,
+            _dsp_controls: dsp_controls,
             audio_status,
             audio_live,
             channels,
