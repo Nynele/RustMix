@@ -22,13 +22,9 @@
 
 ## Screenshots
 
-| Mixer | Channel EQ & Effects |
-| --- | --- |
-| ![RustMix Mixer](assets/screenshots/mixer.png) | ![RustMix Channel EQ](assets/screenshots/channel-eq.png) |
-
-| System Tray Quick Mixer | NSIS Installer |
-| --- | --- |
-| ![RustMix Tray Quick Mixer](assets/screenshots/tray.png) | ![RustMix Installer](assets/screenshots/installer.png) |
+<p align="center">
+  <img src="assets/screenshots/mixer-large.png" alt="RustMix Mixer" width="100%" />
+</p>
 
 ---
 
