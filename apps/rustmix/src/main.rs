@@ -7,6 +7,7 @@ use std::time::Duration;
 use eframe::egui;
 use rustmix_audio::{AudioBackend, AudioDevice, AudioSession, SessionEvent, WasapiThread};
 use rustmix_core::{Channel, ChannelId, ChannelKind, ChannelState, ChatMix};
+use rustmix_virtual::{HostConfig, RustMixChannel, VirtualAudioHost};
 use theme::{
     ACCENT_PRESETS, DEFAULT_ACCENT, Palette, UiConfig, accent_color, accent_dim, apply_theme,
     channel_accent, draw_logo_mark, load_app_icon, session_chip_color,
@@ -74,6 +75,7 @@ struct AppGroup {
 
 struct RustMixApp {
     audio: Option<WasapiThread>,
+    virtual_host: Option<VirtualAudioHost>,
     audio_status: String,
     audio_live: bool,
     channels: Vec<Channel>,
@@ -100,8 +102,18 @@ impl RustMixApp {
             Err(err) => (None, format!("Audio unavailable: {err}"), false),
         };
 
+        let virtual_host =
+            match VirtualAudioHost::start(HostConfig::default(), None, None, None, None) {
+            Ok(host) => Some(host),
+            Err(err) => {
+                eprintln!("Virtual audio host unavailable: {err}");
+                None
+            }
+        };
+
         let mut app = Self {
             audio,
+            virtual_host,
             audio_status,
             audio_live,
             channels,
@@ -222,6 +234,47 @@ impl RustMixApp {
     }
 
     fn apply_channel_audio(&mut self, channel_id: ChannelId) {
+        if let Some(host) = self.virtual_host.as_ref()
+            && let Some(state) = self.states.iter().find(|s| s.id == channel_id)
+        {
+            let controls = host.controls();
+            controls.set_chatmix_balance(self.chat_mix.balance());
+            match channel_id {
+                ChannelId::Master => {
+                    controls.set_master_gain(state.volume());
+                    controls.set_master_mute(state.muted);
+                }
+                ChannelId::Game => {
+                    controls.set_channel_gain(RustMixChannel::Game, state.volume());
+                    controls.set_channel_mute(RustMixChannel::Game, state.muted);
+                }
+                ChannelId::Chat => {
+                    controls.set_channel_gain(RustMixChannel::Chat, state.volume());
+                    controls.set_channel_mute(RustMixChannel::Chat, state.muted);
+                }
+                ChannelId::Media => {
+                    controls.set_channel_gain(RustMixChannel::Media, state.volume());
+                    controls.set_channel_mute(RustMixChannel::Media, state.muted);
+                }
+                ChannelId::Aux => {
+                    controls.set_channel_gain(RustMixChannel::Aux, state.volume());
+                    controls.set_channel_mute(RustMixChannel::Aux, state.muted);
+                }
+                ChannelId::Mic => {
+                    controls.set_channel_gain(RustMixChannel::Mic, state.volume());
+                    controls.set_channel_mute(RustMixChannel::Mic, state.muted);
+                }
+            }
+            if let Some(out_id) = self.selected_devices.get(&ChannelId::Master)
+                && !self
+                    .devices
+                    .iter()
+                    .any(|d| d.id == *out_id && d.name.contains("RustMix - "))
+            {
+                controls.set_output_device(Some(out_id.clone()));
+            }
+        }
+
         let Some(audio) = self.audio.as_ref() else {
             return;
         };
