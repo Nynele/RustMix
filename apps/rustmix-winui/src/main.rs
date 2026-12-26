@@ -533,20 +533,53 @@ impl RustMixWinUi {
             return;
         };
         if let Ok(mut cfg) = dsp.mic_config.lock() {
-            cfg.noise_cancellation.enabled = self.config.mic_page.ai_nc_enabled;
+            let nc_on = self.config.mic_page.ai_nc_enabled;
+            #[allow(clippy::cast_possible_truncation)]
+            let nc_strength = self.config.mic_page.ai_nc_strength.clamp(0.0, 1.0) as f32;
+            cfg.noise_cancellation.enabled = nc_on;
+            cfg.noise_cancellation.intensity = nc_strength;
+            // Drive broadband + transient suppression together so the single slider
+            // produces an unmistakable real-time reduction in background/keyboard noise.
+            cfg.background_reduction.enabled = nc_on;
+            cfg.background_reduction.amount = nc_strength;
+            cfg.impact_reduction.enabled = nc_on;
+            cfg.impact_reduction.amount = nc_strength;
+
+            cfg.noise_gate.enabled = self.config.mic_page.gate_enabled;
+            // CRITICAL: disable auto_threshold so the manual Threshold slider actually
+            // controls where the gate closes!
+            cfg.noise_gate.auto_threshold = false;
             #[allow(clippy::cast_possible_truncation)]
             {
-                cfg.noise_cancellation.intensity = self.config.mic_page.ai_nc_strength as f32;
-                cfg.noise_gate.enabled = self.config.mic_page.gate_enabled;
                 cfg.noise_gate.threshold_db = self.config.mic_page.gate_threshold_db as f32;
-                cfg.compressor.enabled = self.config.mic_page.compressor_enabled;
-                let lvl = self.config.mic_page.compressor_level as f32;
-                cfg.compressor.ratio = lvl.mul_add(7.0, 1.0);
-                cfg.compressor.threshold_db = lvl.mul_add(-24.0, -10.0);
             }
+            cfg.noise_gate.range_db = -80.0;
+            cfg.noise_gate.hold_ms = 80.0;
+            cfg.noise_gate.release_ms = 90.0;
+
+            cfg.compressor.enabled = self.config.mic_page.compressor_enabled;
+            #[allow(clippy::cast_possible_truncation)]
+            let comp_lvl = self.config.mic_page.compressor_level.clamp(0.0, 1.0) as f32;
+            cfg.compressor.ratio = comp_lvl.mul_add(11.0, 1.0); // 1:1 .. 12:1
+            cfg.compressor.threshold_db = comp_lvl.mul_add(-32.0, -6.0); // -6 dB .. -38 dB
+            // Zero makeup gain so raising compression audibly tames loud peaks instead
+            // of boosting them back up.
+            cfg.compressor.makeup_gain_db = 0.0;
+
             if let Some(mic_state) = self.states.iter().find(|s| s.id == ChannelId::Mic) {
                 cfg.muted = mic_state.muted;
             }
+            log_line(&format!(
+                "MicDSP synced: nc={} ({:.0}%), gate={} ({:.0} dB, auto={}), comp={} (ratio {:.1}:1, thr {:.0} dB)",
+                cfg.noise_cancellation.enabled,
+                cfg.noise_cancellation.intensity * 100.0,
+                cfg.noise_gate.enabled,
+                cfg.noise_gate.threshold_db,
+                cfg.noise_gate.auto_threshold,
+                cfg.compressor.enabled,
+                cfg.compressor.ratio,
+                cfg.compressor.threshold_db
+            ));
         }
     }
 
