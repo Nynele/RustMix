@@ -32,11 +32,15 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR, Ref, implement};
 
-use crate::policy_config::{ALL_ROLES, set_default_endpoint_all_roles};
+use rustmix_core::ChannelId;
+
+use crate::policy_config::{
+    ALL_ROLES, set_app_default_endpoint_all_roles, set_default_endpoint_all_roles,
+};
 use crate::{
     ACTIVE_HOLD_MS, ACTIVE_PEAK_THRESHOLD, AudioBackend, AudioDevice, AudioError, AudioSession,
     DefaultEndpointStatus, SessionEvent, VIRTUAL_GAME_DEVICE_NAME, VIRTUAL_MIC_DEVICE_NAME,
-    clean_display_name, is_system_session, should_show_session,
+    channel_endpoint_name, clean_display_name, is_system_session, should_show_session,
 };
 
 /// Maximum queued live session events before dropping excess notifications.
@@ -231,6 +235,33 @@ impl WasapiBackend {
     pub fn set_default_endpoint(&self, device_id: &str) -> Result<(), AudioError> {
         let _ = &self.enumerator;
         set_default_endpoint_all_roles(device_id)
+    }
+
+    /// Reroutes `pid` to the virtual endpoint for `channel` (`RustMix - Game`,
+    /// `Chat`, `Media`, `Aux`, or `Mic`) across all three roles via
+    /// `IAudioPolicyConfigFactory::SetPersistedDefaultAudioEndpoint`.
+    ///
+    /// Returns the target endpoint ID on success.
+    pub fn route_app_to_channel(&self, pid: u32, channel: ChannelId) -> Result<String, AudioError> {
+        let expected_name = channel_endpoint_name(channel).ok_or_else(|| {
+            AudioError::Backend(format!(
+                "channel {channel:?} does not map to a single virtual endpoint"
+            ))
+        })?;
+        let is_capture = channel == ChannelId::Mic;
+        let (flow, default_role) = if is_capture {
+            (eCapture, eConsole)
+        } else {
+            (eRender, eMultimedia)
+        };
+        let endpoints = list_endpoints(&self.enumerator, flow, default_role)?;
+        let target = find_device_by_name(&endpoints, expected_name).ok_or_else(|| {
+            AudioError::NotFound(format!(
+                "Could not find '{expected_name}' in active Windows audio endpoints"
+            ))
+        })?;
+        set_app_default_endpoint_all_roles(pid, &target.id, flow, is_capture)?;
+        Ok(target.id.clone())
     }
 
     /// Finds `RustMix - Game` (playback) and `RustMix - Mic` (recording), sets

@@ -202,8 +202,54 @@ pub enum SessionEvent {
 
 /// Display name prefix/substring for the virtual playback endpoint.
 pub const VIRTUAL_GAME_DEVICE_NAME: &str = "RustMix - Game";
+/// Display name prefix/substring for the virtual chat endpoint.
+pub const VIRTUAL_CHAT_DEVICE_NAME: &str = "RustMix - Chat";
+/// Display name prefix/substring for the virtual media endpoint.
+pub const VIRTUAL_MEDIA_DEVICE_NAME: &str = "RustMix - Media";
+/// Display name prefix/substring for the virtual aux endpoint.
+pub const VIRTUAL_AUX_DEVICE_NAME: &str = "RustMix - Aux";
 /// Display name prefix/substring for the virtual recording endpoint.
 pub const VIRTUAL_MIC_DEVICE_NAME: &str = "RustMix - Mic";
+
+/// Returns the expected Windows virtual endpoint name for `channel`, or `None`
+/// for `ChannelId::Master` (which sums all playback buses).
+pub const fn channel_endpoint_name(channel: ChannelId) -> Option<&'static str> {
+    match channel {
+        ChannelId::Game => Some(VIRTUAL_GAME_DEVICE_NAME),
+        ChannelId::Chat => Some(VIRTUAL_CHAT_DEVICE_NAME),
+        ChannelId::Media => Some(VIRTUAL_MEDIA_DEVICE_NAME),
+        ChannelId::Aux => Some(VIRTUAL_AUX_DEVICE_NAME),
+        ChannelId::Mic => Some(VIRTUAL_MIC_DEVICE_NAME),
+        ChannelId::Master => None,
+    }
+}
+
+/// Extracts the Core Audio endpoint ID (`{0.0.0.00000000}.{...}`) from a full
+/// WASAPI session identifier (`<endpoint_id>|<device_path>%b<guid>`).
+pub fn endpoint_id_for_session_id(session_id: &str) -> Option<&str> {
+    let endpoint = session_id.split('|').next()?.trim();
+    if endpoint.is_empty() {
+        None
+    } else {
+        Some(endpoint)
+    }
+}
+
+/// Converts a Core Audio endpoint ID (`{0.0.0.00000000}.{guid}`) into the
+/// `SWD#MMDEVAPI#` device interface path required by
+/// `IAudioPolicyConfigFactory::SetPersistedDefaultAudioEndpoint`.
+pub fn format_mmdevapi_device_path(endpoint_id: &str, is_capture: bool) -> String {
+    let trimmed = endpoint_id.trim();
+    if trimmed.starts_with(r"\\?\SWD#MMDEVAPI#") {
+        return trimmed.to_owned();
+    }
+    let class_guid = if is_capture {
+        "{2eef81be-33fa-4800-9670-1cd474972c3f}"
+    } else {
+        "{e6327cad-dcec-4949-ae8a-991e976a79d2}"
+    };
+    format!(r"\\?\SWD#MMDEVAPI#{trimmed}#{class_guid}")
+}
 
 /// Snapshot of whether Windows default playback/recording endpoints point to
 /// the `RustMix` virtual devices.
@@ -440,6 +486,39 @@ pub use stub::{AudioCaptureStream, AudioRenderStream, WasapiBackend};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_session_endpoint_and_channel_device_names() {
+        assert_eq!(
+            channel_endpoint_name(ChannelId::Game),
+            Some("RustMix - Game")
+        );
+        assert_eq!(
+            channel_endpoint_name(ChannelId::Chat),
+            Some("RustMix - Chat")
+        );
+        assert_eq!(
+            channel_endpoint_name(ChannelId::Media),
+            Some("RustMix - Media")
+        );
+        assert_eq!(channel_endpoint_name(ChannelId::Aux), Some("RustMix - Aux"));
+        assert_eq!(channel_endpoint_name(ChannelId::Mic), Some("RustMix - Mic"));
+        assert_eq!(channel_endpoint_name(ChannelId::Master), None);
+
+        let sid = r"{0.0.0.00000000}.{db45e3c6-f540-4c23-a318-aa6b7dd3ad66}|\Device\HarddiskVolume3\Spotify.exe%b{00000000-0000-0000-0000-000000000000}";
+        assert_eq!(
+            endpoint_id_for_session_id(sid),
+            Some("{0.0.0.00000000}.{db45e3c6-f540-4c23-a318-aa6b7dd3ad66}")
+        );
+        assert_eq!(
+            format_mmdevapi_device_path("{0.0.0.00000000}.{abc}", false),
+            r"\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{abc}#{e6327cad-dcec-4949-ae8a-991e976a79d2}"
+        );
+        assert_eq!(
+            format_mmdevapi_device_path("{0.0.1.00000000}.{def}", true),
+            r"\\?\SWD#MMDEVAPI#{0.0.1.00000000}.{def}#{2eef81be-33fa-4800-9670-1cd474972c3f}"
+        );
+    }
 
     #[test]
     fn detects_virtual_devices_to_avoid_render_loops() {
