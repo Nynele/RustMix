@@ -411,6 +411,18 @@ mod stub {
             Err(AudioError::Unimplemented)
         }
 
+        pub const fn set_gain(&self, _gain: f32) {}
+
+        pub const fn gain(&self) -> f32 {
+            1.0
+        }
+
+        pub const fn set_muted(&self, _muted: bool) {}
+
+        pub const fn is_muted(&self) -> bool {
+            false
+        }
+
         pub const fn stats(&self) -> StreamStats {
             StreamStats {
                 frames_processed: 0,

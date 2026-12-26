@@ -504,6 +504,28 @@ fn run_capture_loop(
     }
 }
 
+/// Lock-free normalized gain (`0.0..=1.0`, `NaN` -> `0.0`) and mute state.
+const fn normalize_gain(gain: f32) -> f32 {
+    if gain.is_nan() {
+        0.0
+    } else {
+        gain.clamp(0.0, 1.0)
+    }
+}
+
+/// Applies channel gain and mute to a sample slice in place.
+/// Returns `0.0` when muted or gain is `0.0`.
+fn apply_stream_gain(samples: &mut [f32], gain: f32, muted: bool) {
+    let effective = if muted { 0.0 } else { normalize_gain(gain) };
+    if effective == 0.0 {
+        samples.fill(0.0);
+    } else if (effective - 1.0).abs() > f32::EPSILON {
+        for s in samples {
+            *s *= effective;
+        }
+    }
+}
+
 /// Dedicated MTA shared-mode render stream writing interleaved `f32` PCM to a
 /// physical playback endpoint.
 pub struct AudioRenderStream {
@@ -511,6 +533,8 @@ pub struct AudioRenderStream {
     device_id: String,
     device_name: String,
     tx: SyncSender<Vec<f32>>,
+    gain_bits: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
     stats: Arc<AtomicStats>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -534,6 +558,10 @@ impl AudioRenderStream {
         let requested = device_id.map(str::to_owned);
         let (init_tx, init_rx) = mpsc::channel::<Result<(PcmFormat, String, String), AudioError>>();
         let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(STREAM_QUEUE_CHUNKS);
+        let gain_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let gain_worker = Arc::clone(&gain_bits);
+        let muted = Arc::new(AtomicBool::new(false));
+        let muted_worker = Arc::clone(&muted);
         let stats = Arc::new(AtomicStats::default());
         let stats_worker = Arc::clone(&stats);
         let stop = Arc::new(AtomicBool::new(false));
@@ -583,9 +611,13 @@ impl AudioRenderStream {
                     &render,
                     buffer_frames,
                     format,
-                    &stop_worker,
                     &pcm_rx,
-                    &stats_worker,
+                    &RenderControls {
+                        gain_bits: &gain_worker,
+                        muted: &muted_worker,
+                        stop: &stop_worker,
+                        stats: &stats_worker,
+                    },
                 );
             })
             .map_err(|e| AudioError::Backend(format!("failed to spawn render thread: {e}")))?;
@@ -596,6 +628,8 @@ impl AudioRenderStream {
                 device_id,
                 device_name,
                 tx: pcm_tx,
+                gain_bits,
+                muted,
                 stats,
                 stop,
                 join: Some(join),
@@ -623,6 +657,26 @@ impl AudioRenderStream {
 
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// Sets the real-time linear gain (`0.0..=1.0`, `NaN` -> `0.0`) applied in
+    /// the render thread before writing to the physical endpoint.
+    pub fn set_gain(&self, gain: f32) {
+        self.gain_bits
+            .store(normalize_gain(gain).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn gain(&self) -> f32 {
+        f32::from_bits(self.gain_bits.load(Ordering::Relaxed))
+    }
+
+    /// Sets the real-time mute flag applied in the render thread.
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
     }
 
     /// Returns lock-free telemetry (frames written, peak level, underruns/drops).
@@ -658,14 +712,20 @@ impl Drop for AudioRenderStream {
     }
 }
 
+struct RenderControls<'a> {
+    gain_bits: &'a AtomicU32,
+    muted: &'a AtomicBool,
+    stop: &'a AtomicBool,
+    stats: &'a AtomicStats,
+}
+
 fn run_render_loop(
     client: &IAudioClient,
     render: &IAudioRenderClient,
     buffer_frames: u32,
     format: PcmFormat,
-    stop_worker: &AtomicBool,
     pcm_rx: &Receiver<Vec<f32>>,
-    stats: &AtomicStats,
+    ctrl: &RenderControls<'_>,
 ) {
     let channels = usize::from(format.channels);
     let mut pending = VecDeque::<f32>::new();
@@ -680,14 +740,14 @@ fn run_render_loop(
         ((format.sample_rate as f32 * MAX_BUFFER_MS / 1000.0) as usize).max(buffer_frames as usize);
     let max_pending_samples = max_pending_frames.saturating_mul(channels);
 
-    while !stop_worker.load(Ordering::Acquire) {
+    while !ctrl.stop.load(Ordering::Acquire) {
         while let Ok(chunk) = pcm_rx.try_recv() {
             pending.extend(chunk);
         }
         if pending.len() > max_pending_samples {
             let excess_frames = (pending.len() - max_pending_samples) / channels.max(1);
             pending.drain(..excess_frames.saturating_mul(channels));
-            stats.record_drop(1);
+            ctrl.stats.record_drop(1);
         }
 
         let Ok(padding) = (unsafe { client.GetCurrentPadding() }) else {
@@ -710,6 +770,8 @@ fn run_render_loop(
         let sample_count = (available_frames as usize).saturating_mul(channels);
         let out =
             unsafe { std::slice::from_raw_parts_mut(data_ptr, sample_count.saturating_mul(4)) };
+        let gain = f32::from_bits(ctrl.gain_bits.load(Ordering::Relaxed));
+        let is_muted = ctrl.muted.load(Ordering::Relaxed);
         let mut peak = 0.0f32;
         let mut had_underrun = false;
 
@@ -717,6 +779,7 @@ fn run_render_loop(
             if !resampler.pull_frame(&mut pending, ratio, &mut frame_buf) {
                 had_underrun = true;
             }
+            apply_stream_gain(&mut frame_buf, gain, is_muted);
             for (slot, &sample) in frame_out.iter_mut().zip(frame_buf.iter()) {
                 let abs = sample.abs();
                 if abs > peak {
@@ -727,7 +790,7 @@ fn run_render_loop(
         }
 
         if had_underrun {
-            stats.record_drop(1);
+            ctrl.stats.record_drop(1);
         }
 
         let _ = unsafe { render.ReleaseBuffer(available_frames, 0) };
@@ -735,7 +798,8 @@ fn run_render_loop(
         #[allow(clippy::cast_precision_loss)]
         let latency_ms =
             ((queued_frames + padding as usize) as f32 * 1000.0) / format.sample_rate.max(1) as f32;
-        stats.record_chunk(u64::from(available_frames), peak, latency_ms);
+        ctrl.stats
+            .record_chunk(u64::from(available_frames), peak, latency_ms);
         thread::sleep(POLL_INTERVAL);
     }
 }
@@ -743,6 +807,25 @@ fn run_render_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_gain_and_mute_apply_accurately() {
+        let mut buf = [0.8f32, -0.4];
+        apply_stream_gain(&mut buf, 0.5, false);
+        assert!((buf[0] - 0.4).abs() < f32::EPSILON);
+        assert!((buf[1] - -0.2).abs() < f32::EPSILON);
+
+        apply_stream_gain(&mut buf, 0.0, false);
+        assert!(buf.iter().all(|s| s.abs() < f32::EPSILON));
+
+        let mut buf2 = [0.8f32, -0.4];
+        apply_stream_gain(&mut buf2, 1.0, true);
+        assert!(buf2.iter().all(|s| s.abs() < f32::EPSILON));
+
+        let mut buf3 = [0.8f32, -0.4];
+        apply_stream_gain(&mut buf3, f32::NAN, false);
+        assert!(buf3.iter().all(|s| s.abs() < f32::EPSILON));
+    }
 
     #[test]
     fn drift_resampler_adjusts_ratio_gently_around_target() {
