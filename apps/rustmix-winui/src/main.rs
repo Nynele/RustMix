@@ -3885,55 +3885,55 @@ impl RustMixWinUi {
         let defaults_ok = self.defaults.all_configured();
 
         let sidebar_w: f64 = if self.pane_open { 200.0 } else { 52.0 };
-        let content_w: f64 = 1424.0 - sidebar_w;
-        let win_w: f64 = 1424.0;
-        let win_h: f64 = 756.0;
+        #[cfg(target_os = "windows")]
+        let (win_w, win_h) = flyout_win32::main_client_size_dip().unwrap_or((1424.0, 756.0));
+        #[cfg(not(target_os = "windows"))]
+        let (win_w, win_h) = (1424.0, 756.0);
+        let content_w: f64 = (win_w - sidebar_w).max(400.0);
         let col_gap: f64 = 10.0;
         let pad_x: f64 = 20.0;
         let col_w: f64 = (content_w - pad_x * 2.0 - col_gap * 5.0) / 6.0;
         let lang = self.config.language;
 
-        // Spotlight coordinates are in FULL WINDOW space (offset by sidebar_w).
-        // (title, body, sx, sy, sw, sh)
-        let (title, body, sx, sy, sw, sh): (&str, &str, f64, f64, f64, f64) = match step {
-            0 => {
-                // Dynamically size Step 1 spotlight to fit full status string (including "Attaching virtual devices (x/5)...").
-                let status_chars = self.virtual_status.chars().count() as f64;
-                let sw = (status_chars * 6.9 + 195.0).clamp(320.0, (content_w - 280.0).max(380.0));
-                let sx = (sidebar_w + content_w - 112.0 - sw).max(sidebar_w + 180.0);
-                (
-                    lang.tr("Virtual devices ready", "Dispositivos virtuales listos"),
+        // Spotlight coordinates are in LIVE FULL-WINDOW client DIP space.
+        let has_banner = self.banner_note.is_some();
+        let (sx, sy, sw, sh) = tour_spotlight_rect(
+            step,
+            sidebar_w,
+            win_w,
+            win_h,
+            self.config.show_debug_status,
+            self.virtual_status.chars().count(),
+            has_banner,
+        );
+        let (title, body): (&str, &str) = match step {
+            0 => (
+                lang.tr("Refresh & virtual devices", "Actualizar y dispositivos virtuales"),
+                if self.config.show_debug_status {
                     lang.tr(
-                        "RustMix attaches 5 virtual endpoints (Game, Chat, Media, Aux, Mic) while running. This status bar confirms they are live — no reboot needed.",
-                        "RustMix conecta 5 dispositivos virtuales (Game, Chat, Media, Aux, Mic) mientras está abierto. Esta barra confirma que están activos.",
-                    ),
-                    sx,
-                    18.0,
-                    sw,
-                    36.0,
-                )
-            }
+                        "RustMix attaches 5 virtual endpoints (Game, Chat, Media, Aux, Mic) while running. This status bar and Refresh button confirm they are live.",
+                        "RustMix conecta 5 dispositivos virtuales (Game, Chat, Media, Aux, Mic) mientras está abierto. Esta barra y Actualizar confirman que están activos.",
+                    )
+                } else {
+                    lang.tr(
+                        "RustMix automatically attaches 5 virtual endpoints (Game, Chat, Media, Aux, Mic) while running. Click Refresh anytime to rescan audio devices.",
+                        "RustMix conecta automáticamente 5 dispositivos virtuales (Game, Chat, Media, Aux, Mic). Pulsa Actualizar cuando quieras reescanear dispositivos.",
+                    )
+                },
+            ),
             1 => (
                 lang.tr("Pick your default & real devices", "Elige tus dispositivos reales"),
                 lang.tr(
-                    "Select your physical headphones in Master and microphone in Mic using the Device dropdowns. Click Auto-set defaults if Windows hasn't switched yet.",
-                    "Elige tus auriculares en Master y tu micrófono en Mic. Usa Auto-configurar si Windows aún no cambió los predeterminados.",
+                    "Choose your physical output from the Device dropdown (excluded devices stay hidden). Click Configure… at the bottom to open Device Manager.",
+                    "Elige tu salida física en el selector Dispositivo (los excluidos se ocultan). Pulsa Configurar… abajo para abrir el Gestor de dispositivos.",
                 ),
-                sidebar_w + pad_x,
-                138.0,
-                col_w,
-                56.0,
             ),
             2 => (
                 lang.tr("Route apps by dragging", "Arrastra apps entre canales"),
                 lang.tr(
-                    "Grab any active app chip (Spotify, Discord, games) and drag it onto Game, Chat, Media, or Aux right now. Each channel applies its own volume, mute & EQ.",
+                    "Grab any active app chip (Spotify, Discord, games) and drag it onto Game, Chat, Media, or Aux. Each channel applies its own volume, mute & EQ.",
                     "Arrastra cualquier app activa (Spotify, Discord, juegos) hacia Game, Chat, Media o Aux. Cada canal aplica su propio volumen, mute y EQ.",
                 ),
-                sidebar_w + pad_x + col_w + col_gap,
-                576.0,
-                col_w * 4.0 + col_gap * 3.0,
-                124.0,
             ),
             3 => (
                 lang.tr("Shape sound with live EQ", "Ajusta el sonido con EQ en vivo"),
@@ -3941,10 +3941,6 @@ impl RustMixWinUi {
                     "Drag the 5 curve points directly or pick a preset while listening. Below the EQ, toggle Spatial audio, Volume boost, and Smart volume live.",
                     "Arrastra los 5 puntos de la curva o elige un preset mientras escuchas. Debajo puedes activar Audio espacial, Boost y Smart volume.",
                 ),
-                sidebar_w + 24.0,
-                80.0,
-                content_w - 48.0,
-                312.0,
             ),
             4 => (
                 lang.tr("Tune your Microphone DSP", "Ajusta el DSP de tu micrófono"),
@@ -3952,23 +3948,16 @@ impl RustMixWinUi {
                     "Adjust AI Noise cancellation, Noise gate, and Compressor thresholds live while the tour stays open.",
                     "Ajusta la cancelación de ruido IA, la puerta de ruido y el compresor en vivo mientras el tutorial sigue abierto.",
                 ),
-                sidebar_w + 24.0,
-                80.0,
-                content_w - 48.0,
-                220.0,
             ),
             _ => (
-                lang.tr("Appearance, Tray & Updates", "Apariencia, bandeja e idioma"),
+                lang.tr("Settings, Devices & Updates", "Ajustes, Dispositivos y Actualizaciones"),
                 lang.tr(
-                    "Switch language, Light/Dark theme, accent color, Mica/Acrylic, autostart, and tray behavior. A red \"1\" badge on Settings signals new updates.",
-                    "Cambia el idioma, tema claro/oscuro, color de acento, Mica/Acrylic, inicio automático y bandeja. Un \"1\" rojo en Ajustes avisa de actualizaciones.",
+                    "Open Application (theme, material, accent, language), System (updates, startup, tray), or Devices (Device Manager priority & fallback). When an update is ready, ↓ Update replaces Guide in the sidebar.",
+                    "Abre Aplicación (tema, material, acento, idioma), Sistema (actualizaciones, inicio, bandeja) o Dispositivos (prioridad y respaldo). Cuando hay actualización, ↓ Actualizar sustituye a Guía.",
                 ),
-                sidebar_w + 24.0,
-                80.0,
-                content_w - 48.0,
-                148.0,
             ),
         };
+        let _ = (col_gap, pad_x, col_w);
 
         let dim_color = Color {
             a: if is_dark { 132 } else { 96 },
@@ -4071,28 +4060,10 @@ impl RustMixWinUi {
         }
 
         // Anchor the step card directly NEXT to the spotlight target (right -> left -> below -> above).
-        let card_w: f64 = 360.0;
-        let est_card_h: f64 = 186.0;
-        let gap: f64 = 16.0;
-        let (card_left, card_top): (f64, f64) = if sr + gap + card_w <= win_w - 16.0 {
-            // Place to the right of the spotlight, vertically aligned with its top/center.
-            let cy = (sy_c + (sb - sy_c - est_card_h) * 0.5)
-                .clamp(16.0, (win_h - est_card_h - 16.0).max(16.0));
-            (sr + gap, cy)
-        } else if sx_c - gap - card_w >= 16.0 {
-            // Place to the left of the spotlight.
-            let cy = (sy_c + (sb - sy_c - est_card_h) * 0.5)
-                .clamp(16.0, (win_h - est_card_h - 16.0).max(16.0));
-            (sx_c - gap - card_w, cy)
-        } else if sb + gap + est_card_h <= win_h - 16.0 {
-            // Spotlight is wide: anchor directly below its left edge.
-            let cx = sx_c.clamp(16.0, (win_w - card_w - 16.0).max(16.0));
-            (cx, sb + gap)
-        } else {
-            // Anchor directly above the spotlight's left edge.
-            let cx = sx_c.clamp(16.0, (win_w - card_w - 16.0).max(16.0));
-            (cx, (sy_c - gap - est_card_h).max(16.0))
-        };
+        let card_w: f64 = 372.0;
+        let est_card_h: f64 = 208.0;
+        let (card_left, card_top) =
+            tour_card_position(sx_c, sy_c, sr, sb, win_w, win_h, card_w, est_card_h);
 
         let step_label = match lang {
             AppLanguage::Spanish => format!("Paso {} de {TOTAL}", step + 1),
@@ -4164,7 +4135,10 @@ impl RustMixWinUi {
                                     Border::new()
                                         .background(accent)
                                         .corner_radius(6.0)
-                                        .padding(8.0)
+                                        .padding(windows_reactor::Thickness::new(
+                                            12.0, 6.0, 12.0, 6.0,
+                                        ))
+                                        .pointer_cursor(InputSystemCursorShape::Arrow)
                                         .on_pointer_pressed(
                                             ctx.callback(|_: PointerEventInfo| Msg::TourNext),
                                         )
@@ -6425,11 +6399,15 @@ impl Component for RustMixWinUi {
                         }
                     }
                 }
-                // Close open custom dropdown on Escape.
+                // Close open custom dropdown or guide tour on Escape.
                 #[cfg(target_os = "windows")]
-                if self.open_dropdown.is_some() && flyout_win32::escape_pressed() {
-                    self.open_dropdown = None;
-                    self.hovered_dropdown_item = None;
+                if flyout_win32::escape_pressed() {
+                    if self.open_dropdown.is_some() {
+                        self.open_dropdown = None;
+                        self.hovered_dropdown_item = None;
+                    } else if self.tour_step.is_some() {
+                        self.tour_step = None;
+                    }
                 }
                 // Handle Enter (commit) and Esc (cancel) while editing inline channel %.
                 #[cfg(target_os = "windows")]
@@ -7168,12 +7146,14 @@ impl Component for RustMixWinUi {
                 self.page = Page::Changelog;
             }
             Msg::StartTour => {
+                self.open_dropdown = None;
                 self.tour_step = Some(0);
                 self.page = Page::Mixer;
                 self.page_opacity = 1.0;
             }
             Msg::TourNext => {
                 if let Some(step) = self.tour_step {
+                    self.open_dropdown = None;
                     let next = step + 1;
                     if next >= 6 {
                         self.tour_step = None;
@@ -7181,15 +7161,22 @@ impl Component for RustMixWinUi {
                     } else {
                         self.tour_step = Some(next);
                         self.page = tour_page_for(next);
+                        if next == 5 {
+                            self.settings_category = None;
+                        }
                     }
                     self.page_opacity = 1.0;
                 }
             }
             Msg::TourBack => {
                 if let Some(step) = self.tour_step {
+                    self.open_dropdown = None;
                     let prev = step.saturating_sub(1);
                     self.tour_step = Some(prev);
                     self.page = tour_page_for(prev);
+                    if prev == 5 {
+                        self.settings_category = None;
+                    }
                     self.page_opacity = 1.0;
                 }
             }
@@ -8558,6 +8545,129 @@ fn tour_page_for(step: usize) -> Page {
         3 => Page::Channel(ChannelId::Game),
         4 => Page::Channel(ChannelId::Mic),
         _ => Page::Settings,
+    }
+}
+
+/// Compute the live full-window spotlight rectangle `(x, y, w, h)` for each Guide step.
+fn tour_spotlight_rect(
+    step: usize,
+    sidebar_w: f64,
+    win_w: f64,
+    win_h: f64,
+    show_debug_status: bool,
+    status_chars: usize,
+    has_banner: bool,
+) -> (f64, f64, f64, f64) {
+    let content_w = (win_w - sidebar_w).max(400.0);
+    let pad_x = 20.0;
+    let col_gap = 10.0;
+    let col_w = (content_w - pad_x * 2.0 - col_gap * 5.0) / 6.0;
+    let banner_off = if has_banner { 56.0 } else { 0.0 };
+    match step {
+        0 => {
+            if show_debug_status {
+                let sw = ((status_chars as f64) * 6.8 + 90.0)
+                    .clamp(220.0, (content_w - 220.0).max(260.0));
+                let sx = (win_w - 20.0 - sw).max(sidebar_w + 140.0);
+                (sx, 14.0, sw, 42.0)
+            } else {
+                // Highlight the actual icon-only Refresh button at top-right of the Mixer header.
+                ((win_w - 60.0).max(sidebar_w + 100.0), 18.0, 40.0, 38.0)
+            }
+        }
+        1 => (
+            // Master Device label + dropdown trigger (shifts down when defaults banner is visible).
+            sidebar_w + pad_x + 6.0,
+            132.0 + banner_off,
+            (col_w - 12.0).max(120.0),
+            54.0,
+        ),
+        2 => {
+            // Assigned apps row across Game / Chat / Media / Aux (compact 86px row, full bottom border visible).
+            let sh = 110.0;
+            let sy = (win_h - 156.0).max(260.0);
+            (
+                sidebar_w + pad_x + col_w + col_gap,
+                sy,
+                col_w * 4.0 + col_gap * 3.0,
+                sh,
+            )
+        }
+        3 => (
+            // Game EQ & Effects card (full rounded bottom border).
+            sidebar_w + 22.0,
+            74.0,
+            (content_w - 44.0).max(320.0),
+            354.0_f64.min((win_h - 110.0).max(200.0)),
+        ),
+        4 => (
+            // Mic DSP card (includes Strength slider thumb at bottom).
+            sidebar_w + 22.0,
+            74.0,
+            (content_w - 44.0).max(320.0),
+            278.0_f64.min((win_h - 110.0).max(180.0)),
+        ),
+        _ => (
+            // Settings Home 3 category cards (Application, System, Devices)
+            sidebar_w + 22.0,
+            78.0,
+            (content_w - 44.0).max(320.0),
+            290.0_f64.min((win_h - 110.0).max(190.0)),
+        ),
+    }
+}
+
+/// Anchor the Guide step card strictly next to the spotlight (`right -> left -> below -> above`).
+fn tour_card_position(
+    sx: f64,
+    sy: f64,
+    sr: f64,
+    sb: f64,
+    win_w: f64,
+    win_h: f64,
+    card_w: f64,
+    est_card_h: f64,
+) -> (f64, f64) {
+    let gap = 16.0;
+    let margin = 16.0;
+    if sr + gap + card_w <= win_w - margin {
+        let cy = (sy + (sb - sy - est_card_h) * 0.5)
+            .clamp(margin, (win_h - est_card_h - margin).max(margin));
+        (sr + gap, cy)
+    } else if sx - gap - card_w >= margin {
+        let cy = (sy + (sb - sy - est_card_h) * 0.5)
+            .clamp(margin, (win_h - est_card_h - margin).max(margin));
+        (sx - gap - card_w, cy)
+    } else if sb + gap + est_card_h <= win_h - margin {
+        let cx = sx.clamp(margin, (win_w - card_w - margin).max(margin));
+        (cx, sb + gap)
+    } else {
+        let cx = sx.clamp(margin, (win_w - card_w - margin).max(margin));
+        (cx, (sy - gap - est_card_h).max(margin))
+    }
+}
+
+#[cfg(test)]
+mod tour_tests {
+    use super::*;
+
+    #[test]
+    fn guide_steps_stay_within_viewport_and_avoid_spotlight_overlap() {
+        for &(win_w, win_h) in &[(1280.0, 720.0), (1600.0, 900.0)] {
+            for &sidebar_w in &[200.0, 52.0] {
+                for step in 0..6 {
+                    let (sx, sy, sw, sh) =
+                        tour_spotlight_rect(step, sidebar_w, win_w, win_h, false, 40, false);
+                    let sr = (sx + sw).min(win_w);
+                    let sb = (sy + sh).min(win_h);
+                    assert!(sx >= 0.0 && sy >= 0.0 && sr <= win_w && sb <= win_h);
+                    assert!(sw >= 32.0 && sh >= 32.0);
+                    let (cx, cy) = tour_card_position(sx, sy, sr, sb, win_w, win_h, 372.0, 208.0);
+                    assert!(cx >= 16.0 && cx + 372.0 <= win_w - 15.0);
+                    assert!(cy >= 16.0 && cy + 208.0 <= win_h - 15.0);
+                }
+            }
+        }
     }
 }
 
