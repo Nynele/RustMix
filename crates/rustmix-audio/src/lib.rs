@@ -29,14 +29,42 @@ pub struct AudioDevice {
     pub is_default: bool,
 }
 
-/// Minimum peak level (`0.0..=1.0`) for an active audio session to count as
-/// currently emitting sound.
-pub const ACTIVE_PEAK_THRESHOLD: f32 = 0.0001;
+/// Minimum peak level (`0.0..=1.0`) for an active audio session to refresh its
+/// activity hold timer.
+pub const ACTIVE_PEAK_THRESHOLD: f32 = 0.000_05;
+
+/// How long (in milliseconds) a previously emitting active session stays visible
+/// during brief pauses between peaks so apps do not flicker or disappear.
+pub const ACTIVE_HOLD_MS: u64 = 2_500;
 
 /// Returns `true` when a WASAPI session is actively playing/capturing audio
 /// with measurable output above [`ACTIVE_PEAK_THRESHOLD`].
 pub const fn is_session_emitting(is_active: bool, peak: f32) -> bool {
     is_active && peak.is_finite() && peak > ACTIVE_PEAK_THRESHOLD
+}
+
+/// Decides whether an audio session should be shown in the mixer.
+///
+/// Uses its state, optional peak meter reading (`None` when
+/// `IAudioMeterInformation` is unavailable), and last emitting timestamp.
+pub fn should_show_session(
+    is_active: bool,
+    peak: Option<f32>,
+    last_emitting: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if !is_active {
+        return false;
+    }
+    match peak {
+        Some(p) if p.is_finite() && p > ACTIVE_PEAK_THRESHOLD => true,
+        Some(_) => last_emitting.is_some_and(|t| {
+            now.saturating_duration_since(t) <= std::time::Duration::from_millis(ACTIVE_HOLD_MS)
+        }),
+        // If the endpoint does not expose IAudioMeterInformation, fall back to
+        // WASAPI's AudioSessionStateActive instead of hiding valid playing apps.
+        None => true,
+    }
 }
 
 /// Snapshot of an active per-app audio session.
@@ -414,6 +442,32 @@ mod tests {
             "Speakers (Realtek High Definition Audio)"
         ));
         assert!(!is_virtual_device_name("Headphones (USB Audio Device)"));
+    }
+
+    #[test]
+    fn activity_hold_keeps_sessions_visible_between_peaks() {
+        let start = std::time::Instant::now();
+        assert!(should_show_session(true, Some(0.05), None, start));
+        // Within 2.5s hold: stays visible even when instantaneous peak dips to 0.
+        let within_hold = start + std::time::Duration::from_millis(1_500);
+        assert!(should_show_session(
+            true,
+            Some(0.0),
+            Some(start),
+            within_hold
+        ));
+        // After hold expires: hidden when silent.
+        let after_hold = start + std::time::Duration::from_millis(ACTIVE_HOLD_MS + 100);
+        assert!(!should_show_session(
+            true,
+            Some(0.0),
+            Some(start),
+            after_hold
+        ));
+        // Missing meter falls back to active state.
+        assert!(should_show_session(true, None, None, after_hold));
+        // Inactive session is always hidden.
+        assert!(!should_show_session(false, Some(0.5), Some(start), start));
     }
 
     #[test]
