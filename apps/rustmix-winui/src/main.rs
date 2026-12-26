@@ -6587,9 +6587,10 @@ impl Component for RustMixWinUi {
             };
 
         let logo_toggle = Border::new()
-            .height(48.0)
+            .height(40.0)
+            .width(if self.pane_open { 184.0 } else { 36.0 })
             .corner_radius(6.0)
-            .padding(6.0)
+            .padding(windows_reactor::Thickness::new(6.0, 0.0, 6.0, 0.0))
             .background(if self.hovered_logo {
                 if is_dark {
                     Color {
@@ -6614,24 +6615,24 @@ impl Component for RustMixWinUi {
                     b: 0,
                 }
             })
-            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .pointer_cursor(InputSystemCursorShape::Arrow)
             .on_pointer_entered(ctx.callback(|_: PointerEventInfo| Msg::HoverLogo(true)))
             .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Msg::HoverLogo(false)))
             .on_pointer_pressed(ctx.callback(|_: PointerEventInfo| Msg::ToggleSidebar))
             .content(
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
-                    .spacing(9.0)
+                    .spacing(10.0)
                     .horizontal_alignment(HorizontalAlignment::Left)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
-                        Rectangle::new().width(0.0).height(1.0),
                         draw_logo_mark(accent, 24.0),
                         Border::new()
                             .opacity(if self.pane_open { 1.0 } else { 0.0 })
-                            .opacity_transition(Duration::from_millis(160))
-                            .translation(if self.pane_open { 0.0 } else { -14.0 }, 0.0)
-                            .translation_transition(Duration::from_millis(210))
+                            .opacity_transition(Duration::from_millis(150))
+                            .translation(if self.pane_open { 0.0 } else { -12.0 }, 0.0)
+                            .translation_transition(Duration::from_millis(190))
                             .vertical_alignment(VerticalAlignment::Center)
                             .content(
                                 TextBlock::new()
@@ -6714,29 +6715,23 @@ impl Component for RustMixWinUi {
                                 .vertical_alignment(VerticalAlignment::Stretch)
                                 .children((
                                     Border::new()
-                                        .width(184.0)
+                                        .width(if self.pane_open { 184.0 } else { 36.0 })
                                         .height(38.0)
                                         .corner_radius(6.0)
                                         .background(hover_bg)
                                         .is_hit_test_visible(false)
-                                        .translation(
-                                            if self.pane_open { 0.0 } else { -148.0 },
-                                            hover_y,
-                                        )
-                                        .translation_transition(Duration::from_millis(190))
+                                        .translation(0.0, hover_y)
+                                        .translation_transition(Duration::from_millis(180))
                                         .opacity(if hover_idx.is_some() { 1.0 } else { 0.0 })
                                         .opacity_transition(Duration::from_millis(130)),
                                     Border::new()
-                                        .width(184.0)
+                                        .width(if self.pane_open { 184.0 } else { 36.0 })
                                         .height(38.0)
                                         .corner_radius(6.0)
                                         .background(nav_selected_bg)
                                         .is_hit_test_visible(false)
-                                        .translation(
-                                            if self.pane_open { 0.0 } else { -148.0 },
-                                            selected_y,
-                                        )
-                                        .translation_transition(Duration::from_millis(220))
+                                        .translation(0.0, selected_y)
+                                        .translation_transition(Duration::from_millis(210))
                                         .opacity(if selected_idx.is_some() { 1.0 } else { 0.0 })
                                         .opacity_transition(Duration::from_millis(150)),
                                 ));
