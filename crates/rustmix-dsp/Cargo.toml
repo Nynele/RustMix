@@ -1,0 +1,13 @@
+[package]
+name = "rustmix-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "DSP building blocks for RustMix: gain, EQ, and mixing graph (no Windows COM)."
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true
