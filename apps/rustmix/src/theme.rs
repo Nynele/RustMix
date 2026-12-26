@@ -149,6 +149,9 @@ pub struct UiConfig {
     /// Saved per-app channel assignments keyed by normalized app name.
     #[serde(default)]
     pub assignments: HashMap<String, ChannelId>,
+    /// Saved physical device IDs per channel.
+    #[serde(default)]
+    pub selected_devices: HashMap<ChannelId, String>,
     /// Per-channel EQ, Spatial, Mic, and preset state.
     #[serde(default)]
     pub pages: ChannelPagesState,
@@ -160,6 +163,7 @@ impl Default for UiConfig {
             accent_rgb: DEFAULT_ACCENT,
             theme_mode: ThemeMode::Dark,
             assignments: HashMap::new(),
+            selected_devices: HashMap::new(),
             pages: ChannelPagesState::default(),
         }
     }
@@ -373,6 +377,7 @@ mod tests {
             accent_rgb: [0, 120, 212],
             theme_mode: ThemeMode::Light,
             assignments,
+            selected_devices: HashMap::new(),
             pages: ChannelPagesState::default(),
         };
         let raw = serde_json::to_string(&cfg).expect("serialize");

@@ -1,9 +1,13 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod channel_pages;
 mod icons;
 mod theme;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use channel_pages::{AppPage, draw_channel_page, settings_card};
@@ -27,7 +31,22 @@ const SESSION_HOLD_SECS: f64 = 2.5;
 const SESSION_POLL_SECS: f64 = 0.35;
 const DEFAULT_PRESET: &str = "Flat";
 
+fn log_line(msg: &str) {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let dir = base.join("RustMix").join("logs");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("rustmix.log");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{msg}");
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    log_line("RustMix GUI starting");
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 760.0])
         .with_min_inner_size([980.0, 640.0])
@@ -132,6 +151,8 @@ impl RustMixApp {
             banner_message: None,
             last_error: None,
         };
+        app.selected_devices
+            .clone_from(&app.config.selected_devices);
         app.refresh_audio();
         app
     }
@@ -147,12 +168,11 @@ impl RustMixApp {
 
         match audio.list_devices() {
             Ok(devices) => {
-                let physical_default = devices
-                    .iter()
-                    .find(|d| d.is_default && !is_rustmix_virtual_device(&d.name))
-                    .or_else(|| devices.iter().find(|d| !is_rustmix_virtual_device(&d.name)))
-                    .or_else(|| devices.iter().find(|d| d.is_default));
+                // Prefer a real physical output device (e.g. headphones/speakers), never a
+                // RustMix virtual endpoint or a USB microphone's monitoring headset jack.
+                let physical_default = select_preferred_physical_output(&devices);
                 if let Some(dev) = physical_default {
+                    log_line(&format!("Selected default physical output: {}", dev.name));
                     for ch in &self.channels {
                         self.selected_devices
                             .entry(ch.id)
@@ -162,7 +182,9 @@ impl RustMixApp {
                 self.devices = devices;
             }
             Err(err) => {
-                self.last_error = Some(format!("Device scan failed: {err}"));
+                let msg = format!("Device scan failed: {err}");
+                log_line(&msg);
+                self.last_error = Some(msg);
             }
         }
 
@@ -863,7 +885,14 @@ impl RustMixApp {
         reassignments: Vec<(String, Vec<String>, ChannelId)>,
         dirty_channels: &mut Vec<ChannelId>,
     ) {
-        let mut config_dirty = false;
+        let mut config_dirty = if self.config.selected_devices == self.selected_devices {
+            false
+        } else {
+            self.config
+                .selected_devices
+                .clone_from(&self.selected_devices);
+            true
+        };
         for (app_key, session_ids, target_channel) in reassignments {
             for session_id in session_ids {
                 self.assignments.insert(session_id, target_channel);
@@ -1761,6 +1790,35 @@ fn is_rustmix_virtual_device(name: &str) -> bool {
     name.to_ascii_lowercase().starts_with("rustmix - ")
 }
 
+/// Returns `true` for USB microphone monitoring headset jacks (e.g. `"Headphones (Krom Kapsule Microphone)"`)
+/// so they are never auto-selected as the primary physical output device.
+fn is_likely_mic_monitor_jack(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("microphone") || lower.contains("kapsule")
+}
+
+/// Picks the best default physical playback endpoint:
+/// 1. Windows default if physical and not a mic monitoring jack.
+/// 2. Any physical endpoint that is not a mic monitoring jack.
+/// 3. Any physical endpoint.
+/// 4. Windows default as last resort.
+fn select_preferred_physical_output(devices: &[AudioDevice]) -> Option<&AudioDevice> {
+    devices
+        .iter()
+        .find(|d| {
+            d.is_default
+                && !is_rustmix_virtual_device(&d.name)
+                && !is_likely_mic_monitor_jack(&d.name)
+        })
+        .or_else(|| {
+            devices.iter().find(|d| {
+                !is_rustmix_virtual_device(&d.name) && !is_likely_mic_monitor_jack(&d.name)
+            })
+        })
+        .or_else(|| devices.iter().find(|d| !is_rustmix_virtual_device(&d.name)))
+        .or_else(|| devices.iter().find(|d| d.is_default))
+}
+
 fn is_hidden_session(session: &AudioSession) -> bool {
     if session.pid == std::process::id() {
         return true;
@@ -1890,6 +1948,24 @@ mod tests {
         assert_eq!(
             compact_device_name("Speakers (HyperX Cloud II)"),
             "HyperX Cloud II"
+        );
+    }
+
+    #[test]
+    fn prefers_real_headphones_over_mic_monitor_jack() {
+        let mk = |name: &str, is_default: bool| AudioDevice {
+            id: name.to_string(),
+            name: name.to_string(),
+            is_default,
+        };
+        let list = [
+            mk("RustMix - Game", true),
+            mk("Headphones (Krom Kapsule Microphone)", false),
+            mk("Nothing Headphone (a)", false),
+        ];
+        assert_eq!(
+            select_preferred_physical_output(&list).map(|d| d.name.as_str()),
+            Some("Nothing Headphone (a)")
         );
     }
 
