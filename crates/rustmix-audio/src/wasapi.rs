@@ -349,12 +349,34 @@ impl WasapiBackend {
         Ok(())
     }
 
+    fn active_managers(&self) -> Vec<IAudioSessionManager2> {
+        let mut managers = Vec::new();
+        if let Ok(collection) =
+            unsafe { self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+            && let Ok(count) = unsafe { collection.GetCount() }
+        {
+            for i in 0..count {
+                if let Ok(device) = unsafe { collection.Item(i) }
+                    && let Ok(manager) =
+                        unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
+                {
+                    managers.push(manager);
+                }
+            }
+        }
+        if managers.is_empty() {
+            self.managers.clone()
+        } else {
+            managers
+        }
+    }
+
     fn with_session<T>(
         &self,
         session_id: &str,
         f: impl FnOnce(&IAudioSessionControl2, &ISimpleAudioVolume) -> Result<T, AudioError>,
     ) -> Result<T, AudioError> {
-        for manager in &self.managers {
+        for manager in self.active_managers() {
             let Ok(enumerator) = (unsafe { manager.GetSessionEnumerator() }) else {
                 continue;
             };

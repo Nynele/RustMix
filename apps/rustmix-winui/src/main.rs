@@ -173,7 +173,7 @@ impl WinUiConfig {
 
 const SESSION_HOLD_SECS: u64 = 3;
 const TICK_MS: u64 = 80;
-const SESSION_POLL_EVERY_TICKS: u64 = 5;
+const SESSION_POLL_EVERY_TICKS: u64 = 25;
 
 #[derive(Clone, Debug)]
 struct DragState {
@@ -1677,7 +1677,9 @@ impl Component for RustMixWinUi {
                     self.mic_waveform = dsp.snapshot_waveform();
                     self.mic_meters = dsp.snapshot_mic_meters();
                 }
-                if self.tick_count.is_multiple_of(SESSION_POLL_EVERY_TICKS) {
+                if self.tick_count.is_multiple_of(SESSION_POLL_EVERY_TICKS)
+                    && self.drag.is_none()
+                {
                     self.refresh_sessions_only();
                 }
                 context.spawn_background(|token| {
