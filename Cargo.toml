@@ -5,6 +5,7 @@ members = [
   "crates/rustmix-audio",
   "crates/rustmix-dsp",
   "apps/rustmix",
+  "apps/rustmix-winui",
 ]
 
 [workspace.package]
