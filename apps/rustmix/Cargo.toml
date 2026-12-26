@@ -10,6 +10,7 @@ description = "RustMix desktop app - per-app audio mixer for Windows."
 rustmix-core.workspace = true
 rustmix-audio.workspace = true
 rustmix-dsp.workspace = true
+rustmix-virtual.workspace = true
 eframe.workspace = true
 egui.workspace = true
 image.workspace = true

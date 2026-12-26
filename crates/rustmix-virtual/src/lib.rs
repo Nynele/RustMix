@@ -6,14 +6,19 @@
 //! (BSD-2-Clause), Windows binds its built-in inbox `usbaudio.sys` driver automatically—
 //! requiring **no custom kernel driver, no test signing, and no EV certificate**.
 
+pub mod host;
+pub mod mixer;
 pub mod protocol;
 pub mod ring;
 pub mod server;
 pub mod uac1;
 pub mod usbip_cli;
+pub mod wasapi_bridge;
 
 use std::fmt;
 
+pub use host::{HostConfig, VirtualAudioHost};
+pub use mixer::{BridgeControls, BridgeControlsState, BridgeStats, ChannelDspHook, MicDspHook};
 pub use ring::{
     BYTES_PER_FRAME, BYTES_PER_MS, CHANNELS, DEFAULT_SAMPLE_RATE, PcmBufferStats, PcmRingBuffer,
 };
