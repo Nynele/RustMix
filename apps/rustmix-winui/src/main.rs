@@ -6536,9 +6536,7 @@ impl Component for RustMixWinUi {
                     } else {
                         0.0
                     })
-                    .opacity_transition(Duration::from_millis(160))
-                    .translation(if self.pane_open { 0.0 } else { -14.0 }, 0.0)
-                    .translation_transition(Duration::from_millis(210))
+                    .opacity_transition(Duration::from_millis(90))
                     .vertical_alignment(VerticalAlignment::Center)
                     .content(
                         TextBlock::new()
@@ -6630,9 +6628,7 @@ impl Component for RustMixWinUi {
                         draw_logo_mark(accent, 24.0),
                         Border::new()
                             .opacity(if self.pane_open { 1.0 } else { 0.0 })
-                            .opacity_transition(Duration::from_millis(150))
-                            .translation(if self.pane_open { 0.0 } else { -12.0 }, 0.0)
-                            .translation_transition(Duration::from_millis(190))
+                            .opacity_transition(Duration::from_millis(90))
                             .vertical_alignment(VerticalAlignment::Center)
                             .content(
                                 TextBlock::new()
@@ -6645,8 +6641,13 @@ impl Component for RustMixWinUi {
             );
 
         let sidebar_bg_slide = Border::new()
-            .width(200.0)
-            .background(nav_bg)
+            .width(if self.pane_open { 200.0 } else { 52.0 })
+            .background(Color {
+                a: 255,
+                r: nav_bg.r,
+                g: nav_bg.g,
+                b: nav_bg.b,
+            })
             .corner_radius(CornerRadius {
                 top_left: 0.0,
                 top_right: 12.0,
@@ -6655,9 +6656,7 @@ impl Component for RustMixWinUi {
             })
             .is_hit_test_visible(false)
             .horizontal_alignment(HorizontalAlignment::Left)
-            .vertical_alignment(VerticalAlignment::Stretch)
-            .translation(if self.pane_open { 0.0 } else { -148.0 }, 0.0)
-            .translation_transition(Duration::from_millis(220));
+            .vertical_alignment(VerticalAlignment::Stretch);
 
         let sidebar_fg = Border::new()
             .width(if self.pane_open { 200.0 } else { 52.0 })
