@@ -401,9 +401,29 @@ impl AudioBackend for WasapiBackend {
     }
 
     fn list_sessions(&self) -> Result<Vec<AudioSession>, AudioError> {
+        let mut managers = Vec::new();
+        if let Ok(collection) =
+            unsafe { self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+            && let Ok(count) = unsafe { collection.GetCount() }
+        {
+            for i in 0..count {
+                if let Ok(device) = unsafe { collection.Item(i) }
+                    && let Ok(manager) =
+                        unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
+                {
+                    managers.push(manager);
+                }
+            }
+        }
+        let managers_iter: &[IAudioSessionManager2] = if managers.is_empty() {
+            &self.managers
+        } else {
+            &managers
+        };
+
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for manager in &self.managers {
+        for manager in managers_iter {
             let enumerator: IAudioSessionEnumerator =
                 match unsafe { manager.GetSessionEnumerator() } {
                     Ok(e) => e,
