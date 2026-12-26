@@ -330,8 +330,8 @@ fn handle_iso_urb(
     if pkt_count > 0 {
         let now = Instant::now();
         let min_base = now.checked_sub(Duration::from_millis(50)).unwrap_or(now);
-        let target = next_deadline.map_or(now, |d| d).max(min_base)
-            + Duration::from_millis(pkt_count as u64);
+        let target =
+            next_deadline.unwrap_or(now).max(min_base) + Duration::from_millis(pkt_count as u64);
         if target > now {
             thread::sleep(target - now);
         }
