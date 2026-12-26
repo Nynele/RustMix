@@ -8,6 +8,21 @@ use std::process::Command;
 
 use crate::VirtualAudioError;
 
+/// Windows process creation flag that suppresses spawning a console window
+/// for CLI helpers (`usbip.exe`) invoked by the GUI process.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn new_usbip_command(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Default installation path of `usbip-win2`'s CLI on Windows.
 pub fn default_usbip_exe() -> Option<PathBuf> {
     let program_files = std::env::var_os("ProgramFiles")?;
@@ -28,7 +43,7 @@ pub fn is_usbip_installed() -> bool {
 ///
 /// Runs: `usbip.exe --tcp-port <port> attach --remote 127.0.0.1 --bus-id <busid> --terse --once --receive-mode low-latency`
 pub fn attach_local(exe: &Path, port: u16, busid: &str) -> Result<String, VirtualAudioError> {
-    let output = Command::new(exe)
+    let output = new_usbip_command(exe)
         .arg("--tcp-port")
         .arg(port.to_string())
         .arg("attach")
@@ -60,7 +75,7 @@ pub fn attach_local(exe: &Path, port: u16, busid: &str) -> Result<String, Virtua
 ///
 /// Never passes `--all` so other apps sharing `usbip-win2` are unaffected.
 pub fn detach_port(exe: &Path, usbip_port: u32) -> Result<(), VirtualAudioError> {
-    let output = Command::new(exe)
+    let output = new_usbip_command(exe)
         .arg("detach")
         .arg("--port")
         .arg(usbip_port.to_string())
@@ -82,7 +97,7 @@ pub fn detach_port(exe: &Path, usbip_port: u32) -> Result<(), VirtualAudioError>
 
 /// Query currently attached virtual USB/IP ports (`usbip.exe port`).
 pub fn list_ports(exe: &Path) -> Result<String, VirtualAudioError> {
-    let output = Command::new(exe)
+    let output = new_usbip_command(exe)
         .arg("port")
         .output()
         .map_err(|e| VirtualAudioError::Cli(format!("failed to launch usbip.exe: {e}")))?;
