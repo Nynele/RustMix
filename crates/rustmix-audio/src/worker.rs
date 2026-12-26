@@ -15,7 +15,7 @@ use rustmix_core::ChannelId;
 
 use crate::{
     AudioBackend, AudioCaptureStream, AudioDevice, AudioError, AudioRenderStream, AudioSession,
-    AudioSnapshot, DefaultEndpointStatus, SessionEvent, WasapiBackend,
+    AudioSnapshot, DefaultEndpointStatus, SessionEvent, SessionPeak, WasapiBackend,
 };
 
 enum WorkerCommand {
@@ -34,6 +34,7 @@ enum WorkerCommand {
     ListDevices(Sender<Result<Vec<AudioDevice>, AudioError>>),
     ListCaptureDevices(Sender<Result<Vec<AudioDevice>, AudioError>>),
     ListSessions(Sender<Result<Vec<AudioSession>, AudioError>>),
+    ListSessionPeaks(Sender<Result<Vec<SessionPeak>, AudioError>>),
     SetSessionVolume {
         session_id: String,
         volume: f32,
@@ -116,6 +117,9 @@ impl WasapiThread {
                         WorkerCommand::ListSessions(reply) => {
                             let _ = reply.send(backend.list_sessions());
                         }
+                        WorkerCommand::ListSessionPeaks(reply) => {
+                            let _ = reply.send(list_session_peaks(&backend));
+                        }
                         WorkerCommand::SetSessionVolume {
                             session_id,
                             volume,
@@ -167,6 +171,16 @@ impl WasapiThread {
     pub fn snapshot(&self) -> Result<AudioSnapshot, AudioError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(WorkerCommand::Snapshot(reply_tx))?;
+        reply_rx.recv().map_err(|_| worker_stopped())?
+    }
+
+    /// Reads live instantaneous peak levels (`0.0..=1.0`) for all active non-system
+    /// render sessions across all active endpoints (including virtual `RustMix - *`
+    /// devices). Pair with [`crate::map_session_peaks_to_channels`] so channel meters
+    /// follow app drag-and-drop assignments instantaneously.
+    pub fn list_session_peaks(&self) -> Result<Vec<SessionPeak>, AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::ListSessionPeaks(reply_tx))?;
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 
@@ -353,6 +367,16 @@ const fn set_default_endpoint(
     _backend: &WasapiBackend,
     _device_id: &str,
 ) -> Result<(), AudioError> {
+    Err(AudioError::Unimplemented)
+}
+
+#[cfg(windows)]
+fn list_session_peaks(backend: &WasapiBackend) -> Result<Vec<SessionPeak>, AudioError> {
+    backend.list_session_peaks()
+}
+
+#[cfg(not(windows))]
+const fn list_session_peaks(_backend: &WasapiBackend) -> Result<Vec<SessionPeak>, AudioError> {
     Err(AudioError::Unimplemented)
 }
 

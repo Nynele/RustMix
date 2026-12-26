@@ -67,6 +67,51 @@ pub fn should_show_session(
     }
 }
 
+/// Live peak meter reading for an active WASAPI audio session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionPeak {
+    pub session_id: String,
+    pub pid: u32,
+    /// Normalized lowercase app key matching [`clean_display_name`].
+    pub app_key: String,
+    /// Clamped instantaneous peak level (`0.0..=1.0`).
+    pub peak: f32,
+}
+
+/// Maps live per-session peaks directly to the four render mixer channels
+/// (`[Game, Chat, Media, Aux]`) based strictly on each app's current assignment.
+///
+/// Using session peaks indexed by assignment guarantees the visual meter follows
+/// drag-and-drop immediately (e.g. `Media -> Aux` lights `Aux` and clears
+/// `Media` on the very next frame) without relying on fragile `ring_origin`
+/// heuristics or being blocked by silent apps assigned to the same channel.
+pub fn map_session_peaks_to_channels<S: std::hash::BuildHasher>(
+    peaks: &[SessionPeak],
+    assignments: &std::collections::HashMap<String, ChannelId, S>,
+) -> [f32; 4] {
+    let mut out = [0.0_f32; 4];
+    for entry in peaks {
+        if !entry.peak.is_finite() || entry.peak <= 0.0 {
+            continue;
+        }
+        let Some(&channel) = assignments.get(&entry.app_key) else {
+            continue;
+        };
+        let slot = match channel {
+            ChannelId::Game => 0,
+            ChannelId::Chat => 1,
+            ChannelId::Media => 2,
+            ChannelId::Aux => 3,
+            ChannelId::Master | ChannelId::Mic => continue,
+        };
+        let clamped = entry.peak.clamp(0.0, 1.0);
+        if clamped > out[slot] {
+            out[slot] = clamped;
+        }
+    }
+    out
+}
+
 /// Snapshot of an active per-app audio session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioSession {
@@ -628,6 +673,68 @@ mod tests {
         assert_eq!(grouped[0].session_ids, vec!["s1", "s2"]);
         assert!((grouped[0].volume - 0.8).abs() < f32::EPSILON);
         assert!(!grouped[0].muted);
+    }
+
+    #[test]
+    fn map_session_peaks_follows_assignment_immediately_across_all_channels() {
+        use std::collections::HashMap;
+
+        let peaks = vec![
+            SessionPeak {
+                session_id: "s-spotify".to_owned(),
+                pid: 25220,
+                app_key: "spotify".to_owned(),
+                peak: 0.72,
+            },
+            SessionPeak {
+                session_id: "s-sharex".to_owned(),
+                pid: 19224,
+                app_key: "sharex".to_owned(),
+                peak: 0.0,
+            },
+            SessionPeak {
+                session_id: "s-bad".to_owned(),
+                pid: 999,
+                app_key: "glitch".to_owned(),
+                peak: f32::NAN,
+            },
+        ];
+
+        let assert_close = |actual: [f32; 4], expected: [f32; 4]| {
+            for (a, e) in actual.iter().zip(expected.iter()) {
+                assert!(
+                    (a - e).abs() < 1e-6,
+                    "expected {expected:?}, got {actual:?}"
+                );
+            }
+        };
+
+        // Start in Media.
+        let mut assignments = HashMap::from([
+            ("spotify".to_owned(), ChannelId::Media),
+            ("sharex".to_owned(), ChannelId::Aux),
+            ("glitch".to_owned(), ChannelId::Game),
+        ]);
+        let ch = map_session_peaks_to_channels(&peaks, &assignments);
+        assert_close(ch, [0.0, 0.0, 0.72, 0.0]);
+
+        // Move Spotify Media -> Aux (ShareX is already assigned to Aux and silent).
+        assignments.insert("spotify".to_owned(), ChannelId::Aux);
+        let ch = map_session_peaks_to_channels(&peaks, &assignments);
+        assert_close(ch, [0.0, 0.0, 0.0, 0.72]);
+
+        // Move Spotify Aux -> Chat -> Game -> Media.
+        for (target, expected) in [
+            (ChannelId::Chat, [0.0, 0.72, 0.0, 0.0]),
+            (ChannelId::Game, [0.72, 0.0, 0.0, 0.0]),
+            (ChannelId::Media, [0.0, 0.0, 0.72, 0.0]),
+        ] {
+            assignments.insert("spotify".to_owned(), target);
+            assert_close(
+                map_session_peaks_to_channels(&peaks, &assignments),
+                expected,
+            );
+        }
     }
 
     #[test]

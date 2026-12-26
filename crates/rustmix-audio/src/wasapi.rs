@@ -39,8 +39,9 @@ use crate::policy_config::{
 };
 use crate::{
     ACTIVE_HOLD_MS, ACTIVE_PEAK_THRESHOLD, AudioBackend, AudioDevice, AudioError, AudioSession,
-    DefaultEndpointStatus, SessionEvent, VIRTUAL_GAME_DEVICE_NAME, VIRTUAL_MIC_DEVICE_NAME,
-    channel_endpoint_name, clean_display_name, is_system_session, should_show_session,
+    DefaultEndpointStatus, SessionEvent, SessionPeak, VIRTUAL_GAME_DEVICE_NAME,
+    VIRTUAL_MIC_DEVICE_NAME, channel_endpoint_name, clean_display_name, is_system_session,
+    should_show_session,
 };
 
 /// Maximum queued live session events before dropping excess notifications.
@@ -324,6 +325,41 @@ impl WasapiBackend {
         Ok(true)
     }
 
+    /// Reads live instantaneous peak levels (`0.0..=1.0`) for all active non-system
+    /// render sessions across all active endpoints (including virtual `RustMix - *`
+    /// devices). Callers can pass the result to [`crate::map_session_peaks_to_channels`]
+    /// so channel meters follow drag-and-drop assignments instantaneously.
+    pub fn list_session_peaks(&self) -> Result<Vec<SessionPeak>, AudioError> {
+        let active_managers = enumerate_render_managers(&self.enumerator);
+        let managers: &[IAudioSessionManager2] = if active_managers.is_empty() {
+            &self.managers
+        } else {
+            &active_managers
+        };
+
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for manager in managers {
+            let Ok(enumerator) = (unsafe { manager.GetSessionEnumerator() }) else {
+                continue;
+            };
+            let Ok(count) = (unsafe { enumerator.GetCount() }) else {
+                continue;
+            };
+            for i in 0..count {
+                let Ok(control) = (unsafe { enumerator.GetSession(i) }) else {
+                    continue;
+                };
+                if let Some(sp) = read_session_peak(&control)
+                    && seen.insert(sp.session_id.clone())
+                {
+                    out.push(sp);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Scans active sessions across all active render endpoints and registers
     /// deduplicated per-session callbacks for any session not yet tracked. Call
     /// this outside COM callbacks (e.g. after draining [`SessionEvent::Created`]).
@@ -516,6 +552,36 @@ impl AudioBackend for WasapiBackend {
         }
         out
     }
+}
+
+fn read_session_peak(control: &IAudioSessionControl) -> Option<SessionPeak> {
+    let control2: IAudioSessionControl2 = control.cast().ok()?;
+    let state = unsafe { control2.GetState() }.ok()?;
+    if state != AudioSessionStateActive {
+        return None;
+    }
+    let session_id = pwstr_to_string_and_free(unsafe { control2.GetSessionIdentifier() }.ok()?);
+    if session_id.is_empty() {
+        return None;
+    }
+    let pid = unsafe { control2.GetProcessId() }.ok()?;
+    let display = pwstr_to_string_lossy(unsafe { control.GetDisplayName() });
+    let (app_path, display_name) = resolve_identity(pid, &display);
+    if is_system_session(pid, &app_path, &display_name) {
+        return None;
+    }
+    let peak = control
+        .cast::<IAudioMeterInformation>()
+        .ok()
+        .and_then(|meter| unsafe { meter.GetPeakValue() }.ok())
+        .filter(|p| p.is_finite())
+        .map_or(0.0, |p| p.clamp(0.0, 1.0));
+    Some(SessionPeak {
+        session_id,
+        pid,
+        app_key: clean_display_name(&display_name).to_ascii_lowercase(),
+        peak,
+    })
 }
 
 fn read_session(
