@@ -165,6 +165,9 @@ impl RustMixApp {
         match audio.list_sessions() {
             Ok(sessions) => {
                 for session in &sessions {
+                    if is_system_process(session) {
+                        continue;
+                    }
                     if !self.assignments.contains_key(&session.id) {
                         let ch = classify_session(session);
                         self.assignments.insert(session.id.clone(), ch);
@@ -511,7 +514,7 @@ impl RustMixApp {
         self.banner_message = match self.default_status {
             DefaultDeviceStatus::DefaultsCorrect => None,
             DefaultDeviceStatus::DevicesNotInstalled => Some(format!(
-                "Could not find {TARGET_PLAYBACK_DEVICE} / {TARGET_CAPTURE_DEVICE} in Windows sound devices."
+                "{TARGET_PLAYBACK_DEVICE} / {TARGET_CAPTURE_DEVICE} are not attached yet. Start the RustMix virtual device host (rustmix-virtual) and click Refresh."
             )),
             DefaultDeviceStatus::DevicesNotDefault => Some(
                 "Unable to switch Windows defaults automatically (policy-config endpoint setter is not yet implemented in rustmix-audio)."
@@ -1205,9 +1208,22 @@ fn draw_app_group_row(
 ) -> Option<ChannelId> {
     let mut target_channel = None;
     ui.horizontal(|ui| {
+        // Rounded initial badge (replaces plain square until Win32 .exe icon extraction lands in rustmix-audio).
         let chip_color = session_chip_color(&group.key);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 2.0, chip_color);
+        let (badge_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        ui.painter().rect_filled(badge_rect, 4.0, chip_color);
+        let initial = group
+            .label
+            .chars()
+            .next()
+            .map_or_else(|| "?".to_string(), |c| c.to_uppercase().to_string());
+        ui.painter().text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial,
+            egui::FontId::proportional(10.0),
+            Palette::BG,
+        );
 
         let label_text = if group.session_ids.len() > 1 {
             format!("{} ×{}", group.label, group.session_ids.len())
@@ -1237,18 +1253,46 @@ fn draw_app_group_row(
             if group.muted { " (muted)" } else { "" }
         ));
 
-        // Uniform downward chevron menu button (never flips upward).
+        // Vector-drawn downward triangle button (never renders as a missing-glyph box).
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.menu_button(
-                egui::RichText::new("▾").size(11.0).color(Palette::TEXT_DIM),
+            let popup_id = ui.make_persistent_id(("reassign_menu", current_channel, &group.key));
+            let (btn_rect, btn_resp) =
+                ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+            if btn_resp.hovered() {
+                ui.painter().rect_filled(btn_rect, 3.0, Palette::PANEL_ALT);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let c = btn_rect.center();
+            let arrow_color = if btn_resp.hovered() {
+                Palette::TEXT
+            } else {
+                Palette::TEXT_DIM
+            };
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x - 4.0, c.y - 2.0),
+                    egui::pos2(c.x + 4.0, c.y - 2.0),
+                    egui::pos2(c.x, c.y + 3.0),
+                ],
+                arrow_color,
+                egui::Stroke::NONE,
+            ));
+            if btn_resp.clicked() {
+                ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+            }
+            egui::popup::popup_below_widget(
+                ui,
+                popup_id,
+                &btn_resp,
+                egui::PopupCloseBehavior::CloseOnClick,
                 |ui| {
+                    ui.set_min_width(96.0);
                     for target in all_channels {
                         if target.id == current_channel || target.kind != ChannelKind::Playback {
                             continue;
                         }
                         if ui.button(&target.label).clicked() {
                             target_channel = Some(target.id);
-                            ui.close_menu();
                         }
                     }
                 },
@@ -1258,7 +1302,24 @@ fn draw_app_group_row(
     target_channel
 }
 
-/// Cleans raw Windows resource strings such as `@%SystemRoot%\System32\AudioSrv.Dll,-202`.
+/// Returns `true` for internal Windows audio/shell processes that should not clutter the mixer.
+fn is_system_process(session: &AudioSession) -> bool {
+    let name = session.display_name.to_lowercase();
+    let path = session.app_path.to_lowercase();
+    [
+        "audiodg.exe",
+        "svchost.exe",
+        "conhost.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "dwm.exe",
+    ]
+    .iter()
+    .any(|proc_name| name == *proc_name || path.ends_with(proc_name))
+}
+
+/// Cleans raw Windows resource strings and strips `.exe` extensions for readable app labels.
 fn friendly_session_name(session: &AudioSession) -> String {
     let raw = session.display_name.trim();
     let lower = raw.to_lowercase();
@@ -1272,30 +1333,59 @@ fn friendly_session_name(session: &AudioSession) -> String {
         return "System Sounds".to_string();
     }
 
-    if !raw.is_empty() && !raw.starts_with('@') {
-        return raw.to_string();
-    }
-
-    if !session.app_path.trim().is_empty()
+    let base = if !raw.is_empty() && !raw.starts_with('@') {
+        raw.to_string()
+    } else if !session.app_path.trim().is_empty()
         && let Some(file_name) = Path::new(&session.app_path).file_name()
     {
-        return file_name.to_string_lossy().into_owned();
-    }
+        file_name.to_string_lossy().into_owned()
+    } else {
+        return format!("PID {}", session.pid);
+    };
 
-    format!("PID {}", session.pid)
+    clean_exe_label(&base)
 }
 
-/// Strips redundant vendor prefixes when rendering inside narrow mixer columns.
+/// Turns e.g. `Discord.exe` → `Discord`, `Flow.Launcher.exe` → `Flow Launcher`.
+fn clean_exe_label(raw: &str) -> String {
+    let stripped = raw
+        .strip_suffix(".exe")
+        .or_else(|| raw.strip_suffix(".EXE"))
+        .unwrap_or(raw);
+    stripped.replace('.', " ")
+}
+
+/// Produces a concise device label for narrow columns; full name stays in hover tooltip & menu.
 fn compact_device_name(name: &str) -> &str {
-    name.strip_prefix("SteelSeries Sonar - ")
-        .or_else(|| name.strip_prefix("Speakers ("))
-        .map_or(name, |s| s.strip_suffix(')').unwrap_or(s))
+    let trimmed = name
+        .strip_prefix("SteelSeries Sonar - ")
+        .unwrap_or(name)
+        .trim();
+
+    if let Some((prefix, rest)) = trimmed.split_once(" (") {
+        let p = prefix.trim();
+        let inside = rest.trim_end_matches(')').trim();
+        if matches!(
+            p.to_lowercase().as_str(),
+            "speakers" | "headphones" | "headset" | "microphone"
+        ) && !inside.is_empty()
+        {
+            return inside;
+        }
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    trimmed
 }
 
-/// Groups multiple WASAPI sessions belonging to the same app (e.g. `Discord.exe ×3`).
+/// Groups multiple WASAPI sessions belonging to the same app (e.g. `Discord ×2`), skipping system processes.
 fn group_sessions(sessions: &[&AudioSession]) -> Vec<AppGroup> {
     let mut map: BTreeMap<String, AppGroup> = BTreeMap::new();
     for session in sessions {
+        if is_system_process(session) {
+            continue;
+        }
         let label = friendly_session_name(session);
         let key = label.to_lowercase();
         let entry = map.entry(key.clone()).or_insert_with(|| AppGroup {
@@ -1354,8 +1444,8 @@ fn draw_muted_speaker_icon(
     // Diagonal slash across speaker
     painter.line_segment(
         [
-            egui::pos2(center.x - half * 0.85, center.y - half * 0.85),
-            egui::pos2(center.x + half * 0.85, center.y + half * 0.85),
+            egui::pos2(half.mul_add(-0.85, center.x), half.mul_add(-0.85, center.y)),
+            egui::pos2(half.mul_add(0.85, center.x), half.mul_add(0.85, center.y)),
         ],
         egui::Stroke::new(2.0_f32, color),
     );
@@ -1428,15 +1518,29 @@ mod tests {
     }
 
     #[test]
-    fn group_sessions_merges_duplicates() {
+    fn group_sessions_merges_duplicates_and_filters_system() {
         let s1 = mk_session("a", "Discord.exe", 10);
         let s2 = mk_session("b", "Discord.exe", 11);
-        let s3 = mk_session("c", "Spotify.exe", 12);
-        let refs = [&s1, &s2, &s3];
+        let s3 = mk_session("c", "audiodg.exe", 12);
+        let s4 = mk_session("d", "Flow.Launcher.exe", 13);
+        let refs = [&s1, &s2, &s3, &s4];
         let groups = group_sessions(&refs);
         assert_eq!(groups.len(), 2);
-        let discord = groups.iter().find(|g| g.label == "Discord.exe").unwrap();
+        let discord = groups.iter().find(|g| g.label == "Discord").unwrap();
         assert_eq!(discord.session_ids.len(), 2);
+        assert!(groups.iter().any(|g| g.label == "Flow Launcher"));
+    }
+
+    #[test]
+    fn compact_device_name_strips_adapter_parenthetical() {
+        assert_eq!(
+            compact_device_name("Gaming (SteelSeries Sonar Virtual Audio Device)"),
+            "Gaming"
+        );
+        assert_eq!(
+            compact_device_name("Speakers (HyperX Cloud II)"),
+            "HyperX Cloud II"
+        );
     }
 
     #[test]
