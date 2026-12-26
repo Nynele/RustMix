@@ -6531,14 +6531,14 @@ impl Component for RustMixWinUi {
                     .opacity(if selected || hovered { 1.0 } else { 0.85 })
                     .vertical_alignment(VerticalAlignment::Center);
                 let label_node = Border::new()
-                    .opacity(if show_labels {
+                    .opacity(if self.pane_open {
                         if selected || hovered { 1.0 } else { 0.84 }
                     } else {
                         0.0
                     })
                     .opacity_transition(Duration::from_millis(160))
-                    .translation(if show_labels { 0.0 } else { -12.0 }, 0.0)
-                    .translation_transition(Duration::from_millis(190))
+                    .translation(if self.pane_open { 0.0 } else { -14.0 }, 0.0)
+                    .translation_transition(Duration::from_millis(210))
                     .vertical_alignment(VerticalAlignment::Center)
                     .content(
                         TextBlock::new()
@@ -6547,19 +6547,10 @@ impl Component for RustMixWinUi {
                             .foreground(nav_fg)
                             .vertical_alignment(VerticalAlignment::Center),
                     );
-                let row_children: Vec<View> = if show_labels {
-                    vec![icon.into(), label_node.into()]
-                } else {
-                    vec![icon.into()]
-                };
                 Border::new()
                     .height(38.0)
                     .corner_radius(6.0)
-                    .padding(if show_labels {
-                        windows_reactor::Thickness::new(10.0, 0.0, 10.0, 0.0)
-                    } else {
-                        windows_reactor::Thickness::new(6.0, 0.0, 6.0, 0.0)
-                    })
+                    .padding(windows_reactor::Thickness::new(10.0, 0.0, 10.0, 0.0))
                     .background(
                         if matches!(tag, "tutorial" | "settings" | "update") && selected {
                             nav_selected_bg
@@ -6588,13 +6579,9 @@ impl Component for RustMixWinUi {
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
                             .spacing(11.0)
-                            .horizontal_alignment(if show_labels {
-                                HorizontalAlignment::Left
-                            } else {
-                                HorizontalAlignment::Center
-                            })
+                            .horizontal_alignment(HorizontalAlignment::Left)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .children(row_children),
+                            .children((icon, label_node)),
                     )
                     .into()
             };
@@ -6631,45 +6618,52 @@ impl Component for RustMixWinUi {
             .on_pointer_entered(ctx.callback(|_: PointerEventInfo| Msg::HoverLogo(true)))
             .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Msg::HoverLogo(false)))
             .on_pointer_pressed(ctx.callback(|_: PointerEventInfo| Msg::ToggleSidebar))
-            .content(if show_labels {
-                View::from(
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(9.0)
-                        .horizontal_alignment(HorizontalAlignment::Left)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .children((
-                            Rectangle::new().width(0.0).height(1.0),
-                            draw_logo_mark(accent, 24.0),
-                            TextBlock::new()
-                                .text("RustMix")
-                                .font_size(15.0)
-                                .foreground(nav_fg)
-                                .vertical_alignment(VerticalAlignment::Center),
-                        )),
-                )
-            } else {
-                View::from(
-                    StackPanel::new()
-                        .horizontal_alignment(HorizontalAlignment::Center)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .children((draw_logo_mark(accent, 24.0),)),
-                )
-            });
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(9.0)
+                    .horizontal_alignment(HorizontalAlignment::Left)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        Rectangle::new().width(0.0).height(1.0),
+                        draw_logo_mark(accent, 24.0),
+                        Border::new()
+                            .opacity(if self.pane_open { 1.0 } else { 0.0 })
+                            .opacity_transition(Duration::from_millis(160))
+                            .translation(if self.pane_open { 0.0 } else { -14.0 }, 0.0)
+                            .translation_transition(Duration::from_millis(210))
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .content(
+                                TextBlock::new()
+                                    .text("RustMix")
+                                    .font_size(15.0)
+                                    .foreground(nav_fg)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                            ),
+                    )),
+            );
 
-        let sidebar = Border::new()
-            .width(pane_w)
+        let sidebar_bg_slide = Border::new()
+            .width(200.0)
             .background(nav_bg)
-            .pointer_cursor(InputSystemCursorShape::Arrow)
             .corner_radius(CornerRadius {
                 top_left: 0.0,
                 top_right: 12.0,
                 bottom_right: 0.0,
                 bottom_left: 0.0,
             })
-            .padding(windows_reactor::Thickness::new(8.0, 8.0, 8.0, 8.0))
+            .is_hit_test_visible(false)
+            .horizontal_alignment(HorizontalAlignment::Left)
             .vertical_alignment(VerticalAlignment::Stretch)
-            .grid_column(0)
+            .translation(if self.pane_open { 0.0 } else { -148.0 }, 0.0)
+            .translation_transition(Duration::from_millis(220));
+
+        let sidebar_fg = Border::new()
+            .width(if self.pane_open { 200.0 } else { 52.0 })
+            .pointer_cursor(InputSystemCursorShape::Arrow)
+            .padding(windows_reactor::Thickness::new(8.0, 8.0, 8.0, 8.0))
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .vertical_alignment(VerticalAlignment::Stretch)
             .content(
                 Grid::new()
                     .rows([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
@@ -6720,23 +6714,29 @@ impl Component for RustMixWinUi {
                                 .vertical_alignment(VerticalAlignment::Stretch)
                                 .children((
                                     Border::new()
-                                        .width(slide_w)
+                                        .width(184.0)
                                         .height(38.0)
                                         .corner_radius(6.0)
                                         .background(hover_bg)
                                         .is_hit_test_visible(false)
-                                        .translation(0.0, hover_y)
-                                        .translation_transition(Duration::from_millis(170))
+                                        .translation(
+                                            if self.pane_open { 0.0 } else { -148.0 },
+                                            hover_y,
+                                        )
+                                        .translation_transition(Duration::from_millis(190))
                                         .opacity(if hover_idx.is_some() { 1.0 } else { 0.0 })
                                         .opacity_transition(Duration::from_millis(130)),
                                     Border::new()
-                                        .width(slide_w)
+                                        .width(184.0)
                                         .height(38.0)
                                         .corner_radius(6.0)
                                         .background(nav_selected_bg)
                                         .is_hit_test_visible(false)
-                                        .translation(0.0, selected_y)
-                                        .translation_transition(Duration::from_millis(210))
+                                        .translation(
+                                            if self.pane_open { 0.0 } else { -148.0 },
+                                            selected_y,
+                                        )
+                                        .translation_transition(Duration::from_millis(220))
                                         .opacity(if selected_idx.is_some() { 1.0 } else { 0.0 })
                                         .opacity_transition(Duration::from_millis(150)),
                                 ));
@@ -6902,17 +6902,23 @@ impl Component for RustMixWinUi {
             );
 
         let shell = Grid::new()
-            .columns([GridLength::Auto, GridLength::Star(1.0)])
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
             .children((
-                sidebar,
                 Border::new()
+                    .margin(windows_reactor::Thickness::new(
+                        if self.pane_open { 200.0 } else { 52.0 },
+                        0.0,
+                        0.0,
+                        0.0,
+                    ))
                     .opacity(self.page_opacity)
+                    .opacity_transition(Duration::from_millis(160))
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .vertical_alignment(VerticalAlignment::Stretch)
-                    .grid_column(1)
                     .content(main_view),
+                sidebar_bg_slide,
+                sidebar_fg,
             ));
 
         let backdrop = match self.config.backdrop {
