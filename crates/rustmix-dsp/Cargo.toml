@@ -7,9 +7,10 @@ repository.workspace = true
 description = "DSP building blocks for RustMix: gain, EQ, and mixing graph (no Windows COM)."
 
 [dependencies]
+rustmix-core.workspace = true
+thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 
 [lints]
 workspace = true

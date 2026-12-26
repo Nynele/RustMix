@@ -2,7 +2,7 @@
 
 use rustmix_audio::{AudioBackend, StubAudioBackend};
 use rustmix_core::Channel;
-use tracing::info;
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 fn main() {
@@ -12,11 +12,20 @@ fn main() {
 
     let channels = Channel::defaults();
     let backend = StubAudioBackend;
-    let devices = backend.list_devices().unwrap_or_default();
-
-    info!(
-        channel_count = channels.len(),
-        device_count = devices.len(),
-        "RustMix scaffold initialized"
-    );
+    match backend.list_devices() {
+        Ok(devices) => {
+            info!(
+                channel_count = channels.len(),
+                device_count = devices.len(),
+                "RustMix scaffold initialized"
+            );
+        }
+        Err(err) => {
+            error!(
+                channel_count = channels.len(),
+                error = %err,
+                "Failed to enumerate audio devices"
+            );
+        }
+    }
 }

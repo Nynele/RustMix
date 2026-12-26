@@ -1,4 +1,16 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_clamped_balance<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = f32::deserialize(deserializer)?;
+    Ok(if raw.is_finite() {
+        raw.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    })
+}
 
 /// Balance control between the Game and Chat channels.
 ///
@@ -8,6 +20,7 @@ use serde::{Deserialize, Serialize};
 /// - `1.0`: full Chat, Game muted (0.0)
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ChatMix {
+    #[serde(deserialize_with = "deserialize_clamped_balance")]
     balance: f32,
 }
 
@@ -20,7 +33,11 @@ impl Default for ChatMix {
 impl ChatMix {
     pub const fn new(balance: f32) -> Self {
         Self {
-            balance: balance.clamp(-1.0, 1.0),
+            balance: if balance.is_finite() {
+                balance.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
         }
     }
 
@@ -33,6 +50,16 @@ impl ChatMix {
         let game = (1.0 - self.balance.max(0.0)).clamp(0.0, 1.0);
         let chat = (1.0 + self.balance.min(0.0)).clamp(0.0, 1.0);
         (game, chat)
+    }
+
+    /// Returns the `ChatMix` attenuation factor for a given channel (`1.0` for non-Game/Chat).
+    pub fn factor_for(self, channel: crate::ChannelId) -> f32 {
+        let (game, chat) = self.gains();
+        match channel {
+            crate::ChannelId::Game => game,
+            crate::ChannelId::Chat => chat,
+            _ => 1.0,
+        }
     }
 }
 
@@ -64,6 +91,12 @@ mod tests {
     #[test]
     fn balance_is_clamped() {
         let mix = ChatMix::new(3.0);
+        assert!((mix.balance() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn deserialize_clamps_out_of_range_balance() {
+        let mix: ChatMix = serde_json::from_str(r#"{"balance":5.0}"#).expect("deserialize");
         assert!((mix.balance() - 1.0).abs() < f32::EPSILON);
     }
 }

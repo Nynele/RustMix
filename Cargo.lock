@@ -125,6 +125,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -140,6 +141,7 @@ dependencies = [
 name = "rustmix-dsp"
 version = "0.1.0"
 dependencies = [
+ "rustmix-core",
  "serde",
  "serde_json",
  "thiserror",
