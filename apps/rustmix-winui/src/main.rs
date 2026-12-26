@@ -39,6 +39,7 @@
     clippy::while_float
 )]
 
+mod device_manager;
 mod updater;
 #[path = "../../rustmix/src/virtual_bridge.rs"]
 mod virtual_bridge;
@@ -244,6 +245,8 @@ struct WinUiConfig {
     language: AppLanguage,
     #[serde(default)]
     show_debug_status: bool,
+    #[serde(default)]
+    device_manager: device_manager::DeviceManagerState,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +323,7 @@ impl Default for WinUiConfig {
             check_updates_on_startup: true,
             language: AppLanguage::System,
             show_debug_status: false,
+            device_manager: device_manager::DeviceManagerState::default(),
         }
     }
 }
@@ -547,6 +551,22 @@ enum Msg {
     HoverUpdate(bool),
     HoverUpdateDismiss(bool),
     ToggleDebugStatus(bool),
+    ToggleAutoSwitchFallback(bool),
+    ToggleOnlyConnectedDevices(bool),
+    SelectDmChannel(ChannelId),
+    ExcludeDevice(String),
+    RestoreDevice(String),
+    MoveDevicePriority {
+        channel: ChannelId,
+        name: String,
+        delta: isize,
+    },
+    StartDeviceDrag(String),
+    DropDevicePriority {
+        channel: ChannelId,
+        target_index: usize,
+    },
+    EndDeviceDrag,
     ToggleDropdown(DropdownId),
     CloseDropdown,
     HoverDropdownItem(Option<usize>),
@@ -622,7 +642,9 @@ struct RustMixWinUi {
     page_opacity: f64,
     tour_step: Option<usize>,
     show_color_wheel: bool,
-    settings_open: [bool; 4],
+    settings_open: [bool; 5],
+    dm_channel: ChannelId,
+    dm_drag_device: Option<String>,
     hovered_nav: Option<&'static str>,
     nav_hover_y: f64,
     nav_hover_target_y: f64,
@@ -786,6 +808,49 @@ impl RustMixWinUi {
                 }
             }
             self.devices = devices;
+            let live_playback_names: Vec<String> =
+                self.devices.iter().map(|d| d.name.clone()).collect();
+            let live_capture_names: Vec<String> = self
+                .capture_devices
+                .iter()
+                .map(|d| d.name.clone())
+                .collect();
+            self.config
+                .device_manager
+                .sync_connected_devices(&live_playback_names, &live_capture_names);
+            // Auto-switch fallback: when enabled, ensure Master/playback target is the
+            // highest-priority connected, non-excluded physical device if current is missing/excluded.
+            if self.config.device_manager.auto_switch_fallback
+                && let Some(best) = self
+                    .config
+                    .device_manager
+                    .resolve_best_device(ChannelId::Master, &live_playback_names)
+                && let Some(best_dev) = self.devices.iter().find(|d| d.name == best)
+            {
+                let cur_id = self
+                    .config
+                    .selected_devices
+                    .get(&ChannelId::Master)
+                    .cloned();
+                let cur_valid = cur_id.as_deref().is_some_and(|id| {
+                    self.devices
+                        .iter()
+                        .any(|d| d.id == id && !self.config.device_manager.is_excluded(&d.name))
+                });
+                if !cur_valid && let Some(dsp) = self.dsp.as_ref() {
+                    dsp.set_physical_output(best_dev.id.clone(), best_dev.name.clone());
+                    self.config
+                        .selected_devices
+                        .insert(ChannelId::Master, best_dev.id.clone());
+                    if let Some(pos) = self.devices.iter().position(|d| d.id == best_dev.id) {
+                        self.selected_device_idx.insert(ChannelId::Master, pos);
+                    }
+                    log_line(&format!(
+                        "[device-manager] auto-switched playback fallback to \"{}\"",
+                        best_dev.name
+                    ));
+                }
+            }
         }
 
         if let Ok(all_capture) = audio.list_capture_devices() {
@@ -835,6 +900,47 @@ impl RustMixWinUi {
                 }
             }
             self.capture_devices = capture;
+            let live_playback_names: Vec<String> =
+                self.devices.iter().map(|d| d.name.clone()).collect();
+            let live_capture_names: Vec<String> = self
+                .capture_devices
+                .iter()
+                .map(|d| d.name.clone())
+                .collect();
+            self.config
+                .device_manager
+                .sync_connected_devices(&live_playback_names, &live_capture_names);
+            if self.config.device_manager.auto_switch_fallback
+                && let Some(best) = self
+                    .config
+                    .device_manager
+                    .resolve_best_device(ChannelId::Mic, &live_capture_names)
+                && let Some(best_dev) = self.capture_devices.iter().find(|d| d.name == best)
+            {
+                let cur_id = self.config.selected_devices.get(&ChannelId::Mic).cloned();
+                let cur_valid = cur_id.as_deref().is_some_and(|id| {
+                    self.capture_devices
+                        .iter()
+                        .any(|d| d.id == id && !self.config.device_manager.is_excluded(&d.name))
+                });
+                if !cur_valid && let Some(dsp) = self.dsp.as_ref() {
+                    dsp.set_physical_mic(best_dev.id.clone(), best_dev.name.clone());
+                    self.config
+                        .selected_devices
+                        .insert(ChannelId::Mic, best_dev.id.clone());
+                    if let Some(pos) = self
+                        .capture_devices
+                        .iter()
+                        .position(|d| d.id == best_dev.id)
+                    {
+                        self.selected_device_idx.insert(ChannelId::Mic, pos);
+                    }
+                    log_line(&format!(
+                        "[device-manager] auto-switched mic fallback to \"{}\"",
+                        best_dev.name
+                    ));
+                }
+            }
         }
 
         if let Ok(status) = audio.check_rustmix_defaults() {
@@ -4548,6 +4654,383 @@ impl RustMixWinUi {
         .into()
     }
 
+    fn build_device_manager_body(&self, ctx: &ViewContext<Self>) -> View {
+        let lang = self.config.language;
+        let is_dark = self.config.effective_theme() != ThemeMode::Light;
+        let accent = self.accent_color();
+        let text_fg = if is_dark {
+            Color {
+                a: 255,
+                r: 242,
+                g: 244,
+                b: 248,
+            }
+        } else {
+            Color {
+                a: 255,
+                r: 22,
+                g: 24,
+                b: 30,
+            }
+        };
+        let row_bg = if is_dark {
+            Color {
+                a: 24,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
+        } else {
+            Color {
+                a: 14,
+                r: 0,
+                g: 0,
+                b: 0,
+            }
+        };
+        let subtle_border = self.card_border();
+
+        let tabs: [(ChannelId, &str); 6] = [
+            (ChannelId::Master, "Master"),
+            (ChannelId::Game, lang.tr("Game", "Juego")),
+            (ChannelId::Chat, "Chat"),
+            (ChannelId::Media, lang.tr("Media", "Multimedia")),
+            (ChannelId::Aux, "Aux"),
+            (ChannelId::Mic, lang.tr("Mic", "Micrófono")),
+        ];
+        let tab_views: Vec<View> = tabs
+            .into_iter()
+            .map(|(ch_id, label)| {
+                let active = self.dm_channel == ch_id;
+                Border::new()
+                    .corner_radius(6.0)
+                    .padding(windows_reactor::Thickness::new(10.0, 5.0, 10.0, 5.0))
+                    .background(if active {
+                        Color {
+                            a: if is_dark { 46 } else { 32 },
+                            r: accent.r,
+                            g: accent.g,
+                            b: accent.b,
+                        }
+                    } else {
+                        Color {
+                            a: 0,
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                        }
+                    })
+                    .border_brush(if active { accent } else { subtle_border })
+                    .border_thickness(1.0)
+                    .pointer_cursor(InputSystemCursorShape::Arrow)
+                    .on_pointer_pressed(
+                        ctx.callback(move |_: PointerEventInfo| Msg::SelectDmChannel(ch_id)),
+                    )
+                    .content(
+                        TextBlock::new()
+                            .text(label)
+                            .font_size(12.0)
+                            .foreground(if active { accent } else { text_fg })
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )
+                    .into()
+            })
+            .collect();
+
+        let dm = &self.config.device_manager;
+        let entries = dm.priority_entries_for(self.dm_channel);
+        let total = entries.len();
+        let active_ch = self.dm_channel;
+        let mut connected_seen = 0usize;
+
+        let mut priority_rows: Vec<View> = Vec::with_capacity(entries.len().max(1));
+        if entries.is_empty() {
+            priority_rows.push(
+                TextBlock::new()
+                    .text(lang.tr(
+                        "No devices recorded for this channel yet.",
+                        "Aún no hay dispositivos registrados para este canal.",
+                    ))
+                    .font_size(12.0)
+                    .foreground(self.muted_text())
+                    .into(),
+            );
+        } else {
+            for (idx, entry) in entries.into_iter().enumerate() {
+                let is_dragging = self
+                    .dm_drag_device
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&entry.name));
+                let role_badge = if entry.connected {
+                    connected_seen += 1;
+                    match connected_seen {
+                        1 => Some(lang.tr("Current", "Actual")),
+                        2 => Some(lang.tr("Next", "Siguiente")),
+                        _ => None,
+                    }
+                } else {
+                    Some(lang.tr("Disconnected", "Desconectado"))
+                };
+                let dot_color = if entry.connected {
+                    Color {
+                        a: 255,
+                        r: 59,
+                        g: 165,
+                        b: 92,
+                    }
+                } else {
+                    Color {
+                        a: 130,
+                        r: 140,
+                        g: 146,
+                        b: 158,
+                    }
+                };
+                let name_drag = entry.name.clone();
+                let name_up = entry.name.clone();
+                let name_down = entry.name.clone();
+                let name_excl = entry.name.clone();
+
+                let badge_view: View = if let Some(lbl) = role_badge {
+                    let is_curr = lbl == lang.tr("Current", "Actual");
+                    Border::new()
+                        .corner_radius(10.0)
+                        .padding(windows_reactor::Thickness::new(7.0, 2.0, 7.0, 2.0))
+                        .background(if is_curr {
+                            Color {
+                                a: if is_dark { 48 } else { 32 },
+                                r: accent.r,
+                                g: accent.g,
+                                b: accent.b,
+                            }
+                        } else {
+                            Color {
+                                a: 28,
+                                r: 255,
+                                g: 255,
+                                b: 255,
+                            }
+                        })
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .content(
+                            TextBlock::new()
+                                .text(lbl)
+                                .font_size(11.0)
+                                .foreground(if is_curr { accent } else { self.muted_text() }),
+                        )
+                        .into()
+                } else {
+                    Rectangle::new().width(0.0).height(0.0).into()
+                };
+
+                priority_rows.push(
+                    Border::new()
+                        .corner_radius(7.0)
+                        .padding(windows_reactor::Thickness::new(10.0, 7.0, 8.0, 7.0))
+                        .background(if is_dragging {
+                            Color {
+                                a: if is_dark { 52 } else { 34 },
+                                r: accent.r,
+                                g: accent.g,
+                                b: accent.b,
+                            }
+                        } else {
+                            row_bg
+                        })
+                        .border_brush(if is_dragging { accent } else { subtle_border })
+                        .border_thickness(1.0)
+                        .pointer_cursor(InputSystemCursorShape::Arrow)
+                        .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
+                            Msg::StartDeviceDrag(name_drag.clone())
+                        }))
+                        .on_pointer_released(ctx.callback(move |_: PointerEventInfo| {
+                            Msg::DropDevicePriority {
+                                channel: active_ch,
+                                target_index: idx,
+                            }
+                        }))
+                        .content(
+                            Grid::new()
+                                .columns([
+                                    GridLength::Auto,
+                                    GridLength::Auto,
+                                    GridLength::Auto,
+                                    GridLength::Star(1.0),
+                                    GridLength::Auto,
+                                    GridLength::Auto,
+                                ])
+                                .column_spacing(9.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .children((
+                                    FontIcon::new()
+                                        .glyph("\u{E700}")
+                                        .font_size(11.0)
+                                        .foreground(self.muted_text())
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(0),
+                                    TextBlock::new()
+                                        .text(format!("{}", idx + 1))
+                                        .font_size(11.5)
+                                        .foreground(self.muted_text())
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(1),
+                                    Ellipse::new()
+                                        .width(8.0)
+                                        .height(8.0)
+                                        .fill(dot_color)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(2),
+                                    TextBlock::new()
+                                        .text(entry.name)
+                                        .font_size(12.5)
+                                        .foreground(if entry.connected {
+                                            text_fg
+                                        } else {
+                                            self.muted_text()
+                                        })
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(3),
+                                    Border::new()
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .content(badge_view)
+                                        .grid_column(4),
+                                    StackPanel::new()
+                                        .orientation(Orientation::Horizontal)
+                                        .spacing(4.0)
+                                        .grid_column(5)
+                                        .children((
+                                            Button::new()
+                                                .content("↑")
+                                                .is_enabled(idx > 0)
+                                                .on_click(ctx.message(Msg::MoveDevicePriority {
+                                                    channel: active_ch,
+                                                    name: name_up,
+                                                    delta: -1,
+                                                })),
+                                            Button::new()
+                                                .content("↓")
+                                                .is_enabled(idx + 1 < total)
+                                                .on_click(ctx.message(Msg::MoveDevicePriority {
+                                                    channel: active_ch,
+                                                    name: name_down,
+                                                    delta: 1,
+                                                })),
+                                            Button::new()
+                                                .content(lang.tr("Exclude", "Excluir"))
+                                                .on_click(
+                                                    ctx.message(Msg::ExcludeDevice(name_excl)),
+                                                ),
+                                        )),
+                                )),
+                        )
+                        .into(),
+                );
+            }
+        }
+
+        let excluded_views: Vec<View> = if dm.excluded_devices.is_empty() {
+            vec![TextBlock::new()
+                .text(lang.tr(
+                    "No user-excluded devices. Virtual RustMix endpoints are always auto-excluded.",
+                    "Sin dispositivos excluidos manualmente. Los dispositivos virtuales RustMix siempre se excluyen.",
+                ))
+                .font_size(12.0)
+                .foreground(self.muted_text())
+                .text_wrapping(TextWrapping::Wrap)
+                .into()]
+        } else {
+            dm.excluded_devices
+                .iter()
+                .map(|name| {
+                    let restore_name = name.clone();
+                    Border::new()
+                        .corner_radius(7.0)
+                        .padding(windows_reactor::Thickness::new(10.0, 6.0, 8.0, 6.0))
+                        .background(row_bg)
+                        .border_brush(subtle_border)
+                        .border_thickness(1.0)
+                        .content(
+                            Grid::new()
+                                .columns([GridLength::Star(1.0), GridLength::Auto])
+                                .column_spacing(8.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .children((
+                                    TextBlock::new()
+                                        .text(name.clone())
+                                        .font_size(12.5)
+                                        .foreground(self.muted_text())
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(0),
+                                    Button::new()
+                                        .content(lang.tr("Restore", "Restaurar"))
+                                        .on_click(ctx.message(Msg::RestoreDevice(restore_name)))
+                                        .grid_column(1),
+                                )),
+                        )
+                        .into()
+                })
+                .collect()
+        };
+
+        Border::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .on_pointer_released(ctx.callback(|_: PointerEventInfo| Msg::EndDeviceDrag))
+            .content(
+                StackPanel::new()
+                    .spacing(12.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .children((
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .children(tab_views),
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0)])
+                    .column_spacing(24.0)
+                    .children((
+                        self.build_accent_toggle(
+                            Some(lang.tr("Auto-switch fallback", "Cambio automático de respaldo")),
+                            dm.auto_switch_fallback,
+                            true,
+                            lang.tr("On", "Sí"),
+                            lang.tr("Off", "No"),
+                            Msg::ToggleAutoSwitchFallback(!dm.auto_switch_fallback),
+                            ctx,
+                        )
+                        .grid_column(0),
+                        self.build_accent_toggle(
+                            Some(lang.tr("Only connected devices", "Solo conectados")),
+                            dm.only_connected_devices,
+                            true,
+                            lang.tr("On", "Sí"),
+                            lang.tr("Off", "No"),
+                            Msg::ToggleOnlyConnectedDevices(!dm.only_connected_devices),
+                            ctx,
+                        )
+                        .grid_column(1),
+                    )),
+                TextBlock::new()
+                    .text(lang.tr(
+                        "Priority order (drag a row or use ↑/↓ to reorder; top connected device wins)",
+                        "Orden de prioridad (arrastra una fila o usa ↑/↓ para reordenar; el primero conectado gana)",
+                    ))
+                    .font_size(11.5)
+                    .foreground(self.muted_text()),
+                StackPanel::new().spacing(6.0).children(priority_rows),
+                Rectangle::new()
+                    .height(1.0)
+                    .fill(subtle_border)
+                    .horizontal_alignment(HorizontalAlignment::Stretch),
+                TextBlock::new()
+                    .text(lang.tr("Excluded devices", "Dispositivos excluidos"))
+                    .font_size(13.5)
+                    .foreground(text_fg),
+                StackPanel::new().spacing(6.0).children(excluded_views),
+            )),
+            )
+            .into()
+    }
+
     #[allow(clippy::too_many_lines)]
     fn build_settings_page(&self, ctx: &ViewContext<Self>) -> View {
         let lang = self.config.language;
@@ -4981,6 +5464,17 @@ impl RustMixWinUi {
                                     updates_body,
                                     ctx,
                                 ),
+                                self.collapsible_settings_section(
+                                    4,
+                                    "\u{E7F4}",
+                                    lang.tr("Device Manager", "Gestor de dispositivos"),
+                                    lang.tr(
+                                        "Per-channel priority, disconnected history, fallback & exclusions",
+                                        "Prioridad por canal, historial desconectado, respaldo y exclusiones",
+                                    ),
+                                    self.build_device_manager_body(ctx),
+                                    ctx,
+                                ),
                             )),
                     ),
             )
@@ -5252,7 +5746,9 @@ impl Component for RustMixWinUi {
             page_opacity: 1.0,
             tour_step: None,
             show_color_wheel: false,
-            settings_open: [true, true, false, false],
+            settings_open: [true, true, false, false, true],
+            dm_channel: ChannelId::Master,
+            dm_drag_device: None,
             hovered_nav: None,
             nav_hover_y: 0.0,
             nav_hover_target_y: 0.0,
@@ -6087,6 +6583,58 @@ impl Component for RustMixWinUi {
             Msg::ToggleDebugStatus(on) => {
                 self.config.show_debug_status = on;
                 save_config = true;
+            }
+            Msg::ToggleAutoSwitchFallback(on) => {
+                self.config.device_manager.auto_switch_fallback = on;
+                if on {
+                    self.refresh_audio();
+                }
+                save_config = true;
+            }
+            Msg::ToggleOnlyConnectedDevices(on) => {
+                self.config.device_manager.only_connected_devices = on;
+                save_config = true;
+            }
+            Msg::SelectDmChannel(ch) => {
+                self.dm_channel = ch;
+                self.dm_drag_device = None;
+            }
+            Msg::ExcludeDevice(name) => {
+                self.config.device_manager.exclude_device(&name);
+                self.refresh_audio();
+                save_config = true;
+            }
+            Msg::RestoreDevice(name) => {
+                self.config.device_manager.restore_device(&name);
+                self.refresh_audio();
+                save_config = true;
+            }
+            Msg::MoveDevicePriority {
+                channel,
+                name,
+                delta,
+            } => {
+                self.config
+                    .device_manager
+                    .nudge_priority(channel, &name, delta);
+                save_config = true;
+            }
+            Msg::StartDeviceDrag(name) => {
+                self.dm_drag_device = Some(name);
+            }
+            Msg::DropDevicePriority {
+                channel,
+                target_index,
+            } => {
+                if let Some(name) = self.dm_drag_device.take() {
+                    self.config
+                        .device_manager
+                        .move_priority(channel, &name, target_index);
+                    save_config = true;
+                }
+            }
+            Msg::EndDeviceDrag => {
+                self.dm_drag_device = None;
             }
             Msg::ToggleDropdown(id) => {
                 if self.open_dropdown.is_some_and(|(cur, ..)| cur == id) {
