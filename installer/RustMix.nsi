@@ -62,7 +62,7 @@ VIAddVersionKey /LANG=1033 "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${APP_NAME} Setup"
 VIAddVersionKey /LANG=1033 "FileVersion" "${APP_VERSION}.0"
 VIAddVersionKey /LANG=1033 "ProductVersion" "${APP_VERSION}"
-VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (c) 2026 Héctor De Galdo Muñoz (PolyForm Noncommercial 1.0.0)"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (c) 2026 Nynele (PolyForm Noncommercial 1.0.0)"
 
 ; ---------------------------------------------------------------------------
 ; Modern UI 2 Configuration

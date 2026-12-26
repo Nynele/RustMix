@@ -138,7 +138,7 @@ For security vulnerabilities, see [SECURITY.md](SECURITY.md).
 
 ### RustMix
 Licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**.
-Required Notice: `Copyright (c) 2026 Héctor De Galdo Muñoz`
+Required Notice: `Copyright (c) 2026 Nynele`
 
 ### usbip-win2 (BSD 2-Clause License)
 For Phase 2 virtual audio devices, RustMix integrates with and optionally bundles the **unmodified**, Microsoft-signed [`usbip-win2`](https://github.com/vadimgrn/usbip-win2) installer (`USBip-0.9.8.1-x64.exe`, SHA-256 `38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a`):
