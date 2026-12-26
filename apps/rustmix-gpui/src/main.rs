@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::TaskExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Hsla, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _,
@@ -69,8 +70,9 @@ use crate::theme::{
 };
 use crate::widgets::{card, eq_curve_graph, lucide_icon, pill_button, spatial_ring, toggle_switch};
 use crate::win_platform::{
-    AppIconCache, TrayEvent, TrayHandle, acquire_single_instance, read_system_accent_rgb,
-    read_system_dark_mode, set_autostart_enabled, set_main_window_icon, spawn_tray,
+    AppIconCache, TrayEvent, TrayHandle, acquire_single_instance, apply_dwm_backdrop,
+    read_system_accent_rgb, read_system_dark_mode, set_autostart_enabled, set_main_window_icon,
+    spawn_tray,
 };
 use rustmix_virtual::VirtualAudioHost;
 
@@ -334,7 +336,10 @@ struct MainView {
     fader_drag: Option<ChannelId>,
     flyout_window: Option<gpui_kit::AnyWindowHandle>,
     active_slider_id: Option<&'static str>,
-    last_material: Option<MaterialKind>,
+    last_material: Option<(bool, MaterialKind)>,
+    nav_collapsed: bool,
+    fader_bounds: std::rc::Rc<std::cell::RefCell<[Bounds<Pixels>; 6]>>,
+    eq_bounds: std::rc::Rc<std::cell::RefCell<Bounds<Pixels>>>,
 }
 
 impl gpui_kit::gpui::Focusable for MainView {
@@ -469,6 +474,9 @@ impl MainView {
             flyout_window: None,
             active_slider_id: None,
             last_material: None,
+            nav_collapsed: false,
+            fader_bounds: std::rc::Rc::new(std::cell::RefCell::new([Bounds::default(); 6])),
+            eq_bounds: std::rc::Rc::new(std::cell::RefCell::new(Bounds::default())),
         }
     }
 
@@ -548,8 +556,10 @@ impl MainView {
             (Page::Settings, "Settings", "icons/settings.svg"),
         ];
 
+        let collapsed = self.nav_collapsed;
+        let nav_w = if collapsed { 58.0 } else { NAV_WIDTH };
         let mut nav = div()
-            .w(px(NAV_WIDTH))
+            .w(px(nav_w))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -557,25 +567,44 @@ impl MainView {
             .bg(palette.nav_bg)
             .border_r_1()
             .border_color(palette.border_subtle)
-            .p(px(14.0))
-            .gap(px(6.0))
+            .p(px(if collapsed { 8.0 } else { 12.0 }))
+            .gap(px(5.0))
             .child(
                 div()
+                    .id("nav-toggle")
+                    .w_full()
+                    .px(px(if collapsed { 0.0 } else { 10.0 }))
+                    .py(px(8.0))
+                    .rounded(px(CONTROL_RADIUS))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.0))
-                    .px(px(8.0))
-                    .py(px(10.0))
-                    .mb(px(8.0))
-                    .child(logo_mark(24.0, palette))
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child("RustMix"),
-                    ),
+                    .justify_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.control_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.nav_collapsed = !this.nav_collapsed;
+                        cx.notify();
+                    }))
+                    .child(lucide_icon(
+                        if collapsed {
+                            "icons/chevron-right.svg"
+                        } else {
+                            "icons/chevron-left.svg"
+                        },
+                        16.0,
+                        palette.text_secondary,
+                    ))
+                    .when(!collapsed, |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child("Collapse"),
+                        )
+                    }),
             );
 
         for (i, (target, label, icon_path)) in items.iter().enumerate() {
@@ -588,12 +617,13 @@ impl MainView {
                 div()
                     .id(("nav-item", i))
                     .w_full()
-                    .px(px(12.0))
+                    .px(px(if collapsed { 0.0 } else { 10.0 }))
                     .py(px(9.0))
                     .rounded(px(CONTROL_RADIUS))
                     .flex()
                     .flex_row()
                     .items_center()
+                    .justify_center()
                     .gap(px(10.0))
                     .cursor_pointer()
                     .bg(if active {
@@ -630,21 +660,24 @@ impl MainView {
                             palette.text_secondary
                         },
                     ))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(if active {
-                                gpui_kit::FontWeight::SEMIBOLD
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                palette.text_primary
-                            } else {
-                                palette.text_secondary
-                            })
-                            .child(*label),
-                    ),
+                    .when(!collapsed, |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .font_weight(if active {
+                                    gpui_kit::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .text_color(if active {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .child(*label),
+                        )
+                    }),
             );
         }
 
@@ -716,7 +749,7 @@ impl MainView {
         let banner = self.render_defaults_banner(palette, cx);
         let state_read = self.shared.read(cx);
         let playback_devs = physical_devices(&state_read.live.devices);
-        let capture_devs = state_read.live.capture_devices.clone();
+        let capture_devs = physical_devices(&state_read.live.capture_devices);
         let grouped_apps = state_read.live.grouped_apps.clone();
         let meters = state_read.meters;
         let vols: [f32; 6] = ALL_CHANNELS.map(|id| state_read.config.volume(id));
@@ -725,7 +758,13 @@ impl MainView {
             ALL_CHANNELS.map(|id| state_read.config.selected_devices.get(&id).cloned());
         let active_drag = self.drag_app.clone();
 
-        let mut columns_row = div().flex_1().w_full().flex().flex_row().gap(px(12.0));
+        let mut columns_row = div()
+            .flex_1()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .gap(px(8.0));
 
         for (idx, ch) in ALL_CHANNELS.iter().enumerate() {
             let ch_id = *ch;
@@ -893,6 +932,9 @@ impl MainView {
             let mut col = card(palette)
                 .id(("mixer-col", idx))
                 .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .p(px(12.0))
                 .h_full()
                 .flex()
                 .flex_col()
@@ -1094,91 +1136,115 @@ impl MainView {
                         )
                         .child(
                             // Vertical fader column (0..100% normal + 100..150% grey extension zone)
-                            div()
-                                .id(("fader-track", idx))
-                                .relative()
-                                .w(px(32.0))
-                                .h(px(fader_h))
-                                .flex()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        this.fader_drag = Some(ch_id);
-                                        let _ = ev;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .relative()
-                                        .w(px(8.0))
-                                        .h(px(fader_h))
-                                        .rounded(px(4.0))
-                                        .bg(palette.meter_track)
-                                        .overflow_hidden()
-                                        // 100..150% grey extension zone
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .w_full()
-                                                .h(px(boost_zone_h))
-                                                .bg(palette.boost_zone),
-                                        )
-                                        // 0..100% accent fill
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .bottom_0()
-                                                .w_full()
-                                                .h(px(fill_normal_h))
-                                                .bg(if muted {
-                                                    with_alpha(palette.text_muted, 0.45)
-                                                } else {
-                                                    palette.accent
-                                                }),
-                                        )
-                                        // 100..150% boost fill
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .bottom(px(tick_100_bottom))
-                                                .w_full()
-                                                .h(px(fill_boost_h))
-                                                .bg(if muted {
-                                                    with_alpha(palette.text_muted, 0.35)
-                                                } else {
-                                                    with_alpha(palette.accent, 0.72)
-                                                }),
-                                        ),
-                                )
-                                // 100% tick mark
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(tick_100_bottom))
-                                        .w(px(22.0))
-                                        .h(px(1.5))
-                                        .bg(palette.text_secondary),
-                                )
-                                // Fader thumb knob
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(knob_bottom))
-                                        .w(px(26.0))
-                                        .h(px(14.0))
-                                        .rounded(px(7.0))
-                                        .bg(palette.card_bg_alt)
-                                        .border_2()
-                                        .border_color(if muted {
-                                            palette.text_muted
-                                        } else {
-                                            palette.accent
+                            {
+                                let fb_store = self.fader_bounds.clone();
+                                let fb_down = self.fader_bounds.clone();
+                                div()
+                                    .id(("fader-track", idx))
+                                    .relative()
+                                    .w(px(32.0))
+                                    .h(px(fader_h))
+                                    .flex()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            this.fader_drag = Some(ch_id);
+                                            let b = fb_down.borrow()[idx];
+                                            let h = f32::from(b.size.height);
+                                            if h > 1.0 {
+                                                let rel = (f32::from(b.origin.y) + h
+                                                    - f32::from(ev.position.y))
+                                                    / h;
+                                                let next = rel.clamp(0.0, 1.0) * MAX_VOLUME;
+                                                this.shared.update(cx, |s, _| {
+                                                    s.set_channel_volume(ch_id, next);
+                                                });
+                                            }
+                                            cx.notify();
                                         }),
-                                ),
+                                    )
+                                    .child(
+                                        gpui_kit::canvas(
+                                            move |bounds, _, _| {
+                                                fb_store.borrow_mut()[idx] = bounds;
+                                            },
+                                            |_, (), _, _| {},
+                                        )
+                                        .absolute()
+                                        .size_full(),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(8.0))
+                                            .h(px(fader_h))
+                                            .rounded(px(4.0))
+                                            .bg(palette.meter_track)
+                                            .overflow_hidden()
+                                            // 100..150% grey extension zone
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .w_full()
+                                                    .h(px(boost_zone_h))
+                                                    .bg(palette.boost_zone),
+                                            )
+                                            // 0..100% accent fill
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom_0()
+                                                    .w_full()
+                                                    .h(px(fill_normal_h))
+                                                    .bg(if muted {
+                                                        with_alpha(palette.text_muted, 0.45)
+                                                    } else {
+                                                        palette.accent
+                                                    }),
+                                            )
+                                            // 100..150% boost fill
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(tick_100_bottom))
+                                                    .w_full()
+                                                    .h(px(fill_boost_h))
+                                                    .bg(if muted {
+                                                        with_alpha(palette.text_muted, 0.35)
+                                                    } else {
+                                                        with_alpha(palette.accent, 0.72)
+                                                    }),
+                                            ),
+                                    )
+                                    // 100% tick mark
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(tick_100_bottom))
+                                            .w(px(22.0))
+                                            .h(px(1.5))
+                                            .bg(palette.text_secondary),
+                                    )
+                                    // Fader thumb knob
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(knob_bottom))
+                                            .w(px(26.0))
+                                            .h(px(14.0))
+                                            .rounded(px(7.0))
+                                            .bg(palette.card_bg_alt)
+                                            .border_2()
+                                            .border_color(if muted {
+                                                palette.text_muted
+                                            } else {
+                                                palette.accent
+                                            }),
+                                    )
+                            },
                         ),
                 )
                 .child(
@@ -1366,6 +1432,7 @@ impl MainView {
 
         let mut band_row = div().w_full().flex().flex_row().gap(px(10.0));
         for (bi, band) in cfg.bands.iter().enumerate() {
+            let _ = bi;
             let gain_txt = format_db(band.gain_db);
             let freq_txt = format_freq(band.freq_hz);
             let eq_on = cfg.eq_enabled;
@@ -1378,7 +1445,7 @@ impl MainView {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .child(
                         div()
                             .text_xs()
@@ -1399,53 +1466,10 @@ impl MainView {
                                 palette.text_muted
                             })
                             .child(gain_txt),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(4.0))
-                            .child(
-                                pill_button(("eq-dn", bi), "-", false, palette)
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !eq_on {
-                                            return;
-                                        }
-                                        this.shared.update(cx, |state, _| {
-                                            let p =
-                                                state.config.playback_pages.entry(ch).or_default();
-                                            p.bands[bi].gain_db = (p.bands[bi].gain_db - 1.0)
-                                                .clamp(EQ_MIN_DB, EQ_MAX_DB);
-                                            p.active_preset = "Custom".to_owned();
-                                            state.config.save();
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                pill_button(("eq-up", bi), "+", false, palette)
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !eq_on {
-                                            return;
-                                        }
-                                        this.shared.update(cx, |state, _| {
-                                            let p =
-                                                state.config.playback_pages.entry(ch).or_default();
-                                            p.bands[bi].gain_db = (p.bands[bi].gain_db + 1.0)
-                                                .clamp(EQ_MIN_DB, EQ_MAX_DB);
-                                            p.active_preset = "Custom".to_owned();
-                                            state.config.save();
-                                        });
-                                        cx.notify();
-                                    })),
-                            ),
                     ),
             );
         }
+        let _ = (EQ_MIN_DB, EQ_MAX_DB);
 
         let mut page = div()
             .id("channel-scroll")
@@ -1550,9 +1574,13 @@ impl MainView {
                                 ),
                         ),
                 )
-                .child(
+                .child({
+                    let eq_store = self.eq_bounds.clone();
+                    let eq_down = self.eq_bounds.clone();
+                    let bands_hit = bands_copy.clone();
                     div()
                         .id("eq-graph-hit")
+                        .relative()
                         .w_full()
                         .h(px(190.0))
                         .rounded(px(8.0))
@@ -1562,11 +1590,40 @@ impl MainView {
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _ev: &MouseDownEvent, _, cx| {
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                 if !cfg.eq_enabled {
                                     return;
                                 }
-                                this.eq_drag_band = Some(2);
+                                let b = *eq_down.borrow();
+                                let plot_x = f32::from(b.origin.x) + 12.0;
+                                let plot_y = f32::from(b.origin.y) + 12.0;
+                                let plot_w = (f32::from(b.size.width) - 24.0).max(1.0);
+                                let plot_h = (f32::from(b.size.height) - 30.0).max(1.0);
+                                let mx = f32::from(ev.position.x);
+                                let my = f32::from(ev.position.y);
+                                let mut best = 0_usize;
+                                let mut best_d = f32::MAX;
+                                for (i, band) in bands_hit.iter().enumerate() {
+                                    let bx = freq_to_norm(band.freq_hz).mul_add(plot_w, plot_x);
+                                    let by = db_to_norm_y(band.gain_db).mul_add(plot_h, plot_y);
+                                    let d = (mx - bx).hypot(my - by);
+                                    if d < best_d {
+                                        best_d = d;
+                                        best = i;
+                                    }
+                                }
+                                this.eq_drag_band = Some(best);
+                                let next_freq =
+                                    norm_to_freq(((mx - plot_x) / plot_w).clamp(0.0, 1.0));
+                                let next_db =
+                                    norm_y_to_db(((my - plot_y) / plot_h).clamp(0.0, 1.0));
+                                this.shared.update(cx, |state, _| {
+                                    let p = state.config.playback_pages.entry(ch).or_default();
+                                    p.bands[best].freq_hz = next_freq;
+                                    p.bands[best].gain_db = next_db;
+                                    "Custom".clone_into(&mut p.active_preset);
+                                    state.config.save();
+                                });
                                 cx.notify();
                             }),
                         )
@@ -1577,13 +1634,23 @@ impl MainView {
                                 cx.notify();
                             }),
                         )
+                        .child(
+                            gpui_kit::canvas(
+                                move |bounds, _, _| {
+                                    *eq_store.borrow_mut() = bounds;
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
                         .child(eq_curve_graph(
                             bands_copy,
                             cfg.eq_enabled,
                             self.eq_drag_band,
                             palette,
-                        )),
-                )
+                        ))
+                })
                 .child(band_row),
         );
 
@@ -2873,13 +2940,14 @@ impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.shared.read(cx).palette();
         let material = self.shared.read(cx).config.material;
-        if self.last_material != Some(material) {
-            self.last_material = Some(material);
+        if self.last_material != Some((palette.dark, material)) {
+            self.last_material = Some((palette.dark, material));
             let bg_appearance = match material {
                 MaterialKind::Mica | MaterialKind::Acrylic => WindowBackgroundAppearance::Blurred,
                 MaterialKind::Opaque => WindowBackgroundAppearance::Opaque,
             };
             window.set_background_appearance(bg_appearance);
+            apply_dwm_backdrop(palette.dark, material);
         }
 
         let content: gpui_kit::AnyElement = match self.page {
@@ -2906,9 +2974,56 @@ impl Render for MainView {
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
-            .flex_row()
+            .flex_col()
             .bg(palette.window_bg)
             .text_color(palette.text_primary)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(ch_id) = this.fader_drag {
+                    let b = this.fader_bounds.borrow()[channel_idx(ch_id)];
+                    let h = f32::from(b.size.height);
+                    if h > 1.0 {
+                        let rel = (f32::from(b.origin.y) + h - f32::from(ev.position.y)) / h;
+                        let next = rel.clamp(0.0, 1.0) * MAX_VOLUME;
+                        this.shared.update(cx, |s, _| {
+                            s.set_channel_volume(ch_id, next);
+                        });
+                        cx.notify();
+                    }
+                } else if let Some(band_idx) = this.eq_drag_band
+                    && let Page::Channel(ch) = this.page
+                    && !matches!(ch, ChannelId::Master | ChannelId::Mic)
+                {
+                    let b = *this.eq_bounds.borrow();
+                    let plot_x = f32::from(b.origin.x) + 12.0;
+                    let plot_y = f32::from(b.origin.y) + 12.0;
+                    let plot_w = (f32::from(b.size.width) - 24.0).max(1.0);
+                    let plot_h = (f32::from(b.size.height) - 30.0).max(1.0);
+                    let next_freq = norm_to_freq(
+                        ((f32::from(ev.position.x) - plot_x) / plot_w).clamp(0.0, 1.0),
+                    );
+                    let next_db = norm_y_to_db(
+                        ((f32::from(ev.position.y) - plot_y) / plot_h).clamp(0.0, 1.0),
+                    );
+                    this.shared.update(cx, |s, _| {
+                        let p = s.config.playback_pages.entry(ch).or_default();
+                        p.bands[band_idx].freq_hz = next_freq;
+                        p.bands[band_idx].gain_db = next_db;
+                        "Custom".clone_into(&mut p.active_preset);
+                        s.config.save();
+                    });
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.fader_drag.is_some() || this.eq_drag_band.is_some() {
+                        this.fader_drag = None;
+                        this.eq_drag_band = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let key = ev.keystroke.key.as_str();
                 if key == "escape" {
@@ -2932,8 +3047,124 @@ impl Render for MainView {
                     }
                 }
             }))
-            .child(self.render_nav(palette, cx))
-            .child(div().flex_1().h_full().overflow_hidden().child(content))
+            .child(
+                // Integrated custom titlebar inside the window (transparent over Mica, drag + min/max/close)
+                div()
+                    .id("custom-titlebar")
+                    .w_full()
+                    .h(px(38.0))
+                    .flex_shrink_0()
+                    .bg(with_alpha(palette.nav_bg, 0.72))
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pl(px(14.0))
+                    .child(
+                        div()
+                            .id("titlebar-drag")
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                if ev.click_count >= 2 {
+                                    window.zoom_window();
+                                } else {
+                                    window.start_window_move();
+                                }
+                            })
+                            .child(logo_mark(20.0, palette))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .child("RustMix"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .h_full()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("win-min")
+                                    .w(px(46.0))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.control_hover))
+                                    .on_click(|_, window, _| window.minimize_window())
+                                    .child(lucide_icon(
+                                        "icons/minus.svg",
+                                        14.0,
+                                        palette.text_secondary,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("win-max")
+                                    .w(px(46.0))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.control_hover))
+                                    .on_click(|_, window, _| window.zoom_window())
+                                    .child(lucide_icon(
+                                        "icons/square.svg",
+                                        12.0,
+                                        palette.text_secondary,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("win-close")
+                                    .w(px(46.0))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(gpui_kit::rgb(0x00C4_2B1C)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(t) = this.shared.read(cx).tray.as_ref() {
+                                            t.shutdown();
+                                        }
+                                        cx.quit();
+                                    }))
+                                    .child(lucide_icon("icons/x.svg", 14.0, palette.text_primary)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(self.render_nav(palette, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .overflow_hidden()
+                            .child(content),
+                    ),
+            )
     }
 }
 
@@ -3121,10 +3352,8 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1280.0), px(760.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(gpui_kit::TitlebarOptions {
-                    title: Some("RustMix".into()),
-                    ..Default::default()
-                }),
+                titlebar: None,
+                window_decorations: Some(gpui_kit::WindowDecorations::Client),
                 window_background: WindowBackgroundAppearance::Blurred,
                 show: !start_hidden,
                 ..Default::default()

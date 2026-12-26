@@ -90,6 +90,12 @@ mod win_impl {
     use windows::Win32::Foundation::{
         COLORREF, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
     };
+    use windows::Win32::Graphics::Dwm::{
+        DWM_SYSTEMBACKDROP_TYPE, DWMSBT_AUTO, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+        DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
+        DwmSetWindowAttribute,
+    };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
         DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
@@ -100,6 +106,7 @@ mod win_impl {
         RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, Shell_NotifyIconW,
@@ -477,6 +484,58 @@ mod win_impl {
         }
     }
 
+    /// Applies native Windows 11 DWM Mica / Acrylic / Opaque backdrop, dark/light titlebar,
+    /// rounded corners, and extends the glass frame into the client area.
+    pub fn apply_dwm_backdrop(dark: bool, material: crate::config::MaterialKind) {
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(None, w!("RustMix"))
+                && !hwnd.is_invalid()
+            {
+                let dark_val: i32 = i32::from(dark);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&raw const dark_val).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+                let corner = DWMWCP_ROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&raw const corner).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+                let backdrop: DWM_SYSTEMBACKDROP_TYPE = match material {
+                    crate::config::MaterialKind::Mica => DWMSBT_MAINWINDOW,
+                    crate::config::MaterialKind::Acrylic => DWMSBT_TRANSIENTWINDOW,
+                    crate::config::MaterialKind::Opaque => DWMSBT_NONE,
+                };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    (&raw const backdrop).cast(),
+                    std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+                );
+                let margins = match material {
+                    crate::config::MaterialKind::Opaque => MARGINS {
+                        cxLeftWidth: 0,
+                        cxRightWidth: 0,
+                        cyTopHeight: 0,
+                        cyBottomHeight: 0,
+                    },
+                    _ => MARGINS {
+                        cxLeftWidth: -1,
+                        cxRightWidth: -1,
+                        cyTopHeight: -1,
+                        cyBottomHeight: -1,
+                    },
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &raw const margins);
+                let _ = DWMSBT_AUTO;
+            }
+        }
+    }
+
     pub fn spawn_tray(initial_accent: [u8; 3]) -> TrayHandle {
         let (ev_tx, ev_rx): (Sender<TrayEvent>, Receiver<TrayEvent>) = mpsc::channel();
         let (cmd_tx, cmd_rx): (Sender<TrayCommand>, Receiver<TrayCommand>) = mpsc::channel();
@@ -617,6 +676,8 @@ mod win_impl {
 
     pub const fn set_main_window_icon(_accent_rgb: [u8; 3]) {}
 
+    pub const fn apply_dwm_backdrop(_dark: bool, _material: crate::config::MaterialKind) {}
+
     pub fn spawn_tray(_initial_accent: [u8; 3]) -> TrayHandle {
         let (_ev_tx, events): (mpsc::Sender<TrayEvent>, mpsc::Receiver<TrayEvent>) =
             mpsc::channel();
@@ -627,6 +688,6 @@ mod win_impl {
 }
 
 pub use win_impl::{
-    acquire_single_instance, extract_exe_icon_png, read_system_accent_rgb, read_system_dark_mode,
-    set_autostart_enabled, set_main_window_icon, spawn_tray,
+    acquire_single_instance, apply_dwm_backdrop, extract_exe_icon_png, read_system_accent_rgb,
+    read_system_dark_mode, set_autostart_enabled, set_main_window_icon, spawn_tray,
 };

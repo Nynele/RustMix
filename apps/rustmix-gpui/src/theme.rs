@@ -3,12 +3,12 @@ use gpui_kit::{Hsla, Rgba};
 use crate::config::{MaterialKind, ThemeMode};
 
 /// Consistent layout metrics shared across all pages so navigation never shifts margins.
-pub const NAV_WIDTH: f32 = 212.0;
-pub const PAGE_PAD_X: f32 = 24.0;
-pub const PAGE_PAD_Y: f32 = 20.0;
+pub const NAV_WIDTH: f32 = 188.0;
+pub const PAGE_PAD_X: f32 = 16.0;
+pub const PAGE_PAD_Y: f32 = 16.0;
 pub const CARD_RADIUS: f32 = 10.0;
 pub const CONTROL_RADIUS: f32 = 6.0;
-pub const PCT_FIELD_WIDTH: f32 = 58.0;
+pub const PCT_FIELD_WIDTH: f32 = 50.0;
 
 /// Fluent 2-inspired design tokens computed from theme mode + active accent + material.
 #[derive(Clone, Copy, Debug)]
@@ -77,16 +77,16 @@ impl Palette {
         let bg_alpha = match material {
             MaterialKind::Mica => {
                 if dark {
-                    215
+                    155
                 } else {
-                    220
+                    175
                 }
             }
             MaterialKind::Acrylic => {
                 if dark {
-                    185
+                    125
                 } else {
-                    195
+                    145
                 }
             }
             MaterialKind::Opaque => 255,
@@ -95,10 +95,28 @@ impl Palette {
         if dark {
             Self {
                 dark: true,
-                window_bg: rgba_u8(20, 21, 24, bg_alpha),
-                nav_bg: rgba_u8(16, 17, 20, bg_alpha.saturating_add(10)),
-                card_bg: rgba_u8(32, 34, 39, 232),
-                card_bg_alt: rgba_u8(38, 41, 47, 238),
+                window_bg: rgba_u8(16, 18, 22, bg_alpha),
+                nav_bg: rgba_u8(12, 14, 18, bg_alpha.saturating_add(15)),
+                card_bg: rgba_u8(
+                    28,
+                    30,
+                    36,
+                    if material == MaterialKind::Opaque {
+                        242
+                    } else {
+                        188
+                    },
+                ),
+                card_bg_alt: rgba_u8(
+                    36,
+                    39,
+                    46,
+                    if material == MaterialKind::Opaque {
+                        248
+                    } else {
+                        205
+                    },
+                ),
                 control_bg: rgba_u8(46, 49, 56, 240),
                 control_hover: rgba_u8(58, 62, 71, 245),
                 border: rgba_u8(255, 255, 255, 28),
