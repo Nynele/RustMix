@@ -51,6 +51,16 @@ impl ChatMix {
         let chat = (1.0 + self.balance.min(0.0)).clamp(0.0, 1.0);
         (game, chat)
     }
+
+    /// Returns the `ChatMix` attenuation factor for a given channel (`1.0` for non-Game/Chat).
+    pub fn factor_for(self, channel: crate::ChannelId) -> f32 {
+        let (game, chat) = self.gains();
+        match channel {
+            crate::ChannelId::Game => game,
+            crate::ChannelId::Chat => chat,
+            _ => 1.0,
+        }
+    }
 }
 
 #[cfg(test)]
