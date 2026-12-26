@@ -728,6 +728,92 @@ fn list_endpoints(
     Ok(devices)
 }
 
+/// Enumerate all audio endpoints across every Windows device state.
+///
+/// Includes `ACTIVE`, `DISABLED`, `NOTPRESENT`, and `UNPLUGGED`, returning
+/// `(friendly_name, is_active)` to discover historical disconnected devices generically.
+pub fn enumerate_all_endpoint_names(is_capture: bool) -> Result<Vec<(String, bool)>, AudioError> {
+    Ok(enumerate_all_endpoints_with_bus(is_capture)?
+        .into_iter()
+        .map(|(name, active, _)| (name, active))
+        .collect())
+}
+
+/// Enumerate all audio endpoints with Windows bus/interface metadata.
+///
+/// Returns `(friendly_name, is_active, bus_hint)` where `bus_hint` combines enumerator
+/// and adapter strings (`BTHENUM`, `USB`, `HDAUDIO`, etc.) for accurate connector icons.
+pub fn enumerate_all_endpoints_with_bus(
+    is_capture: bool,
+) -> Result<Vec<(String, bool, String)>, AudioError> {
+    use windows::Win32::Media::Audio::DEVICE_STATEMASK_ALL;
+
+    const PKEY_DEVICE_ENUMERATOR_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c_254e_df1c_4efd_8020_67d1_46a8_50e0),
+        pid: 24,
+    };
+    const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x026e_516e_b814_414b_83cd_856d_6fef_4822),
+        pid: 2,
+    };
+    const PKEY_DEVICE_ADAPTER_DESC: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xb3f8_fa53_0004_438e_9003_51a4_6e13_9bfc),
+        pid: 6,
+    };
+
+    fn read_prop_string(
+        store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore,
+        key: &PROPERTYKEY,
+    ) -> String {
+        unsafe { store.GetValue(key) }.ok().map_or_default(|prop| {
+            let s = unsafe { prop.Anonymous.Anonymous.Anonymous.pwszVal.to_string() }
+                .unwrap_or_default();
+            drop(prop);
+            s
+        })
+    }
+
+    let _com = ComGuard::init_mta()?;
+    let enumerator: IMMDeviceEnumerator = unsafe {
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }
+    .map_err(|e| AudioError::Backend(format!("CoCreateInstance(MMDeviceEnumerator): {e}")))?;
+    let flow = if is_capture { eCapture } else { eRender };
+    let collection = unsafe {
+        enumerator.EnumAudioEndpoints(
+            flow,
+            windows::Win32::Media::Audio::DEVICE_STATE(DEVICE_STATEMASK_ALL),
+        )
+    }
+    .map_err(|e| AudioError::Backend(format!("EnumAudioEndpoints(ALL): {e}")))?;
+    let count = unsafe { collection.GetCount() }
+        .map_err(|e| AudioError::Backend(format!("GetCount(all devices): {e}")))?;
+
+    let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for i in 0..count {
+        let Ok(device) = (unsafe { collection.Item(i) }) else {
+            continue;
+        };
+        let state = unsafe { device.GetState() }.unwrap_or(DEVICE_STATE_ACTIVE);
+        let is_active = state == DEVICE_STATE_ACTIVE;
+        let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
+            continue;
+        };
+        let name = read_prop_string(&store, &PKEY_DEVICE_FRIENDLY_NAME);
+        if name.trim().is_empty() {
+            continue;
+        }
+        let enumerator_name = read_prop_string(&store, &PKEY_DEVICE_ENUMERATOR_NAME);
+        let iface_name = read_prop_string(&store, &PKEY_DEVICE_INTERFACE_FRIENDLY_NAME);
+        let adapter_desc = read_prop_string(&store, &PKEY_DEVICE_ADAPTER_DESC);
+        let bus_hint = format!("{enumerator_name} {iface_name} {adapter_desc}")
+            .trim()
+            .to_owned();
+        out.push((name, is_active, bus_hint));
+    }
+    Ok(out)
+}
+
 fn device_name_matches(actual: &str, expected: &str) -> bool {
     actual
         .to_ascii_lowercase()

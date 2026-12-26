@@ -253,7 +253,7 @@ pub use policy_config::set_app_render_endpoint;
 #[cfg(windows)]
 pub use streams::{AudioCaptureStream, AudioRenderStream};
 #[cfg(windows)]
-pub use wasapi::WasapiBackend;
+pub use wasapi::{WasapiBackend, enumerate_all_endpoint_names, enumerate_all_endpoints_with_bus};
 
 mod worker;
 pub use worker::WasapiThread;
@@ -340,6 +340,20 @@ mod stub {
 
 #[cfg(not(windows))]
 pub use stub::{AudioCaptureStream, AudioRenderStream, WasapiBackend};
+
+#[cfg(not(windows))]
+/// Non-Windows stub returning an empty endpoint history list.
+pub fn enumerate_all_endpoint_names(_is_capture: bool) -> Result<Vec<(String, bool)>, AudioError> {
+    Ok(Vec::new())
+}
+
+#[cfg(not(windows))]
+/// Non-Windows stub returning an empty endpoint history list with bus hints.
+pub fn enumerate_all_endpoints_with_bus(
+    _is_capture: bool,
+) -> Result<Vec<(String, bool, String)>, AudioError> {
+    Ok(Vec::new())
+}
 
 #[cfg(test)]
 mod tests {
