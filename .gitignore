@@ -1,4 +1,7 @@
 /target
+/installer/out
+/installer/stage
+/installer/vendor
 **/*.rs.bk
 *.pdb
 .DS_Store

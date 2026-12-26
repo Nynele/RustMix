@@ -3,7 +3,25 @@
 //! Pure buffer/sample processing with no Windows COM or audio device handles,
 //! so algorithms are deterministic and testable on any platform.
 
+pub mod biquad;
+pub mod effects;
+pub mod eq;
+pub mod mic;
+pub mod mic_preset;
+
 use thiserror::Error;
+
+pub use biquad::{BiquadCoeffs, BiquadState};
+pub use effects::{
+    SmartVolumeProcessor, SpatialProcessor, apply_volume_boost, db_to_linear, linear_to_db,
+};
+pub use eq::{ParametricEqProcessor, log_frequency_axis};
+pub use mic::{
+    AdaptiveNoiseSuppressor, BackgroundReductionConfig, CompressorConfig, ImpactReductionConfig,
+    MicDspChain, MicDspConfig, MicMeters, MicTestRecorder, NoiseCancellationConfig,
+    NoiseGateConfig, NoiseSuppressor, TestLoopbackState,
+};
+pub use mic_preset::{MicPreset, MicPresetError, MicPresetStore};
 
 /// Errors raised when validating or applying DSP parameters.
 #[derive(Debug, Error)]
