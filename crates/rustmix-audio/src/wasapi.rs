@@ -461,16 +461,56 @@ impl AudioBackend for WasapiBackend {
     }
 }
 
+/// Keeps recently-emitting sessions visible across brief silences between beats/words.
+fn should_show_active_session(session_id: &str, meter_peak: Option<f32>) -> bool {
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    const HOLD: Duration = Duration::from_secs(3);
+    const THRESHOLD: f32 = 1e-5;
+    static LAST_EMIT: LazyLock<Mutex<std::collections::HashMap<String, Instant>>> =
+        LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+    let Some(peak) = meter_peak else {
+        // Endpoint does not expose IAudioMeterInformation: trust AudioSessionStateActive.
+        return true;
+    };
+    let now = Instant::now();
+    let mut map = LAST_EMIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if peak > THRESHOLD {
+        map.insert(session_id.to_owned(), now);
+        return true;
+    }
+    map.get(session_id)
+        .is_some_and(|&last| now.saturating_duration_since(last) <= HOLD)
+}
+
 fn read_session(control: &IAudioSessionControl) -> Option<AudioSession> {
+    use windows::Win32::Media::Audio::AudioSessionStateActive;
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+
     let control2: IAudioSessionControl2 = control.cast().ok()?;
     let state = unsafe { control2.GetState() }.ok()?;
-    if state == AudioSessionStateExpired {
+    if state != AudioSessionStateActive {
         return None;
     }
 
     let pid = unsafe { control2.GetProcessId() }.ok()?;
+    // Never list RustMix's own render/capture process as an app session.
+    if pid == std::process::id() {
+        return None;
+    }
     let session_id = pwstr_to_string_and_free(unsafe { control2.GetSessionIdentifier() }.ok()?);
     if session_id.is_empty() {
+        return None;
+    }
+    let meter_peak = control
+        .cast::<IAudioMeterInformation>()
+        .ok()
+        .and_then(|m| unsafe { m.GetPeakValue() }.ok());
+    if !should_show_active_session(&session_id, meter_peak) {
         return None;
     }
     let display = pwstr_to_string_lossy(unsafe { control.GetDisplayName() });

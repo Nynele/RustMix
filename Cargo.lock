@@ -1708,6 +1708,7 @@ dependencies = [
  "rustmix-audio",
  "rustmix-core",
  "rustmix-dsp",
+ "rustmix-virtual",
  "serde",
  "serde_json",
  "tracing",
@@ -1738,8 +1739,15 @@ dependencies = [
 name = "rustmix-dsp"
 version = "0.1.0"
 dependencies = [
+ "rustmix-core",
+ "serde",
+ "serde_json",
  "thiserror 2.0.24",
 ]
+
+[[package]]
+name = "rustmix-virtual"
+version = "0.1.0"
 
 [[package]]
 name = "rustversion"

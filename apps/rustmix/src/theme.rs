@@ -155,16 +155,17 @@ pub fn draw_logo_mark(ui: &mut egui::Ui, accent: egui::Color32, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let painter = ui.painter_at(rect);
 
-    let track_w = (size * 0.14).max(2.0);
-    let knob_r = (size * 0.13).max(2.5);
+    let track_w = (size * 0.095).max(2.0);
+    let cap_w = (size * 0.23).max(4.5);
+    let cap_h = (size * 0.14).max(2.8);
     let top = size.mul_add(0.14, rect.top());
     let bottom = size.mul_add(-0.14, rect.bottom());
     let track_h = bottom - top;
 
     let columns: [(f32, f32); 3] = [
-        (0.20, 0.34), // left fader knob position (0 = top, 1 = bottom)
-        (0.50, 0.68), // middle fader knob position
-        (0.80, 0.24), // right fader knob position
+        (0.18, 0.30), // left fader cap position (0 = top, 1 = bottom)
+        (0.50, 0.68), // middle fader cap position
+        (0.82, 0.22), // right fader cap position
     ];
 
     for (x_frac, knob_frac) in columns {
@@ -181,11 +182,15 @@ pub fn draw_logo_mark(ui: &mut egui::Ui, accent: egui::Color32, size: f32) {
             egui::pos2(track_rect.right(), bottom),
         );
         painter.rect_filled(fill_rect, track_w * 0.5, accent);
-        painter.circle_filled(egui::pos2(cx, knob_y), knob_r, Palette::TEXT);
-        painter.circle_stroke(
-            egui::pos2(cx, knob_y),
-            knob_r,
-            egui::Stroke::new(1.5_f32, accent),
+
+        // Crisp horizontal pill fader cap (separated cleanly across all 3 columns).
+        let cap_rect =
+            egui::Rect::from_center_size(egui::pos2(cx, knob_y), egui::vec2(cap_w, cap_h));
+        painter.rect_filled(cap_rect, cap_h * 0.4, Palette::TEXT);
+        painter.rect_stroke(
+            cap_rect,
+            cap_h * 0.4,
+            egui::Stroke::new((size * 0.045).max(1.0), accent),
         );
     }
 }

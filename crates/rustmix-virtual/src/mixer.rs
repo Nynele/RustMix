@@ -197,23 +197,34 @@ impl BridgeControls {
 }
 
 /// Snapshot of live bridge health metrics.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BridgeStats {
     pub render_running: bool,
     pub render_device_name: Option<String>,
     pub render_frames_written: u64,
     pub render_errors: u64,
+    /// Cumulative ring-buffer underruns across the four virtual render channels.
+    pub render_underruns: u64,
+    /// Cumulative ring-buffer overruns across the four virtual render channels.
+    pub render_overruns: u64,
+    /// Estimated buffered virtual playback latency in milliseconds.
+    pub estimated_latency_ms: f32,
     pub mic_running: bool,
     pub mic_device_name: Option<String>,
     pub mic_frames_pushed: u64,
     pub mic_errors: u64,
+    /// Per-channel peak amplitude (`0.0..=1.0`) indexed by `[Game, Chat, Media, Aux, Mic]`.
+    pub channel_peaks: [f32; 5],
+    /// Post-mix master peak amplitude (`0.0..=1.0`).
+    pub master_peak: f32,
     pub last_render_error: Option<String>,
     pub last_mic_error: Option<String>,
 }
 
-/// Read `frames` stereo frames from the four virtual render rings, apply
-/// per-channel DSP, gain, `ChatMix`, and master gain, and write interleaved stereo
-/// `f32` samples into `mix_out`.
+/// Mix `frames` stereo frames from the four virtual render rings.
+///
+/// Applies per-channel DSP, gain, `ChatMix`, and master gain, writes interleaved
+/// stereo `f32` samples into `mix_out`, and returns `(channel_peaks[0..4], master_peak)`.
 pub fn mix_render_block(
     render_rings: &[(RustMixChannel, PcmRingBuffer); 4],
     controls: &BridgeControlsState,
@@ -222,15 +233,16 @@ pub fn mix_render_block(
     raw_scratch: &mut Vec<u8>,
     ch_scratch: &mut Vec<f32>,
     mix_out: &mut Vec<f32>,
-) {
+) -> ([f32; 4], f32) {
     let samples = frames * 2;
     let byte_len = frames * 4;
     mix_out.clear();
     mix_out.resize(samples, 0.0);
     raw_scratch.resize(byte_len, 0);
 
+    let mut ch_peaks = [0.0_f32; 4];
     let mut hook = dsp_hook;
-    for (ch, ring) in render_rings {
+    for (idx, (ch, ring)) in render_rings.iter().enumerate() {
         let available = ring.pop(&mut raw_scratch[..byte_len]);
         let gain = controls.effective_render_gain(*ch);
         if available == 0 || gain <= 0.0 {
@@ -240,44 +252,55 @@ pub fn mix_render_block(
         if let Some(f) = hook.as_deref_mut() {
             f(*ch, ch_scratch);
         }
+        let mut peak = 0.0_f32;
         for (dst, &src) in mix_out.iter_mut().zip(ch_scratch.iter()) {
+            let scaled = src * gain;
+            peak = peak.max(scaled.abs());
             *dst = src.mul_add(gain, *dst);
         }
+        ch_peaks[idx] = peak.clamp(0.0, 1.0);
     }
 
+    let mut master_peak = 0.0_f32;
     for sample in mix_out.iter_mut() {
         *sample = sample.clamp(-1.0, 1.0);
+        master_peak = master_peak.max(sample.abs());
     }
+    (ch_peaks, master_peak)
 }
 
-/// Process captured stereo `f32` frames from the physical microphone, apply
-/// optional mic DSP and gain/mute, and push 16-bit LE stereo PCM into the
-/// virtual `RustMix - Mic` ring buffer.
+/// Process captured stereo `f32` frames from the physical microphone.
+///
+/// Applies optional mic DSP and gain/mute, pushes 16-bit LE stereo PCM into the
+/// virtual `RustMix - Mic` ring buffer, and returns the output peak (`0.0..=1.0`).
 pub fn process_mic_block(
     mic_ring: &PcmRingBuffer,
     controls: &BridgeControlsState,
     mic_dsp: Option<&mut MicDspHook>,
     samples: &mut [f32],
     pcm_out: &mut Vec<u8>,
-) {
+) -> f32 {
     if samples.is_empty() {
-        return;
+        return 0.0;
     }
     let gain = controls.effective_mic_gain();
     if gain <= 0.0 {
         pcm_out.clear();
         pcm_out.resize(samples.len() * 2, 0);
         mic_ring.push(pcm_out);
-        return;
+        return 0.0;
     }
     if let Some(f) = mic_dsp {
         f(samples);
     }
+    let mut peak = 0.0_f32;
     for s in samples.iter_mut() {
         *s = (*s * gain).clamp(-1.0, 1.0);
+        peak = peak.max(s.abs());
     }
     f32_to_pcm_s16le(samples, pcm_out);
     mic_ring.push(pcm_out);
+    peak
 }
 
 /// `ChatMix` balance curve matching `rustmix_core::ChatMix`.

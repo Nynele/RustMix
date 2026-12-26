@@ -133,8 +133,8 @@ impl PcmRingBuffer {
 pub fn pcm_s16le_to_f32(bytes: &[u8], out: &mut Vec<f32>) {
     out.clear();
     out.reserve(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+    for &[lo, hi] in bytes.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes([lo, hi]);
         out.push(f32::from(sample) / 32_768.0);
     }
 }

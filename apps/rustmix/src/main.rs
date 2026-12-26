@@ -1,19 +1,25 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod channel_state;
+mod pages;
 mod theme;
 mod virtual_bridge;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use channel_state::ChannelPagesState;
 use eframe::egui;
+use pages::{AppTab, PagesUiState, draw_mic_page, draw_playback_page, draw_tab_bar};
 use rustmix_audio::{AudioBackend, AudioDevice, AudioSession, SessionEvent, WasapiThread};
 use rustmix_core::{Channel, ChannelId, ChannelKind, ChannelState, ChatMix};
 use rustmix_virtual::{RustMixChannel, VirtualAudioHost};
-use virtual_bridge::{DspHookControls, start_virtual_host};
 use theme::{
     ACCENT_PRESETS, DEFAULT_ACCENT, Palette, UiConfig, accent_color, accent_dim, apply_theme,
     channel_accent, draw_logo_mark, load_app_icon, session_chip_color,
 };
+use virtual_bridge::{DspHookControls, start_virtual_host};
 
 // Single spacing scale used across the whole UI.
 const SP_SM: f32 = 4.0;
@@ -79,7 +85,9 @@ struct RustMixApp {
     audio: Option<WasapiThread>,
     virtual_host: Option<VirtualAudioHost>,
     _dsp_controls: Option<DspHookControls>,
+    virtual_host_rx: Option<std::sync::mpsc::Receiver<Result<(VirtualAudioHost, DspHookControls), String>>>,
     audio_status: String,
+    last_session_poll: Instant,
     audio_live: bool,
     channels: Vec<Channel>,
     states: Vec<ChannelState>,
@@ -89,6 +97,10 @@ struct RustMixApp {
     sessions: Vec<AudioSession>,
     chat_mix: ChatMix,
     config: UiConfig,
+    active_tab: AppTab,
+    pages_state: ChannelPagesState,
+    pages_ui: PagesUiState,
+    last_pages_save: Instant,
     show_settings: bool,
     default_status: DefaultDeviceStatus,
     banner_message: Option<String>,
@@ -105,28 +117,76 @@ impl RustMixApp {
             Err(err) => (None, format!("Audio unavailable: {err}"), false),
         };
 
-        let (virtual_host, dsp_controls) = match start_virtual_host() {
-            Ok((host, dsp)) => (Some(host), Some(dsp)),
-            Err(err) => {
-                eprintln!("Virtual audio host unavailable: {err}");
-                (None, None)
-            }
-        };
+        let initial_render = audio
+            .as_ref()
+            .and_then(|a| a.list_devices().ok())
+            .unwrap_or_default();
+        let initial_capture = audio
+            .as_ref()
+            .and_then(|a| a.list_capture_devices().ok())
+            .unwrap_or_default();
+
+        let mut selected_devices = HashMap::new();
+        if let Some((out_id, _)) = virtual_bridge::pick_physical_output(&initial_render, None) {
+            selected_devices.insert(ChannelId::Master, out_id);
+        }
+        if let Some((mic_id, _)) = virtual_bridge::pick_physical_mic(&initial_capture, None) {
+            selected_devices.insert(ChannelId::Mic, mic_id);
+        }
+
+        // Start the virtual audio host & usbip-win2 attach on a background thread so
+        // the native RustMix window always opens immediately.
+        let (vh_tx, vh_rx) = std::sync::mpsc::channel();
+        let bg_render = initial_render;
+        let bg_capture = initial_capture;
+        std::thread::Builder::new()
+            .name("rustmix-vh-init".to_owned())
+            .spawn(move || {
+                let res = start_virtual_host(&bg_render, &bg_capture);
+                let _ = vh_tx.send(res);
+            })
+            .ok();
+
+        let pages_state = ChannelPagesState::load();
+
+        let active_tab = std::env::args()
+            .skip_while(|a| a != "--tab")
+            .nth(1)
+            .map_or(AppTab::Mixer, |tab_arg| {
+                match tab_arg.to_ascii_lowercase().as_str() {
+                    "game" => AppTab::Game,
+                    "chat" => AppTab::Chat,
+                    "media" => AppTab::Media,
+                    "aux" => AppTab::Aux,
+                    "mic" => AppTab::Mic,
+                    _ => AppTab::Mixer,
+                }
+            });
 
         let mut app = Self {
             audio,
-            virtual_host,
-            _dsp_controls: dsp_controls,
-            audio_status,
+            virtual_host: None,
+            _dsp_controls: None,
+            virtual_host_rx: Some(vh_rx),
+            audio_status: if audio_live {
+                "Starting virtual devices…".to_string()
+            } else {
+                audio_status
+            },
+            last_session_poll: Instant::now(),
             audio_live,
             channels,
             states,
-            selected_devices: HashMap::new(),
+            selected_devices,
             assignments: HashMap::new(),
             devices: Vec::new(),
             sessions: Vec::new(),
             chat_mix: ChatMix::default(),
             config,
+            active_tab,
+            pages_state,
+            pages_ui: PagesUiState::default(),
+            last_pages_save: Instant::now(),
             show_settings: false,
             default_status: DefaultDeviceStatus::DevicesNotInstalled,
             banner_message: None,
@@ -150,10 +210,6 @@ impl RustMixApp {
                             .or_insert_with(|| default_dev.id.clone());
                     }
                 }
-                self.default_status = check_default_devices(&devices);
-                if self.default_status == DefaultDeviceStatus::DefaultsCorrect {
-                    self.banner_message = None;
-                }
                 self.devices = devices;
             }
             Err(err) => {
@@ -161,13 +217,32 @@ impl RustMixApp {
             }
         }
 
+        if let Ok(def) = audio.check_rustmix_defaults() {
+            if def.playback_is_rustmix_game && def.capture_is_rustmix_mic {
+                self.default_status = DefaultDeviceStatus::DefaultsCorrect;
+                self.banner_message = None;
+            } else {
+                let game_present = self
+                    .devices
+                    .iter()
+                    .any(|d| d.name.contains(TARGET_PLAYBACK_DEVICE));
+                let mic_present = audio.list_capture_devices().ok().is_some_and(|list| {
+                    list.iter().any(|d| d.name.contains(TARGET_CAPTURE_DEVICE))
+                });
+                self.default_status = if game_present && mic_present {
+                    DefaultDeviceStatus::DevicesNotDefault
+                } else {
+                    DefaultDeviceStatus::DevicesNotInstalled
+                };
+            }
+        }
+
         let mut newly_assigned: Vec<ChannelId> = Vec::new();
         match audio.list_sessions() {
-            Ok(sessions) => {
+            Ok(mut sessions) => {
+                let my_pid = std::process::id();
+                sessions.retain(|s| s.pid != my_pid && !is_system_process(s));
                 for session in &sessions {
-                    if is_system_process(session) {
-                        continue;
-                    }
                     if !self.assignments.contains_key(&session.id) {
                         let ch = classify_session(session);
                         self.assignments.insert(session.id.clone(), ch);
@@ -176,10 +251,19 @@ impl RustMixApp {
                 }
                 let count = group_count(&sessions);
                 self.sessions = sessions;
-                self.audio_status = format!(
-                    "WASAPI live · {count} app{}",
-                    if count == 1 { "" } else { "s" }
-                );
+                if let Some(host) = self.virtual_host.as_ref() {
+                    let bs = host.bridge_stats();
+                    if let Some(out_name) = bs.render_device_name.as_deref() {
+                        let short = out_name.split(" (").next().unwrap_or(out_name);
+                        self.audio_status = format!(
+                            "OUT: {short} · {:.1}ms · ur:{} · or:{} · {count} app{}",
+                            bs.estimated_latency_ms,
+                            bs.render_underruns,
+                            bs.render_overruns,
+                            if count == 1 { "" } else { "s" }
+                        );
+                    }
+                }
             }
             Err(err) => {
                 self.last_error = Some(format!("Session scan failed: {err}"));
@@ -272,12 +356,13 @@ impl RustMixApp {
                 }
             }
             if let Some(out_id) = self.selected_devices.get(&ChannelId::Master)
-                && !self
-                    .devices
-                    .iter()
-                    .any(|d| d.id == *out_id && d.name.contains("RustMix - "))
+                && let Some(dev) = self.devices.iter().find(|d| d.id == *out_id)
+                && !virtual_bridge::is_virtual_device(&dev.name)
             {
                 controls.set_output_device(Some(out_id.clone()));
+                if let Some(dsp) = self._dsp_controls.as_ref() {
+                    dsp.set_physical_output(dev.id.clone(), dev.name.clone());
+                }
             }
         }
 
@@ -503,24 +588,30 @@ impl RustMixApp {
     }
 
     fn try_auto_set_defaults(&mut self) {
-        // Re-check live endpoints first so the banner clears immediately if user changed them.
-        self.refresh_audio();
-        if self.default_status == DefaultDeviceStatus::DefaultsCorrect {
-            self.banner_message = None;
-            return;
+        if let Some(audio) = self.audio.as_ref() {
+            match audio.set_rustmix_defaults() {
+                Ok(status) if status.playback_is_rustmix_game && status.capture_is_rustmix_mic => {
+                    self.default_status = DefaultDeviceStatus::DefaultsCorrect;
+                    self.banner_message = None;
+                    self.refresh_audio();
+                    return;
+                }
+                Ok(_) => {
+                    self.default_status = DefaultDeviceStatus::DevicesNotDefault;
+                    self.banner_message = Some(
+                        "Windows did not apply all default roles yet. Click again or set in Sound settings."
+                            .to_string(),
+                    );
+                    return;
+                }
+                Err(err) => {
+                    self.banner_message = Some(err.to_string());
+                    self.refresh_audio();
+                    return;
+                }
+            }
         }
-
-        // Honest reporting: do not simulate success or hide the banner until defaults actually change.
-        self.banner_message = match self.default_status {
-            DefaultDeviceStatus::DefaultsCorrect => None,
-            DefaultDeviceStatus::DevicesNotInstalled => Some(format!(
-                "{TARGET_PLAYBACK_DEVICE} / {TARGET_CAPTURE_DEVICE} are not attached yet. Start the RustMix virtual device host (rustmix-virtual) and click Refresh."
-            )),
-            DefaultDeviceStatus::DevicesNotDefault => Some(
-                "Unable to switch Windows defaults automatically (policy-config endpoint setter is not yet implemented in rustmix-audio)."
-                    .to_string(),
-            ),
-        };
+        self.banner_message = Some("Audio backend unavailable.".to_string());
     }
 
     fn draw_settings_window(&mut self, ctx: &egui::Context) {
@@ -693,6 +784,11 @@ impl RustMixApp {
                 #[allow(clippy::cast_precision_loss)]
                 let col_width = (avail_w - total_gaps) / count as f32;
 
+                let bridge_stats = self
+                    .virtual_host
+                    .as_ref()
+                    .map(VirtualAudioHost::bridge_stats);
+
                 // Equal-width columns with no horizontal scrollbar: all channels fit 980px..∞.
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
@@ -707,6 +803,14 @@ impl RustMixApp {
                             .filter(|s| self.assignments.get(&s.id) == Some(&channel.id))
                             .collect();
                         let groups = group_sessions(&assigned_sessions);
+                        let peak = bridge_stats.as_ref().map_or(0.0, |bs| match channel.id {
+                            ChannelId::Master => bs.master_peak,
+                            ChannelId::Game => bs.channel_peaks[0],
+                            ChannelId::Chat => bs.channel_peaks[1],
+                            ChannelId::Media => bs.channel_peaks[2],
+                            ChannelId::Aux => bs.channel_peaks[3],
+                            ChannelId::Mic => bs.channel_peaks[4],
+                        });
 
                         let change = draw_channel_strip(
                             ui,
@@ -717,6 +821,7 @@ impl RustMixApp {
                             &groups,
                             &self.channels,
                             theme_accent,
+                            peak,
                             col_width,
                             avail_h,
                         );
@@ -748,15 +853,127 @@ impl RustMixApp {
 
 impl eframe::App for RustMixApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(ref rx) = self.virtual_host_rx {
+            match rx.try_recv() {
+                Ok(Ok((host, dsp))) => {
+                    if let Ok(mut eqs) = dsp.channel_eqs.lock() {
+                        *eqs = self.pages_state.playback_eqs.clone();
+                    }
+                    if let Ok(mut fxs) = dsp.channel_effects.lock() {
+                        *fxs = self.pages_state.playback_effects;
+                    }
+                    if let Ok(mut mic) = dsp.mic_config.lock() {
+                        *mic = self.pages_state.mic_config.clone();
+                    }
+                    self.virtual_host = Some(host);
+                    self._dsp_controls = Some(dsp);
+                    self.virtual_host_rx = None;
+                    self.refresh_audio();
+                }
+                Ok(Err(err)) => {
+                    eprintln!("Virtual audio host unavailable: {err}");
+                    self.audio_status = format!("Virtual bridge unavailable: {err}");
+                    self.virtual_host_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.virtual_host_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         self.poll_events();
+        if self.last_session_poll.elapsed() >= Duration::from_millis(500) {
+            self.last_session_poll = Instant::now();
+            self.refresh_audio();
+        }
         self.draw_top_bar(ctx);
         self.draw_default_device_banner(ctx);
-        self.draw_chatmix_bar(ctx);
-        self.draw_mixer_columns(ctx);
+        egui::TopBottomPanel::top("channel_tabs")
+            .frame(
+                egui::Frame::none()
+                    .fill(Palette::BG)
+                    .inner_margin(egui::Margin::symmetric(SP_XL, SP_SM))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        Palette::BORDER.gamma_multiply(0.5),
+                    )),
+            )
+            .show(ctx, |ui| {
+                draw_tab_bar(ui, &mut self.active_tab);
+            });
+
+        match self.active_tab {
+            AppTab::Mixer => {
+                self.draw_chatmix_bar(ctx);
+                self.draw_mixer_columns(ctx);
+            }
+            AppTab::Game | AppTab::Chat | AppTab::Media | AppTab::Aux => {
+                if let Some(ch) = self.active_tab.channel_id() {
+                    let dsp = self._dsp_controls.as_ref();
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::none()
+                                .fill(Palette::BG)
+                                .inner_margin(egui::Margin {
+                                    left: SP_XL,
+                                    right: SP_XL + 8.0,
+                                    top: SP_LG,
+                                    bottom: SP_LG,
+                                }),
+                        )
+                        .show(ctx, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    draw_playback_page(
+                                        ui,
+                                        ch,
+                                        &mut self.pages_state,
+                                        &mut self.pages_ui,
+                                        dsp,
+                                    );
+                                });
+                        });
+                }
+            }
+            AppTab::Mic => {
+                let dsp = self._dsp_controls.as_ref();
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(Palette::BG)
+                            .inner_margin(egui::Margin::symmetric(SP_XL, SP_LG)),
+                    )
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                draw_mic_page(ui, &mut self.pages_state, &mut self.pages_ui, dsp);
+                            });
+                    });
+            }
+        }
+
+        if self.pages_ui.dirty_save && self.last_pages_save.elapsed() >= Duration::from_millis(400)
+        {
+            self.pages_ui.dirty_save = false;
+            self.last_pages_save = Instant::now();
+            if let Err(err) = self.pages_state.save() {
+                self.last_error = Some(err);
+            }
+        }
+
         self.draw_settings_window(ctx);
 
-        ctx.request_repaint_after(Duration::from_millis(250));
+        ctx.request_repaint_after(Duration::from_millis(50));
     }
+}
+
+#[derive(Clone, Debug)]
+struct DraggedApp {
+    session_ids: Vec<String>,
+    label: String,
+    source_channel: ChannelId,
 }
 
 #[derive(Default)]
@@ -775,6 +992,7 @@ fn draw_channel_strip(
     groups: &[AppGroup],
     all_channels: &[Channel],
     theme_accent: egui::Color32,
+    peak: f32,
     col_width: f32,
     avail_height: f32,
 ) -> StripChange {
@@ -789,13 +1007,24 @@ fn draw_channel_strip(
     let header_and_controls_est = 166.0_f32;
     let fader_height = (content_height - apps_height - header_and_controls_est).clamp(140.0, 320.0);
 
+    let is_drop_target = channel.kind == ChannelKind::Playback
+        && egui::DragAndDrop::payload::<DraggedApp>(ui.ctx())
+            .is_some_and(|p| p.source_channel != channel.id);
+
     let frame = egui::Frame::none()
         .fill(Palette::PANEL)
-        .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER))
+        .stroke(egui::Stroke::new(
+            if is_drop_target { 2.0_f32 } else { 1.0_f32 },
+            if is_drop_target {
+                theme_accent
+            } else {
+                Palette::BORDER
+            },
+        ))
         .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::same(inner_pad));
 
-    frame.show(ui, |ui| {
+    let col_resp = frame.show(ui, |ui| {
         ui.allocate_ui_with_layout(
             egui::vec2(inner_width, content_height),
             egui::Layout::top_down(egui::Align::LEFT),
@@ -813,9 +1042,27 @@ fn draw_channel_strip(
                 draw_preset_selector(ui, channel, inner_width);
                 ui.add_space(SP_LG);
 
-                if draw_custom_fader(ui, state, theme_accent, inner_width, fader_height) {
-                    change.audio_dirty = true;
-                }
+                ui.horizontal(|ui| {
+                    if draw_custom_fader(ui, state, theme_accent, inner_width - 14.0, fader_height)
+                    {
+                        change.audio_dirty = true;
+                    }
+                    // Live vertical peak level meter (0.0..=1.0).
+                    let (meter_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(6.0, fader_height), egui::Sense::hover());
+                    let painter = ui.painter_at(meter_rect);
+                    painter.rect_filled(meter_rect, 3.0, Palette::METER_BG);
+                    let lvl = peak.clamp(0.0, 1.0);
+                    if lvl > 0.002 {
+                        let fill_h = meter_rect.height() * lvl;
+                        let fill_rect = egui::Rect::from_min_max(
+                            egui::pos2(meter_rect.left(), meter_rect.bottom() - fill_h),
+                            meter_rect.max,
+                        );
+                        let color = if lvl > 0.92 { Palette::DANGER } else { accent };
+                        painter.rect_filled(fill_rect, 3.0, color);
+                    }
+                });
                 ui.add_space(SP_MD);
 
                 if draw_volume_and_mute(ui, state) {
@@ -833,6 +1080,15 @@ fn draw_channel_strip(
             },
         );
     });
+
+    if channel.kind == ChannelKind::Playback
+        && col_resp.response.contains_pointer()
+        && ui.input(|i| i.pointer.any_released())
+        && let Some(payload) = egui::DragAndDrop::take_payload::<DraggedApp>(ui.ctx())
+        && payload.source_channel != channel.id
+    {
+        change.reassign = Some((payload.session_ids.clone(), channel.id));
+    }
 
     change
 }
@@ -1231,7 +1487,31 @@ fn draw_app_group_row(
             group.label.clone()
         };
 
-        let resp = ui.add(
+        let drag_id = ui.make_persistent_id(("drag_app", current_channel, &group.key));
+        let resp = ui.interact(
+            ui.available_rect_before_wrap()
+                .with_max_x(ui.available_rect_before_wrap().right() - 22.0),
+            drag_id,
+            egui::Sense::click_and_drag(),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if resp.drag_started() {
+            egui::DragAndDrop::set_payload(
+                ui.ctx(),
+                DraggedApp {
+                    session_ids: group.session_ids.clone(),
+                    label: group.label.clone(),
+                    source_channel: current_channel,
+                },
+            );
+        }
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+
+        ui.add(
             egui::Label::new(
                 egui::RichText::new(label_text)
                     .size(11.5)
@@ -1240,7 +1520,7 @@ fn draw_app_group_row(
             .truncate(),
         );
         resp.on_hover_text(format!(
-            "{}\nSessions: {}\nPIDs: {}\nVolume: {}%{}",
+            "{} (drag to another channel)\nSessions: {}\nPIDs: {}\nVolume: {}%{}",
             group.label,
             group.session_ids.len(),
             group

@@ -20,11 +20,11 @@ use crate::{AudioError, PcmFormat};
 /// `WAVE_FORMAT_IEEE_FLOAT` constant (`0x0003`).
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 /// Shared-mode buffer duration in 100-nanosecond units (~50 ms).
-const BUFFER_DURATION_100NS: i64 = 500_000;
+const BUFFER_DURATION_100NS: i64 = 200_000;
 /// Bounded queue depth (in PCM chunks) for capture and render threads.
-const STREAM_QUEUE_CHUNKS: usize = 64;
+const STREAM_QUEUE_CHUNKS: usize = 6;
 /// Sleep interval when polling shared-mode buffers.
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 struct ClientGuard {
     client: IAudioClient,
@@ -346,9 +346,23 @@ impl AudioRenderStream {
                 let channels = usize::from(format.channels);
                 let mut pending = VecDeque::<f32>::new();
 
+                let max_pending_samples =
+                    ((format.sample_rate as usize * 30) / 1_000).saturating_mul(channels);
+
                 while !stop_worker.load(Ordering::Acquire) {
                     while let Ok(chunk) = pcm_rx.try_recv() {
                         pending.extend(chunk);
+                    }
+                    let max_pending = (format.sample_rate as usize / 40).saturating_mul(channels);
+                    if pending.len() > max_pending {
+                        let drop_samples = (pending.len() - max_pending) / channels * channels;
+                        pending.drain(..drop_samples);
+                    }
+                    // Keep latency bounded to <= 30 ms; drop oldest whole frames on drift.
+                    if pending.len() > max_pending_samples {
+                        let excess = pending.len() - max_pending_samples;
+                        let drop_samples = (excess / channels) * channels;
+                        pending.drain(..drop_samples);
                     }
 
                     let Ok(padding) = (unsafe { client_guard.client.GetCurrentPadding() }) else {

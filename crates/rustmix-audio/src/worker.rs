@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 
 use crate::{
     AudioBackend, AudioCaptureStream, AudioDevice, AudioError, AudioRenderStream, AudioSession,
-    AudioSnapshot, SessionEvent, WasapiBackend,
+    AudioSnapshot, DefaultEndpointStatus, SessionEvent, WasapiBackend,
 };
 
 enum WorkerCommand {
@@ -33,6 +33,8 @@ enum WorkerCommand {
     },
     DrainEvents(Sender<Vec<SessionEvent>>),
     SyncSessionNotifications(Sender<Result<(), AudioError>>),
+    CheckRustMixDefaults(Sender<Result<DefaultEndpointStatus, AudioError>>),
+    SetRustMixDefaults(Sender<Result<DefaultEndpointStatus, AudioError>>),
     Shutdown,
 }
 
@@ -107,6 +109,12 @@ impl WasapiThread {
                         WorkerCommand::SyncSessionNotifications(reply) => {
                             let _ = reply.send(sync_notifications(&mut backend));
                         }
+                        WorkerCommand::CheckRustMixDefaults(reply) => {
+                            let _ = reply.send(backend.check_rustmix_defaults());
+                        }
+                        WorkerCommand::SetRustMixDefaults(reply) => {
+                            let _ = reply.send(backend.set_rustmix_defaults());
+                        }
                         WorkerCommand::Shutdown => break,
                     }
                 }
@@ -164,6 +172,18 @@ impl WasapiThread {
     pub fn sync_session_notifications(&self) -> Result<(), AudioError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(WorkerCommand::SyncSessionNotifications(reply_tx))?;
+        reply_rx.recv().map_err(|_| worker_stopped())?
+    }
+
+    pub fn check_rustmix_defaults(&self) -> Result<DefaultEndpointStatus, AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::CheckRustMixDefaults(reply_tx))?;
+        reply_rx.recv().map_err(|_| worker_stopped())?
+    }
+
+    pub fn set_rustmix_defaults(&self) -> Result<DefaultEndpointStatus, AudioError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(WorkerCommand::SetRustMixDefaults(reply_tx))?;
         reply_rx.recv().map_err(|_| worker_stopped())?
     }
 
