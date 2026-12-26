@@ -4,11 +4,8 @@ members = [
   "crates/rustmix-core",
   "crates/rustmix-audio",
   "crates/rustmix-dsp",
-<<<<<<< HEAD
   "crates/rustmix-updater",
-=======
   "crates/rustmix-virtual",
->>>>>>> origin/development
   "apps/rustmix",
   "apps/rustmix-winui",
 ]
