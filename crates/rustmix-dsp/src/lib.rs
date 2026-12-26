@@ -3,7 +3,17 @@
 //! Pure buffer/sample processing with no Windows COM or audio device handles,
 //! so algorithms are deterministic and testable on any platform.
 
+pub mod biquad;
+pub mod effects;
+pub mod eq;
+
 use thiserror::Error;
+
+pub use biquad::{BiquadCoeffs, BiquadState};
+pub use effects::{
+    SmartVolumeProcessor, SpatialProcessor, apply_volume_boost, db_to_linear, linear_to_db,
+};
+pub use eq::{ParametricEqProcessor, log_frequency_axis};
 
 /// Errors raised when validating or applying DSP parameters.
 #[derive(Debug, Error)]

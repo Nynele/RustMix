@@ -141,6 +141,7 @@ dependencies = [
 name = "rustmix-dsp"
 version = "0.1.0"
 dependencies = [
+ "rustmix-core",
  "thiserror",
 ]
 
