@@ -1,8 +1,11 @@
+mod channel_pages;
 mod theme;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Duration;
+
+use channel_pages::{AppPage, draw_channel_page, draw_page_tabs};
 
 use eframe::egui;
 use rustmix_audio::{
@@ -83,6 +86,7 @@ struct RustMixApp {
     sessions: Vec<AudioSession>,
     chat_mix: ChatMix,
     config: UiConfig,
+    active_page: AppPage,
     show_settings: bool,
     default_status: DefaultEndpointStatus,
     dragging_app: Option<DragPayload>,
@@ -114,6 +118,7 @@ impl RustMixApp {
             sessions: Vec::new(),
             chat_mix: ChatMix::default(),
             config,
+            active_page: AppPage::Mixer,
             show_settings: false,
             default_status: DefaultEndpointStatus::default(),
             dragging_app: None,
@@ -303,11 +308,7 @@ impl RustMixApp {
                             .color(accent),
                     );
                     ui.add_space(SP_MD);
-                    ui.label(
-                        egui::RichText::new("Every app. Its own channel.")
-                            .size(12.5)
-                            .color(Palette::TEXT_DIM),
-                    );
+                    draw_page_tabs(ui, &mut self.active_page, accent, self.config.accent_rgb);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let settings_stroke = if self.show_settings {
                             accent
@@ -860,8 +861,29 @@ impl eframe::App for RustMixApp {
         self.poll_events();
         self.draw_top_bar(ctx);
         self.draw_default_device_banner(ctx);
-        self.draw_chatmix_bar(ctx);
-        self.draw_mixer_columns(ctx);
+        match self.active_page {
+            AppPage::Mixer => {
+                self.draw_chatmix_bar(ctx);
+                self.draw_mixer_columns(ctx);
+            }
+            AppPage::Channel(channel_id) => {
+                let accent = accent_color(self.config.accent_rgb);
+                let mut pages_dirty = false;
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(Palette::BG)
+                            .inner_margin(egui::Margin::symmetric(SP_XL, SP_LG)),
+                    )
+                    .show(ctx, |ui| {
+                        pages_dirty =
+                            draw_channel_page(ui, channel_id, &mut self.config.pages, accent);
+                    });
+                if pages_dirty && let Err(err) = self.config.save() {
+                    self.last_error = Some(err);
+                }
+            }
+        }
         self.draw_settings_window(ctx);
 
         ctx.request_repaint_after(Duration::from_millis(250));

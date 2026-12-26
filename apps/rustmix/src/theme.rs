@@ -6,6 +6,8 @@ use eframe::egui;
 use rustmix_core::ChannelId;
 use serde::{Deserialize, Serialize};
 
+use crate::channel_pages::ChannelPagesState;
+
 const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo.png");
 
 /// Preset theme accent color option.
@@ -45,12 +47,15 @@ pub const ACCENT_PRESETS: &[AccentPreset] = &[
 ];
 
 /// Persistent UI preferences stored in the user's config directory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiConfig {
     pub accent_rgb: [u8; 3],
     /// Saved per-app channel assignments keyed by normalized app name.
     #[serde(default)]
     pub assignments: HashMap<String, ChannelId>,
+    /// Per-channel EQ, Spatial, Mic, and preset state.
+    #[serde(default)]
+    pub pages: ChannelPagesState,
 }
 
 impl Default for UiConfig {
@@ -58,6 +63,7 @@ impl Default for UiConfig {
         Self {
             accent_rgb: DEFAULT_ACCENT,
             assignments: HashMap::new(),
+            pages: ChannelPagesState::default(),
         }
     }
 }
@@ -246,6 +252,7 @@ mod tests {
         let cfg = UiConfig {
             accent_rgb: [86, 176, 255],
             assignments,
+            pages: ChannelPagesState::default(),
         };
         let raw = serde_json::to_string(&cfg).expect("serialize");
         let parsed: UiConfig = serde_json::from_str(&raw).expect("deserialize");
