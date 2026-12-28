@@ -466,6 +466,25 @@ impl DeviceManagerState {
         self.move_priority_to_target(channel, name, &target_name);
     }
 
+    /// Promote a non-excluded physical device to the front of `channel`'s priority list
+    /// so manual selections stick across hotplug and restarts.
+    pub fn promote_priority(&mut self, channel: ChannelId, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || is_virtual_rustmix_device(trimmed) || self.is_excluded(trimmed) {
+            return;
+        }
+        let list = self.channel_priority.entry(channel).or_default();
+        if let Some(pos) = list.iter().position(|n| n.eq_ignore_ascii_case(trimmed)) {
+            if pos == 0 {
+                return;
+            }
+            let item = list.remove(pos);
+            list.insert(0, item);
+        } else {
+            list.insert(0, trimmed.to_owned());
+        }
+    }
+
     /// Choose the highest-priority connected, non-excluded physical device for `channel`.
     pub fn resolve_best_device(
         &self,
@@ -853,5 +872,68 @@ mod tests {
                 .iter()
                 .any(|e| e.name == "Headphones" && e.connected)
         );
+    }
+
+    #[test]
+    fn promote_priority_moves_device_to_front_and_skips_excluded_or_virtual() {
+        let mut dm = DeviceManagerState::default();
+        dm.sync_connected_devices(
+            &[
+                "Realtek HD Audio 2nd output".to_owned(),
+                "Headphones (Krom)".to_owned(),
+                "Speakers (RustMix - Game)".to_owned(),
+            ],
+            &[],
+        );
+        dm.exclude_device("Speakers (Excluded)");
+
+        dm.promote_priority(ChannelId::Master, "Headphones (Krom)");
+        assert_eq!(
+            dm.channel_priority[&ChannelId::Master][0],
+            "Headphones (Krom)"
+        );
+
+        // Excluded and virtual devices must not jump to front.
+        dm.promote_priority(ChannelId::Master, "Speakers (Excluded)");
+        dm.promote_priority(ChannelId::Master, "Speakers (RustMix - Game)");
+        assert_eq!(
+            dm.channel_priority[&ChannelId::Master][0],
+            "Headphones (Krom)"
+        );
+    }
+
+    #[test]
+    fn live_sync_after_merge_refreshes_stale_playback_history_connected() {
+        let mut dm = DeviceManagerState::default();
+        // Merge reports Realtek as connected (stale endpoint metadata).
+        dm.merge_all_endpoints_with_bus(
+            &[
+                (
+                    "Realtek HD Audio 2nd output".to_owned(),
+                    true,
+                    "HDAUDIO".to_owned(),
+                ),
+                ("Headphones (Krom)".to_owned(), true, "USB".to_owned()),
+            ],
+            &[],
+        );
+        // Live active enumeration shows only Krom is plugged in.
+        dm.sync_connected_devices_partial(Some(&["Headphones (Krom)".to_owned()]), None);
+
+        let realtek = dm
+            .playback_history
+            .iter()
+            .find(|e| e.name == "Realtek HD Audio 2nd output")
+            .expect("realtek in history");
+        let krom = dm
+            .playback_history
+            .iter()
+            .find(|e| e.name == "Headphones (Krom)")
+            .expect("krom in history");
+        assert!(
+            !realtek.connected,
+            "unplugged Realtek must be marked disconnected"
+        );
+        assert!(krom.connected, "live Krom must stay connected");
     }
 }

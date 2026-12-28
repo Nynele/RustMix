@@ -791,6 +791,7 @@ impl RustMixWinUi {
     /// Apply Device Manager priority across all channels and rebind the physical WASAPI bridge.
     ///
     /// Runs whenever a device disconnects, reconnects, is excluded/restored, or priority changes.
+    /// Keeps `selected_device_idx`, `config.selected_devices`, and the live bridge unified.
     fn apply_device_manager_priority_all_channels(&mut self) {
         if !self.config.device_manager.auto_switch_fallback {
             return;
@@ -802,49 +803,37 @@ impl RustMixWinUi {
             .map(|d| d.name.clone())
             .collect();
 
-        for ch in [
-            ChannelId::Master,
-            ChannelId::Game,
-            ChannelId::Chat,
-            ChannelId::Media,
-            ChannelId::Aux,
-        ] {
-            if let Some(best) = self
-                .config
-                .device_manager
-                .resolve_best_device(ch, &live_pb_names)
-                && let Some(pos) = self.devices.iter().position(|d| d.name == best)
-            {
-                let changed = self.selected_device_idx.get(&ch).copied() != Some(pos);
-                if changed {
+        let mut config_dirty = false;
+
+        // Single physical output bridge follows Master priority; align all playback channels
+        // to that effective device so Mixer labels, Settings, and bridge always agree.
+        let effective_pb_pos = self
+            .config
+            .device_manager
+            .resolve_best_device(ChannelId::Master, &live_pb_names)
+            .and_then(|best| self.devices.iter().position(|d| d.name == best));
+        if let Some(pos) = effective_pb_pos {
+            let dev = self.devices[pos].clone();
+            for ch in [
+                ChannelId::Master,
+                ChannelId::Game,
+                ChannelId::Chat,
+                ChannelId::Media,
+                ChannelId::Aux,
+            ] {
+                let idx_changed = self.selected_device_idx.get(&ch).copied() != Some(pos);
+                if idx_changed {
                     self.selected_device_idx.insert(ch, pos);
-                    if ch == ChannelId::Master
-                        && let Some(dsp) = self.dsp.as_ref()
-                    {
-                        let dev = &self.devices[pos];
-                        let cur_bridge_id = dsp
-                            .target_output
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .as_ref()
-                            .map(|(id, _)| id.clone());
-                        if cur_bridge_id.as_deref() != Some(dev.id.as_str()) {
-                            dsp.set_physical_output(dev.id.clone(), dev.name.clone());
-                            log_line(&format!(
-                                "[device-manager] auto-switched bridge output -> \"{}\"",
-                                dev.name
-                            ));
-                        }
-                    } else {
-                        log_line(&format!(
-                            "[device-manager] auto-switched {ch:?} -> \"{}\"",
-                            self.devices[pos].name
-                        ));
-                    }
-                } else if ch == ChannelId::Master
+                }
+                let id_changed = self.config.selected_devices.get(&ch).map(String::as_str)
+                    != Some(dev.id.as_str());
+                if id_changed {
+                    self.config.selected_devices.insert(ch, dev.id.clone());
+                    config_dirty = true;
+                }
+                if ch == ChannelId::Master
                     && let Some(dsp) = self.dsp.as_ref()
                 {
-                    let dev = &self.devices[pos];
                     let cur_bridge_id = dsp
                         .target_output
                         .lock()
@@ -853,11 +842,21 @@ impl RustMixWinUi {
                         .map(|(id, _)| id.clone());
                     if cur_bridge_id.as_deref() != Some(dev.id.as_str()) {
                         dsp.set_physical_output(dev.id.clone(), dev.name.clone());
+                        let verb = if idx_changed {
+                            "auto-switched"
+                        } else {
+                            "rebound"
+                        };
                         log_line(&format!(
-                            "[device-manager] rebound bridge output -> \"{}\"",
+                            "[device-manager] {verb} bridge output -> \"{}\"",
                             dev.name
                         ));
                     }
+                } else if idx_changed {
+                    log_line(&format!(
+                        "[device-manager] auto-switched {ch:?} -> \"{}\"",
+                        dev.name
+                    ));
                 }
             }
         }
@@ -868,18 +867,34 @@ impl RustMixWinUi {
             .resolve_best_device(ChannelId::Mic, &live_cap_names)
             && let Some(pos) = self.capture_devices.iter().position(|d| d.name == best)
         {
-            let changed = self.selected_device_idx.get(&ChannelId::Mic).copied() != Some(pos);
-            if changed {
+            let dev = self.capture_devices[pos].clone();
+            let idx_changed = self.selected_device_idx.get(&ChannelId::Mic).copied() != Some(pos);
+            if idx_changed {
                 self.selected_device_idx.insert(ChannelId::Mic, pos);
-                if let Some(dsp) = self.dsp.as_ref() {
-                    let dev = &self.capture_devices[pos];
-                    dsp.set_physical_mic(dev.id.clone(), dev.name.clone());
-                    log_line(&format!(
-                        "[device-manager] auto-switched Mic -> \"{}\"",
-                        dev.name
-                    ));
-                }
             }
+            let id_changed = self
+                .config
+                .selected_devices
+                .get(&ChannelId::Mic)
+                .map(String::as_str)
+                != Some(dev.id.as_str());
+            if id_changed {
+                self.config
+                    .selected_devices
+                    .insert(ChannelId::Mic, dev.id.clone());
+                config_dirty = true;
+            }
+            if idx_changed && let Some(dsp) = self.dsp.as_ref() {
+                dsp.set_physical_mic(dev.id.clone(), dev.name.clone());
+                log_line(&format!(
+                    "[device-manager] auto-switched Mic -> \"{}\"",
+                    dev.name
+                ));
+            }
+        }
+
+        if config_dirty {
+            self.config.save();
         }
     }
 
@@ -1013,13 +1028,9 @@ impl RustMixWinUi {
                     .map(|d| d.name.clone())
                     .collect()
             });
-            self.config.device_manager.sync_connected_devices_partial(
-                live_playback_names.as_deref(),
-                live_capture_names.as_deref(),
-            );
-            // Also merge ALL Windows endpoint states (incl. disconnected/non-present Bluetooth devices)
-            // with bus/interface metadata for accurate Windows-style connector icons, only for
-            // the flow(s) that refreshed successfully.
+            // Merge ALL Windows endpoint states first (incl. disconnected/non-present Bluetooth
+            // devices and bus/interface metadata for connector icons), then re-apply live active
+            // enumeration so `playback_history`/`capture_history` connected flags stay exact.
             let all_pb = playback_ok
                 .then(|| rustmix_audio::enumerate_all_endpoints_with_bus(false).ok())
                 .flatten();
@@ -1029,6 +1040,10 @@ impl RustMixWinUi {
             self.config
                 .device_manager
                 .merge_endpoints_with_bus_partial(all_pb.as_deref(), all_cap.as_deref());
+            self.config.device_manager.sync_connected_devices_partial(
+                live_playback_names.as_deref(),
+                live_capture_names.as_deref(),
+            );
         }
 
         if let Ok(status) = audio.check_rustmix_defaults() {
@@ -4924,6 +4939,48 @@ impl RustMixWinUi {
         let entries = dm.priority_entries_for(self.dm_channel);
         let total = entries.len();
         let active_ch = self.dm_channel;
+
+        // Unify "Current" badge with the real active physical bridge device (Master for all
+        // playback channels until independent per-channel outputs exist, Mic for capture).
+        let active_bridge_name: Option<String> = if active_ch == ChannelId::Mic {
+            self.dsp
+                .as_ref()
+                .and_then(|dsp| {
+                    dsp.target_mic
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .map(|(_, name)| name.clone())
+                })
+                .or_else(|| {
+                    self.selected_device_idx
+                        .get(&ChannelId::Mic)
+                        .and_then(|&i| self.capture_devices.get(i))
+                        .map(|d| d.name.clone())
+                })
+        } else {
+            self.dsp
+                .as_ref()
+                .and_then(|dsp| {
+                    dsp.target_output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .map(|(_, name)| name.clone())
+                })
+                .or_else(|| {
+                    self.selected_device_idx
+                        .get(&ChannelId::Master)
+                        .and_then(|&i| self.devices.get(i))
+                        .map(|d| d.name.clone())
+                })
+        };
+        let active_entry_idx: Option<usize> = active_bridge_name.as_deref().and_then(|name| {
+            entries
+                .iter()
+                .position(|e| e.connected && e.name.eq_ignore_ascii_case(name))
+        });
+        let mut next_assigned = false;
         let mut connected_seen = 0usize;
 
         let mut priority_rows: Vec<View> = Vec::with_capacity(entries.len().max(1));
@@ -4957,10 +5014,21 @@ impl RustMixWinUi {
                 let connector = entry.connector;
                 let role_badge = if entry.connected {
                     connected_seen += 1;
-                    match connected_seen {
-                        1 => Some(lang.tr("Current", "Actual")),
-                        2 => Some(lang.tr("Next", "Siguiente")),
-                        _ => None,
+                    if let Some(curr_idx) = active_entry_idx {
+                        if idx == curr_idx {
+                            Some(lang.tr("Current", "Actual"))
+                        } else if !next_assigned {
+                            next_assigned = true;
+                            Some(lang.tr("Next", "Siguiente"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        match connected_seen {
+                            1 => Some(lang.tr("Current", "Actual")),
+                            2 => Some(lang.tr("Next", "Siguiente")),
+                            _ => None,
+                        }
                     }
                 } else {
                     Some(lang.tr("Disconnected", "Desconectado"))
@@ -6588,16 +6656,19 @@ impl Component for RustMixWinUi {
                             .iter()
                             .map(|d| d.name.clone())
                             .collect();
-                        self.config
-                            .device_manager
-                            .sync_connected_devices(&live_pb_names, &live_cap_names);
                         let all_pb = rustmix_audio::enumerate_all_endpoints_with_bus(false)
                             .unwrap_or_default();
                         let all_cap = rustmix_audio::enumerate_all_endpoints_with_bus(true)
                             .unwrap_or_default();
+                        // Merge full endpoint metadata first (for disconnected BT & connector icons),
+                        // then re-apply live connected truth so unplugged devices are never stale.
                         self.config
                             .device_manager
                             .merge_all_endpoints_with_bus(&all_pb, &all_cap);
+                        self.config.device_manager.sync_connected_devices_partial(
+                            Some(&live_pb_names),
+                            Some(&live_cap_names),
+                        );
                         self.apply_device_manager_priority_all_channels();
                     }
                 }
@@ -7604,7 +7675,7 @@ impl Component for RustMixWinUi {
                 } else {
                     &self.devices
                 };
-                if let Some(dev) = list.get(index) {
+                if let Some(dev) = list.get(index).cloned() {
                     if !is_virtual_device(&dev.name)
                         && let Some(dsp) = self.dsp.as_ref()
                     {
@@ -7615,6 +7686,27 @@ impl Component for RustMixWinUi {
                         }
                     }
                     self.config.selected_devices.insert(id, dev.id.clone());
+                    if !is_virtual_device(&dev.name) {
+                        self.config.device_manager.promote_priority(id, &dev.name);
+                        // Single physical output bridge follows Master priority; keep all playback
+                        // channels aligned so hotplug/restart never reverts the manual selection.
+                        if id != ChannelId::Mic {
+                            self.config
+                                .device_manager
+                                .promote_priority(ChannelId::Master, &dev.name);
+                            for ch in [
+                                ChannelId::Master,
+                                ChannelId::Game,
+                                ChannelId::Chat,
+                                ChannelId::Media,
+                                ChannelId::Aux,
+                            ] {
+                                self.selected_device_idx.insert(ch, index);
+                                self.config.selected_devices.insert(ch, dev.id.clone());
+                            }
+                        }
+                    }
+                    self.config.save();
                     save_config = true;
                 }
             }
