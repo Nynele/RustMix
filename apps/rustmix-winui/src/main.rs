@@ -397,7 +397,12 @@ impl WinUiConfig {
 
     fn capture_states(&mut self, states: &[ChannelState]) {
         for st in states {
-            self.channel_volumes.entry(st.id).or_insert(st.volume());
+            let live = st.volume();
+            let entry = self.channel_volumes.entry(st.id).or_insert(live);
+            // Preserve >100% boost values when ChannelState::volume() is clamped at 1.0.
+            if !(*entry > 1.005 && live >= 0.995) {
+                *entry = live;
+            }
             self.channel_mutes.insert(st.id, st.muted);
         }
     }
@@ -10748,8 +10753,26 @@ impl Application for RustMixApp {
                 }
             }
             AppMsg::TrayMenu(key) => {
-                if key == Key::from("restart") {
+                if key == Key::from("open") {
+                    context.show_window("main");
+                } else if key == Key::from("quick") {
+                    if let Some(anchor) = native_tray::take_last_anchor() {
+                        self.flyout_anchor = Some(anchor);
+                    }
+                    self.rev = self.rev.wrapping_add(1);
+                    context.show_window("tray_flyout");
+                } else if key == Key::from("restart") {
                     self.flush_config_now();
+                    {
+                        let shared = self.shared.borrow();
+                        log_line(&format!(
+                            "[restart] flushed selected_devices={} volumes={} mutes={} chatmix={:.2}",
+                            shared.config.selected_devices.len(),
+                            shared.config.channel_volumes.len(),
+                            shared.config.channel_mutes.len(),
+                            shared.config.chat_mix_balance
+                        ));
+                    }
                     native_tray::remove();
                     if spawn_restart_self() {
                         context.exit();
@@ -10947,13 +10970,16 @@ mod native_tray {
     const SM_CYSMICON: i32 = 50;
 
     const MF_STRING: u32 = 0x0000_0000;
+    const MF_SEPARATOR: u32 = 0x0000_0800;
     const TPM_RIGHTBUTTON: u32 = 0x0002;
     const TPM_BOTTOMALIGN: u32 = 0x0020;
     const TPM_NONOTIFY: u32 = 0x0080;
     const TPM_RETURNCMD: u32 = 0x0100;
 
-    const IDM_RESTART: usize = 1001;
-    const IDM_QUIT: usize = 1002;
+    const IDM_OPEN: usize = 1001;
+    const IDM_QUICK: usize = 1002;
+    const IDM_RESTART: usize = 1003;
+    const IDM_QUIT: usize = 1004;
 
     const HWND_MESSAGE: Hwnd = (-3isize) as Hwnd;
     const PREFERRED_APP_MODE_ALLOW_DARK: i32 = 1;
@@ -11069,6 +11095,7 @@ mod native_tray {
         taskbar_created_msg: u32,
         uxtheme_ready: bool,
         flush_menu_themes: Option<unsafe extern "system" fn()>,
+        last_menu_anchor: Option<ScreenPoint>,
     }
 
     thread_local! {
@@ -11081,6 +11108,7 @@ mod native_tray {
             taskbar_created_msg: 0,
             uxtheme_ready: false,
             flush_menu_themes: None,
+            last_menu_anchor: None,
         });
     }
 
@@ -11213,13 +11241,21 @@ mod native_tray {
             if menu.is_null() {
                 return;
             }
+            let open_text = wide(lang.tr("Open RustMix", "Abrir RustMix"));
+            let quick_text = wide(lang.tr("Quick mixer", "Mezclador rápido"));
             let restart_text = wide(lang.tr("Restart RustMix", "Reiniciar RustMix"));
             let quit_text = wide(lang.tr("Quit", "Salir"));
+            AppendMenuW(menu, MF_STRING, IDM_OPEN, open_text.as_ptr());
+            AppendMenuW(menu, MF_STRING, IDM_QUICK, quick_text.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             AppendMenuW(menu, MF_STRING, IDM_RESTART, restart_text.as_ptr());
             AppendMenuW(menu, MF_STRING, IDM_QUIT, quit_text.as_ptr());
 
             let mut pt = Point { x: 0, y: 0 };
             GetCursorPos(&mut pt);
+            TRAY_STATE.with(|cell| {
+                cell.borrow_mut().last_menu_anchor = Some(ScreenPoint::new(pt.x, pt.y));
+            });
             SetForegroundWindow(hwnd as isize);
             let cmd = TrackPopupMenuEx(
                 menu,
@@ -11233,6 +11269,8 @@ mod native_tray {
             DestroyMenu(menu);
 
             let key = match usize::try_from(cmd).ok() {
+                Some(IDM_OPEN) => Some("open"),
+                Some(IDM_QUICK) => Some("quick"),
                 Some(IDM_RESTART) => Some("restart"),
                 Some(IDM_QUIT) => Some("quit"),
                 _ => None,
@@ -11368,6 +11406,10 @@ mod native_tray {
         false
     }
 
+    pub fn take_last_anchor() -> Option<ScreenPoint> {
+        TRAY_STATE.with(|cell| cell.borrow_mut().last_menu_anchor.take())
+    }
+
     pub fn remove() {
         TRAY_STATE.with(|cell| {
             let mut st = cell.borrow_mut();
@@ -11389,6 +11431,9 @@ mod native_tray {
     pub fn sync(_enabled: bool, _icon_path: Option<String>, _lang: AppLanguage) {}
     pub fn hide_keepalive_window() -> bool {
         true
+    }
+    pub fn take_last_anchor() -> Option<ScreenPoint> {
+        None
     }
     pub fn remove() {}
 }
