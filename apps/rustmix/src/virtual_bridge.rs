@@ -9,13 +9,15 @@
 
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustmix_audio::{AudioCaptureStream, AudioDevice, AudioRenderStream};
 use rustmix_core::{ChannelEffects, ParametricEq};
 use rustmix_dsp::{
-    MicDspChain, MicDspConfig, MicMeters, MicTestRecorder, ParametricEqProcessor,
-    SmartVolumeProcessor, SpatialProcessor, TestLoopbackState, apply_volume_boost,
+    HrtfStereoRenderer, MicDspChain, MicDspConfig, MicMeters, MicTestRecorder,
+    ParametricEqProcessor, SmartVolumeProcessor, SpatialProcessor, TestLoopbackState,
+    apply_volume_boost,
 };
 use rustmix_virtual::{
     BridgeControlsState, ChannelDspHook, DEFAULT_SAMPLE_RATE, HostConfig, MicDspHook, PcmSink,
@@ -338,12 +340,32 @@ impl PcmSource for WasapiSourceAdapter {
     }
 }
 
-/// Shared live handles to per-channel EQ, effects, Mic DSP, waveform, test tones,
-/// Mic test loopback, and physical endpoint selections plugged into [`VirtualAudioHost`].
+/// Maximum number of retired HRTF renderers buffered before off-thread reclamation.
+pub const HRTF_RETIRED_CAPACITY: usize = 16;
+
+/// Pending swap command for a channel's real-time HRTF renderer.
+///
+/// Built entirely off the audio thread; `renderer: Some(r)` installs a new SOFA/HRTF
+/// renderer tagged with `generation`, and `renderer: None` reverts the channel to Classic.
+pub struct HrtfRendererUpdate {
+    pub generation: u64,
+    pub renderer: Option<Box<HrtfStereoRenderer>>,
+}
+
+/// Shared live handles to per-channel EQ, effects, HRTF renderers, Mic DSP, waveform,
+/// test tones, Mic test loopback, and physical endpoint selections plugged into [`VirtualAudioHost`].
 #[derive(Clone)]
 pub struct DspHookControls {
     pub channel_eqs: Arc<Mutex<[ParametricEq; 4]>>,
     pub channel_effects: Arc<Mutex<[ChannelEffects; 4]>>,
+    pub channel_hrtf_updates: Arc<Mutex<[Option<HrtfRendererUpdate>; 4]>>,
+    // Store Boxed renderers so retiring moves a single pointer on the audio thread
+    // instead of copying the entire renderer state struct.
+    #[allow(clippy::vec_box)]
+    pub channel_hrtf_retired: Arc<Mutex<Vec<Box<HrtfStereoRenderer>>>>,
+    pub channel_hrtf_expected_gen: Arc<[AtomicU64; 4]>,
+    pub channel_hrtf_active_gen: Arc<[AtomicU64; 4]>,
+    pub channel_hrtf_retired_pending: Arc<AtomicBool>,
     pub mic_config: Arc<Mutex<MicDspConfig>>,
     pub mic_waveform: Arc<Mutex<VecDeque<f32>>>,
     pub mic_meters: Arc<Mutex<MicMeters>>,
@@ -367,6 +389,21 @@ impl Default for DspHookControls {
                 ParametricEq::flat(),
             ])),
             channel_effects: Arc::new(Mutex::new([ChannelEffects::default(); 4])),
+            channel_hrtf_updates: Arc::new(Mutex::new([None, None, None, None])),
+            channel_hrtf_retired: Arc::new(Mutex::new(Vec::with_capacity(HRTF_RETIRED_CAPACITY))),
+            channel_hrtf_expected_gen: Arc::new([
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ]),
+            channel_hrtf_active_gen: Arc::new([
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ]),
+            channel_hrtf_retired_pending: Arc::new(AtomicBool::new(false)),
             mic_config: Arc::new(Mutex::new(MicDspConfig::default())),
             mic_waveform: Arc::new(Mutex::new(wf)),
             mic_meters: Arc::new(Mutex::new(MicMeters::default())),
@@ -381,6 +418,84 @@ impl Default for DspHookControls {
 }
 
 impl DspHookControls {
+    /// Set the expected HRTF generation for `channel_idx` so the audio thread
+    /// falls back to Classic immediately when a preset/path switch is pending.
+    pub fn set_channel_hrtf_expected_gen(&self, channel_idx: usize, generation: u64) {
+        if channel_idx >= 4 {
+            return;
+        }
+        self.channel_hrtf_expected_gen[channel_idx].store(generation, Ordering::Release);
+    }
+
+    pub fn channel_hrtf_expected_gen(&self, channel_idx: usize) -> u64 {
+        if channel_idx >= 4 {
+            return 0;
+        }
+        self.channel_hrtf_expected_gen[channel_idx].load(Ordering::Acquire)
+    }
+
+    pub fn channel_hrtf_active_gen(&self, channel_idx: usize) -> u64 {
+        if channel_idx >= 4 {
+            return 0;
+        }
+        self.channel_hrtf_active_gen[channel_idx].load(Ordering::Acquire)
+    }
+
+    /// Return whether retired HRTF renderers are waiting to be destroyed off-thread.
+    pub fn has_retired_hrtf(&self) -> bool {
+        self.channel_hrtf_retired_pending.load(Ordering::Acquire)
+    }
+
+    /// Drain and destroy retired HRTF renderers on a worker or UI thread without
+    /// shrinking the preallocated retirement buffer.
+    pub fn drain_retired_hrtf(&self) -> usize {
+        self.channel_hrtf_retired_pending
+            .store(false, Ordering::Release);
+        let mut to_drop = Vec::new();
+        if let Ok(mut guard) = self.channel_hrtf_retired.lock() {
+            to_drop.extend(guard.drain(..));
+        }
+        let count = to_drop.len();
+        drop(to_drop);
+        count
+    }
+
+    /// Queue a pre-built HRTF renderer (or `None` to revert to Classic) tagged with
+    /// `generation` for `channel_idx`. Safe to call from UI/worker threads; the audio
+    /// thread swaps via non-blocking `try_lock` and retires the old renderer off-thread.
+    pub fn set_channel_hrtf_with_gen(
+        &self,
+        channel_idx: usize,
+        generation: u64,
+        renderer: Option<Box<HrtfStereoRenderer>>,
+    ) {
+        if channel_idx >= 4 {
+            return;
+        }
+        let _ = self.drain_retired_hrtf();
+        let expected = self.channel_hrtf_expected_gen[channel_idx].load(Ordering::Acquire);
+        if generation != 0 && generation < expected {
+            drop(renderer);
+            return;
+        }
+        let replaced = if let Ok(mut guard) = self.channel_hrtf_updates.lock() {
+            guard[channel_idx].replace(HrtfRendererUpdate {
+                generation,
+                renderer,
+            })
+        } else {
+            None
+        };
+        drop(replaced);
+    }
+
+    /// Queue a pre-built HRTF renderer (or `None` to revert to Classic) for `channel_idx`
+    /// using the channel's current expected generation.
+    pub fn set_channel_hrtf(&self, channel_idx: usize, renderer: Option<Box<HrtfStereoRenderer>>) {
+        let expected = self.channel_hrtf_expected_gen(channel_idx);
+        self.set_channel_hrtf_with_gen(channel_idx, expected, renderer);
+    }
+
     pub fn set_physical_output(&self, id: String, name: String) {
         if is_virtual_device(&name) {
             return;
@@ -674,6 +789,11 @@ where
     // Per-channel playback DSP processors (48 kHz stereo): EQ + Spatial + Boost + Smart Volume.
     let eq_shared = Arc::clone(&dsp_controls.channel_eqs);
     let fx_shared = Arc::clone(&dsp_controls.channel_effects);
+    let hrtf_shared = Arc::clone(&dsp_controls.channel_hrtf_updates);
+    let hrtf_retired_shared = Arc::clone(&dsp_controls.channel_hrtf_retired);
+    let hrtf_expected_shared = Arc::clone(&dsp_controls.channel_hrtf_expected_gen);
+    let hrtf_active_shared = Arc::clone(&dsp_controls.channel_hrtf_active_gen);
+    let hrtf_retired_pending = Arc::clone(&dsp_controls.channel_hrtf_retired_pending);
     let tone_shared = Arc::clone(&dsp_controls.test_tone);
     let mic_play_shared = Arc::clone(&dsp_controls.mic_playback_queue);
 
@@ -725,6 +845,29 @@ where
             last_fxs[idx] = guard[idx];
         }
 
+        // Swap in any newly prepared SOFA/HRTF renderer without blocking, allocating,
+        // or dropping boxed renderers on the audio thread.
+        let expected_gen = hrtf_expected_shared[idx].load(Ordering::Acquire);
+        if let Ok(mut guard) = hrtf_shared.try_lock()
+            && guard[idx].is_some()
+            && let Ok(mut retired) = hrtf_retired_shared.try_lock()
+            && retired.len() < retired.capacity()
+            && let Some(update) = guard[idx].take()
+        {
+            if update.generation == 0 || update.generation >= expected_gen {
+                if let Some(old) = spatial_procs[idx]
+                    .set_hrtf_renderer_with_gen(update.renderer, update.generation)
+                {
+                    retired.push(old);
+                    hrtf_retired_pending.store(true, Ordering::Release);
+                }
+                hrtf_active_shared[idx].store(update.generation, Ordering::Release);
+            } else if let Some(stale) = update.renderer {
+                retired.push(stale);
+                hrtf_retired_pending.store(true, Ordering::Release);
+            }
+        }
+
         // Inject short test tone into this channel before DSP when triggered from UI.
         if let Ok(mut guard) = tone_shared.try_lock()
             && let Some(ref mut tone) = *guard
@@ -738,7 +881,7 @@ where
 
         // Real-time DSP chain for this playback channel.
         eq_procs[idx].process_interleaved(samples);
-        spatial_procs[idx].process_stereo(samples, &last_fxs[idx].spatial);
+        spatial_procs[idx].process_stereo_paired(samples, &last_fxs[idx].spatial, expected_gen);
         apply_volume_boost(samples, &last_fxs[idx].volume_boost);
         smart_procs[idx].process(samples, &last_fxs[idx].smart_volume);
 
@@ -888,4 +1031,57 @@ where
     .map_err(|e| e.to_string())?;
 
     Ok((host, dsp_controls))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustmix_core::{SpatialAudio, SpatialMode, SpatialPreset};
+    use rustmix_dsp::HrtfDataset;
+
+    #[test]
+    fn retired_hrtf_queue_drains_and_preserves_capacity() {
+        let controls = DspHookControls::default();
+        let ds = HrtfDataset::load_preset(SpatialPreset::MitKemarNormal, None, 48_000)
+            .expect("load normal pinna");
+        let params = SpatialAudio {
+            enabled: true,
+            mode: SpatialMode::Headphone,
+            preset: SpatialPreset::MitKemarNormal,
+            ..Default::default()
+        };
+        let renderer = Box::new(ds.build_renderer(&params).expect("build renderer"));
+
+        {
+            let mut retired = controls.channel_hrtf_retired.lock().expect("lock");
+            assert!(retired.capacity() >= HRTF_RETIRED_CAPACITY);
+            retired.push(renderer);
+            drop(retired);
+            controls
+                .channel_hrtf_retired_pending
+                .store(true, Ordering::Release);
+        }
+
+        assert!(controls.has_retired_hrtf());
+        assert_eq!(controls.drain_retired_hrtf(), 1);
+        assert!(!controls.has_retired_hrtf());
+        let retired = controls.channel_hrtf_retired.lock().expect("lock");
+        assert!(retired.is_empty());
+        assert!(retired.capacity() >= HRTF_RETIRED_CAPACITY);
+        drop(retired);
+    }
+
+    #[test]
+    fn stale_hrtf_generation_is_rejected() {
+        let controls = DspHookControls::default();
+        controls.set_channel_hrtf_expected_gen(0, 5);
+        controls.set_channel_hrtf_with_gen(0, 3, None);
+        let guard = controls.channel_hrtf_updates.lock().expect("lock");
+        assert!(guard[0].is_none());
+        drop(guard);
+
+        controls.set_channel_hrtf_with_gen(0, 5, None);
+        let guard = controls.channel_hrtf_updates.lock().expect("lock");
+        assert_eq!(guard[0].as_ref().map(|u| u.generation), Some(5));
+    }
 }

@@ -6,6 +6,7 @@
 pub mod biquad;
 pub mod effects;
 pub mod eq;
+pub mod hrtf;
 pub mod mic;
 pub mod mic_preset;
 
@@ -16,6 +17,11 @@ pub use effects::{
     SmartVolumeProcessor, SpatialProcessor, apply_volume_boost, db_to_linear, linear_to_db,
 };
 pub use eq::{ParametricEqProcessor, log_frequency_axis};
+pub use hrtf::{
+    HRTF_PARTITION_LEN, HrtfDataset, HrtfError, HrtfFilterUpdater, HrtfMetadata,
+    HrtfStereoRenderer, MAX_HRTF_DELAY_SECONDS, MAX_HRTF_FILTER_LEN, MAX_SOFA_FILE_BYTES,
+    virtual_speaker_azimuth_deg,
+};
 pub use mic::{
     AdaptiveNoiseSuppressor, BackgroundReductionConfig, CompressorConfig, ImpactReductionConfig,
     MicDspChain, MicDspConfig, MicMeters, MicTestRecorder, NoiseCancellationConfig,

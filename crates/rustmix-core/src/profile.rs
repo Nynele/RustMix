@@ -1,9 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
-use crate::channel::ChannelState;
+use crate::channel::{ChannelId, ChannelState};
 use crate::chatmix::ChatMix;
+use crate::effects::SpatialPresetConfig;
 use crate::routing::RoutingRule;
 
 fn deserialize_unique_channels<'de, D>(deserializer: D) -> Result<Vec<ChannelState>, D::Error>
@@ -31,6 +32,8 @@ pub struct Profile {
     pub channels: Vec<ChannelState>,
     pub chatmix: ChatMix,
     pub routing_rules: Vec<RoutingRule>,
+    #[serde(default)]
+    pub spatial_presets: BTreeMap<ChannelId, SpatialPresetConfig>,
 }
 
 impl Profile {
@@ -40,6 +43,7 @@ impl Profile {
             channels: Vec::new(),
             chatmix: ChatMix::default(),
             routing_rules: Vec::new(),
+            spatial_presets: BTreeMap::new(),
         }
     }
 }
@@ -53,6 +57,13 @@ mod tests {
     fn profile_roundtrips_through_json() {
         let mut profile = Profile::new("Default");
         profile.channels.push(ChannelState::new(ChannelId::Game));
+        profile.spatial_presets.insert(
+            ChannelId::Game,
+            SpatialPresetConfig {
+                preset: crate::effects::SpatialPreset::MitKemarLarge,
+                custom_sofa_path: None,
+            },
+        );
         let json = serde_json::to_string(&profile).expect("serialize");
         let decoded: Profile = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(profile, decoded);

@@ -1,11 +1,13 @@
-//! Pure-Rust implementations of per-channel audio effects (RMX-9).
+//! Pure-Rust implementations of per-channel audio effects (RMX-9, RMX-50).
 //!
 //! These processors operate solely on interleaved `f32` sample slices and carry
-//! no Windows COM dependency. Note: [`SpatialProcessor`] provides basic stereo
-//! width / crossfeed / distance filtering; it does NOT claim proprietary HRTF
-//! or virtual 7.1 surround processing.
+//! no Windows COM dependency. [`SpatialProcessor`] supports both the built-in
+//! Classic stereo width / crossfeed / distance processor and real-time binaural
+//! HRTF convolution via [`crate::hrtf::HrtfStereoRenderer`] (powered by `sofar`).
 
 use rustmix_core::{SmartVolume, SpatialAudio, SpatialMode, VolumeBoost};
+
+use crate::hrtf::HrtfStereoRenderer;
 
 /// Convert decibels to linear amplitude gain.
 pub fn db_to_linear(db: f32) -> f32 {
@@ -73,11 +75,15 @@ impl SmartVolumeProcessor {
     }
 }
 
-/// Basic stereo width / crossfeed / distance attenuation processor.
-#[derive(Debug, Clone, Default)]
+/// Spatial processor supporting both Classic stereo width/crossfeed and
+/// SOFA/HRTF binaural rendering (when an [`HrtfStereoRenderer`] is installed).
+#[derive(Debug, Default)]
 pub struct SpatialProcessor {
     lp_left: f32,
     lp_right: f32,
+    hrtf: Option<Box<HrtfStereoRenderer>>,
+    hrtf_gen: u64,
+    hrtf_was_active: bool,
 }
 
 impl SpatialProcessor {
@@ -85,19 +91,90 @@ impl SpatialProcessor {
         Self {
             lp_left: 0.0,
             lp_right: 0.0,
+            hrtf: None,
+            hrtf_gen: 0,
+            hrtf_was_active: false,
         }
     }
 
-    pub const fn reset(&mut self) {
+    /// Install or clear an active real-time HRTF renderer (returning the previous one
+    /// so the caller can drop it off the audio thread if desired).
+    pub const fn set_hrtf_renderer(
+        &mut self,
+        renderer: Option<Box<HrtfStereoRenderer>>,
+    ) -> Option<Box<HrtfStereoRenderer>> {
+        self.set_hrtf_renderer_with_gen(renderer, 0)
+    }
+
+    /// Install or clear an active real-time HRTF renderer tagged with `generation`
+    /// so stale renderers cannot run while a newer preset/path load is pending.
+    pub const fn set_hrtf_renderer_with_gen(
+        &mut self,
+        renderer: Option<Box<HrtfStereoRenderer>>,
+        generation: u64,
+    ) -> Option<Box<HrtfStereoRenderer>> {
+        self.hrtf_gen = if renderer.is_some() { generation } else { 0 };
+        self.hrtf_was_active = false;
+        std::mem::replace(&mut self.hrtf, renderer)
+    }
+
+    pub const fn hrtf_gen(&self) -> u64 {
+        self.hrtf_gen
+    }
+
+    pub const fn has_hrtf_renderer(&self) -> bool {
+        self.hrtf.is_some()
+    }
+
+    pub fn reset(&mut self) {
         self.lp_left = 0.0;
         self.lp_right = 0.0;
+        self.hrtf_was_active = false;
+        if let Some(ref mut r) = self.hrtf {
+            r.reset();
+        }
+    }
+
+    fn reset_hrtf_on_exit(&mut self) {
+        if self.hrtf_was_active {
+            self.hrtf_was_active = false;
+            if let Some(ref mut r) = self.hrtf {
+                r.reset();
+            }
+        }
     }
 
     /// Process interleaved stereo `[L, R, L, R, ...]` samples in place.
     pub fn process_stereo(&mut self, samples: &mut [f32], params: &SpatialAudio) {
+        self.process_stereo_paired(samples, params, 0);
+    }
+
+    /// Process interleaved stereo samples, requiring the installed HRTF renderer's
+    /// generation to match `expected_gen` (when `expected_gen != 0`).
+    ///
+    /// Falls back to Classic and resets HRTF convolution history whenever leaving the
+    /// active HRTF path.
+    pub fn process_stereo_paired(
+        &mut self,
+        samples: &mut [f32],
+        params: &SpatialAudio,
+        expected_gen: u64,
+    ) {
         if !params.enabled {
+            self.reset_hrtf_on_exit();
             return;
         }
+        let gen_matches = expected_gen == 0 || self.hrtf_gen == expected_gen;
+        if params.preset.is_hrtf()
+            && gen_matches
+            && let Some(ref mut hrtf) = self.hrtf
+        {
+            self.hrtf_was_active = true;
+            hrtf.process_stereo(samples, params);
+            return;
+        }
+        self.reset_hrtf_on_exit();
+        // Classic preset (or fallback while a custom SOFA dataset failed to load).
         // Tuning: -1.0 (Performance, tighter image) -> +1.0 (Immersion, wider image).
         let base_width = match params.mode {
             SpatialMode::Headphone => 1.0,
@@ -175,5 +252,97 @@ mod tests {
         for (a, b) in buf.iter().zip(expected.iter()) {
             assert!((a - b).abs() < f32::EPSILON);
         }
+    }
+
+    #[test]
+    fn leaving_hrtf_path_resets_convolver_history() {
+        use crate::hrtf::{HRTF_PARTITION_LEN, HrtfDataset};
+        use rustmix_core::SpatialPreset;
+
+        let ds = HrtfDataset::load_preset(SpatialPreset::MitKemarNormal, None, 48_000)
+            .expect("load normal pinna");
+        let hrtf_on = SpatialAudio {
+            enabled: true,
+            mode: SpatialMode::Headphone,
+            preset: SpatialPreset::MitKemarNormal,
+            tuning: 0.0,
+            distance: 0.25,
+        };
+        let mut proc = SpatialProcessor::new();
+        let renderer = ds.build_renderer(&hrtf_on).expect("build renderer");
+        let _ = proc.set_hrtf_renderer_with_gen(Some(Box::new(renderer)), 1);
+
+        // Prime HRTF convolver history with an impulse.
+        let mut impulse = vec![0.0_f32; HRTF_PARTITION_LEN * 4];
+        impulse[0] = 0.9;
+        impulse[1] = 0.9;
+        proc.process_stereo_paired(&mut impulse, &hrtf_on, 1);
+
+        // Disable spatial processing -> must reset HRTF history.
+        let mut bypass = [0.0_f32; 8];
+        proc.process_stereo_paired(
+            &mut bypass,
+            &SpatialAudio {
+                enabled: false,
+                ..hrtf_on
+            },
+            1,
+        );
+
+        // Re-enable with silence -> must not emit old convolution tail.
+        let mut silence = vec![0.0_f32; HRTF_PARTITION_LEN * 12];
+        proc.process_stereo_paired(&mut silence, &hrtf_on, 1);
+        let peak = silence.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+        assert!(
+            peak < 1e-6,
+            "expected clean silence after bypass, got {peak}"
+        );
+
+        // Prime again, switch to Classic, then back to HRTF.
+        impulse[0] = 0.9;
+        impulse[1] = 0.9;
+        proc.process_stereo_paired(&mut impulse, &hrtf_on, 1);
+        let classic = SpatialAudio {
+            preset: SpatialPreset::Classic,
+            ..hrtf_on
+        };
+        let mut classic_silence = vec![0.0_f32; HRTF_PARTITION_LEN * 2];
+        proc.process_stereo_paired(&mut classic_silence, &classic, 1);
+        let mut silence2 = vec![0.0_f32; HRTF_PARTITION_LEN * 12];
+        proc.process_stereo_paired(&mut silence2, &hrtf_on, 1);
+        let peak2 = silence2.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+        assert!(
+            peak2 < 1e-6,
+            "expected clean silence after Classic fallback, got {peak2}"
+        );
+    }
+
+    #[test]
+    fn mismatched_hrtf_generation_falls_back_to_classic() {
+        use crate::hrtf::{HRTF_PARTITION_LEN, HrtfDataset};
+        use rustmix_core::SpatialPreset;
+
+        let ds = HrtfDataset::load_preset(SpatialPreset::MitKemarNormal, None, 48_000)
+            .expect("load normal pinna");
+        let hrtf_params = SpatialAudio {
+            enabled: true,
+            mode: SpatialMode::Headphone,
+            preset: SpatialPreset::MitKemarLarge,
+            tuning: 0.0,
+            distance: 0.0,
+        };
+        let mut proc = SpatialProcessor::new();
+        let renderer = ds.build_renderer(&hrtf_params).expect("build renderer");
+        let _ = proc.set_hrtf_renderer_with_gen(Some(Box::new(renderer)), 1);
+
+        // Expected gen is 2 (pending load of MitKemarLarge); installed renderer is gen 1.
+        // Output must match Classic (immediate non-zero response on frame 0, unlike HRTF partition lag).
+        let mut buf = vec![0.5_f32; HRTF_PARTITION_LEN * 2];
+        proc.process_stereo_paired(&mut buf, &hrtf_params, 2);
+        assert!(
+            buf[0].abs() > 0.1,
+            "expected immediate Classic fallback output on frame 0, got {}",
+            buf[0]
+        );
     }
 }
