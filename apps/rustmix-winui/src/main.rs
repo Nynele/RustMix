@@ -8403,115 +8403,50 @@ impl RustMixWinUi {
         let accent = self.accent_color();
         let is_dark = self.config.effective_theme() != ThemeMode::Light;
 
-        let badge_bg = Color {
-            a: if is_dark { 36 } else { 24 },
-            r: accent.r,
-            g: accent.g,
-            b: accent.b,
-        };
-        let badge_border = Color {
-            a: if is_dark { 130 } else { 115 },
-            r: accent.r,
-            g: accent.g,
-            b: accent.b,
-        };
-        let chip_bg = if is_dark {
-            Color {
-                a: 18,
-                r: 255,
-                g: 255,
-                b: 255,
-            }
-        } else {
-            Color {
-                a: 12,
-                r: 0,
-                g: 0,
-                b: 0,
-            }
-        };
-        let chip_border = if is_dark {
-            Color {
-                a: 28,
-                r: 255,
-                g: 255,
-                b: 255,
-            }
-        } else {
-            Color {
-                a: 22,
-                r: 0,
-                g: 0,
-                b: 0,
-            }
-        };
         let primary_fg = if is_dark {
             Color {
-                a: 235,
-                r: 238,
-                g: 240,
-                b: 246,
+                a: 215,
+                r: 232,
+                g: 236,
+                b: 244,
             }
         } else {
             Color {
-                a: 235,
-                r: 28,
-                g: 32,
-                b: 40,
+                a: 225,
+                r: 32,
+                g: 36,
+                b: 44,
             }
         };
         let muted_fg = if is_dark {
             Color {
-                a: 175,
-                r: 196,
-                g: 202,
-                b: 214,
+                a: 150,
+                r: 192,
+                g: 198,
+                b: 210,
             }
         } else {
             Color {
-                a: 185,
-                r: 72,
-                g: 78,
-                b: 90,
+                a: 165,
+                r: 82,
+                g: 88,
+                b: 100,
             }
         };
-
-        let make_chip = |glyph: Option<&'static str>, text: String, fg: Color| -> View {
-            let mut items: Vec<View> = Vec::with_capacity(2);
-            if let Some(g) = glyph {
-                items.push(
-                    FontIcon::new()
-                        .glyph(g)
-                        .font_size(10.5)
-                        .foreground(muted_fg)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .into(),
-                );
+        let sep_fg = if is_dark {
+            Color {
+                a: 95,
+                r: 192,
+                g: 198,
+                b: 210,
             }
-            items.push(
-                TextBlock::new()
-                    .text(text)
-                    .font_size(11.0)
-                    .foreground(fg)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .into(),
-            );
-            Border::new()
-                .height(22.0)
-                .corner_radius(5.0)
-                .background(chip_bg)
-                .border_brush(chip_border)
-                .border_thickness(1.0)
-                .padding(windows_reactor::Thickness::new(7.0, 0.0, 7.0, 0.0))
-                .vertical_alignment(VerticalAlignment::Center)
-                .content(
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(5.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .children(items),
-                )
-                .into()
+        } else {
+            Color {
+                a: 110,
+                r: 82,
+                g: 88,
+                b: 100,
+            }
         };
 
         let branch = if info.branch.trim().is_empty() {
@@ -8525,63 +8460,64 @@ impl RustMixWinUi {
             info.commit.trim()
         };
 
-        let mut left_items: Vec<View> = vec![
-            Border::new()
-                .height(22.0)
-                .corner_radius(5.0)
-                .background(badge_bg)
-                .border_brush(badge_border)
-                .border_thickness(1.0)
-                .padding(windows_reactor::Thickness::new(8.0, 0.0, 8.0, 0.0))
+        let sep = || -> View {
+            TextBlock::new()
+                .text("·")
+                .font_size(11.5)
+                .foreground(sep_fg)
                 .vertical_alignment(VerticalAlignment::Center)
-                .content(
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(6.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .children((
-                            Ellipse::new()
-                                .width(6.0)
-                                .height(6.0)
-                                .fill(accent)
-                                .vertical_alignment(VerticalAlignment::Center),
-                            TextBlock::new()
-                                .text("Test build")
-                                .font_size(11.0)
-                                .foreground(accent)
-                                .vertical_alignment(VerticalAlignment::Center),
-                        )),
-                )
+                .into()
+        };
+
+        let mut left_items: Vec<View> = vec![
+            Ellipse::new()
+                .width(5.0)
+                .height(5.0)
+                .fill(accent)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+            TextBlock::new()
+                .text("Test build")
+                .font_size(11.5)
+                .foreground(accent)
+                .vertical_alignment(VerticalAlignment::Center)
                 .into(),
         ];
         if !info.pr.trim().is_empty() {
             let pr_label = format!("PR #{}", info.pr.trim().trim_start_matches('#'));
+            left_items.push(sep());
             left_items.push(
-                Border::new()
-                    .height(22.0)
-                    .corner_radius(5.0)
-                    .background(chip_bg)
-                    .border_brush(chip_border)
-                    .border_thickness(1.0)
-                    .padding(windows_reactor::Thickness::new(7.0, 0.0, 7.0, 0.0))
+                TextBlock::new()
+                    .text(pr_label)
+                    .font_size(11.5)
+                    .foreground(primary_fg)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .content(
-                        TextBlock::new()
-                            .text(pr_label)
-                            .font_size(11.0)
-                            .foreground(primary_fg)
-                            .vertical_alignment(VerticalAlignment::Center),
-                    )
                     .into(),
             );
         }
-        left_items.push(make_chip(Some("\u{E943}"), branch.to_owned(), primary_fg));
-        left_items.push(make_chip(None, commit.to_owned(), muted_fg));
+        left_items.push(sep());
+        left_items.push(
+            TextBlock::new()
+                .text(branch)
+                .font_size(11.5)
+                .foreground(muted_fg)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+        );
+        left_items.push(sep());
+        left_items.push(
+            TextBlock::new()
+                .text(commit)
+                .font_size(11.5)
+                .foreground(sep_fg)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+        );
 
         let left_header = StackPanel::new()
             .orientation(Orientation::Horizontal)
-            .spacing(6.0)
-            .margin(windows_reactor::Thickness::new(10.0, 0.0, 0.0, 0.0))
+            .spacing(7.0)
+            .margin(windows_reactor::Thickness::new(14.0, 0.0, 0.0, 0.0))
             .vertical_alignment(VerticalAlignment::Center)
             .children(left_items);
 
