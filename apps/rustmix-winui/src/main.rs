@@ -83,6 +83,8 @@ use windows_reactor::{
 };
 
 const DEFAULT_ACCENT: [u8; 3] = [245, 148, 66];
+/// Keep the Guide entry hidden until the hover-based setup guide (PR #32) is finished and approved.
+const SHOW_GUIDE_NAV: bool = false;
 const ACCENT_PRESETS: [(&str, [u8; 3]); 6] = [
     ("Rust", [245, 148, 66]),
     ("Blue", [0, 120, 212]),
@@ -5094,6 +5096,7 @@ impl RustMixWinUi {
             .into()
     }
 
+    #[allow(dead_code)]
     fn build_tutorial_page(&self, ctx: &ViewContext<Self>) -> View {
         let accent = self.accent_color();
         let is_dark = self.config.effective_theme() != ThemeMode::Light;
@@ -9089,7 +9092,8 @@ impl Component for RustMixWinUi {
             Page::Mixer => self.build_mixer_page(ctx),
             Page::Channel(ChannelId::Mic) => self.build_mic_page(ctx),
             Page::Channel(id) => self.build_playback_page(id, ctx),
-            Page::Tutorial => self.build_tutorial_page(ctx),
+            Page::Tutorial if SHOW_GUIDE_NAV => self.build_tutorial_page(ctx),
+            Page::Tutorial => self.build_mixer_page(ctx),
             Page::Changelog => self.build_changelog_page(ctx),
             Page::Settings => self.build_settings_page(ctx),
         };
@@ -9525,23 +9529,27 @@ impl Component for RustMixWinUi {
                                             }),
                                     )
                                     .into()
-                            } else {
+                            } else if SHOW_GUIDE_NAV {
                                 make_nav_row(
                                     "tutorial",
                                     lang.tr("Guide", "Guía"),
                                     "\u{E897}",
                                     Page::Tutorial,
                                 )
+                            } else {
+                                Border::new().into()
                             };
-                            vec![
-                                first_bottom,
-                                make_nav_row(
-                                    "settings",
-                                    lang.tr("Settings", "Ajustes"),
-                                    "\u{E713}",
-                                    Page::Settings,
-                                ),
-                            ]
+                            let settings_row = make_nav_row(
+                                "settings",
+                                lang.tr("Settings", "Ajustes"),
+                                "\u{E713}",
+                                Page::Settings,
+                            );
+                            if has_avail || SHOW_GUIDE_NAV {
+                                vec![first_bottom, settings_row]
+                            } else {
+                                vec![settings_row]
+                            }
                         }),
                     )),
             );
