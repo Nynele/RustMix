@@ -1113,6 +1113,7 @@ enum Msg {
     HoverDragColumn(ChannelId),
     EndDrag(Option<ChannelId>),
     RefreshAudio,
+    BannerAnimTick(u64),
     AutoSetDefaults,
     ChannelVolume {
         id: ChannelId,
@@ -1318,6 +1319,12 @@ struct RustMixWinUi {
     dragging_eq: Option<(ChannelId, usize)>,
     chat_mix: ChatMix,
     defaults: DefaultEndpointStatus,
+    defaults_checked: bool,
+    last_defaults_check: Option<Instant>,
+    banner_anim: f64,
+    banner_anim_gen: u64,
+    banner_anim_track: Option<(Instant, f64, f64)>,
+    banner_last_is_startup: bool,
     banner_note: Option<String>,
     pending_auto_defaults_until: Option<Instant>,
     pending_defaults_rx:
@@ -1469,46 +1476,22 @@ impl RustMixWinUi {
                 let changed = self.selected_device_idx.get(&ch).copied() != Some(pos);
                 if changed {
                     self.selected_device_idx.insert(ch, pos);
-                    if ch == ChannelId::Master
-                        && let Some(dsp) = self.dsp.as_ref()
-                    {
-                        let dev = &self.devices[pos];
-                        let cur_bridge_id = dsp
-                            .target_output
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .as_ref()
-                            .map(|(id, _)| id.clone());
-                        if cur_bridge_id.as_deref() != Some(dev.id.as_str()) {
-                            dsp.set_physical_output(dev.id.clone(), dev.name.clone());
-                            log_line(&format!(
-                                "[device-manager] auto-switched bridge output -> \"{}\"",
-                                dev.name
-                            ));
-                        }
-                    } else {
-                        log_line(&format!(
-                            "[device-manager] auto-switched {ch:?} -> \"{}\"",
-                            self.devices[pos].name
-                        ));
-                    }
-                } else if ch == ChannelId::Master
+                }
+                if ch == ChannelId::Master
                     && let Some(dsp) = self.dsp.as_ref()
                 {
                     let dev = &self.devices[pos];
-                    let cur_bridge_id = dsp
-                        .target_output
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .as_ref()
-                        .map(|(id, _)| id.clone());
-                    if cur_bridge_id.as_deref() != Some(dev.id.as_str()) {
-                        dsp.set_physical_output(dev.id.clone(), dev.name.clone());
-                        log_line(&format!(
-                            "[device-manager] rebound bridge output -> \"{}\"",
-                            dev.name
-                        ));
-                    }
+                    let label = if changed {
+                        "[device-manager] auto-switched bridge output"
+                    } else {
+                        "[device-manager] rebound bridge output"
+                    };
+                    rebind_bridge_output_if_needed(dsp, dev, label);
+                } else if changed {
+                    log_line(&format!(
+                        "[device-manager] auto-switched {ch:?} -> \"{}\"",
+                        self.devices[pos].name
+                    ));
                 }
             }
         }
@@ -1522,15 +1505,70 @@ impl RustMixWinUi {
             let changed = self.selected_device_idx.get(&ChannelId::Mic).copied() != Some(pos);
             if changed {
                 self.selected_device_idx.insert(ChannelId::Mic, pos);
-                if let Some(dsp) = self.dsp.as_ref() {
-                    let dev = &self.capture_devices[pos];
-                    dsp.set_physical_mic(dev.id.clone(), dev.name.clone());
-                    log_line(&format!(
-                        "[device-manager] auto-switched Mic -> \"{}\"",
-                        dev.name
-                    ));
-                }
             }
+            if let Some(dsp) = self.dsp.as_ref() {
+                let dev = &self.capture_devices[pos];
+                let label = if changed {
+                    "[device-manager] auto-switched Mic"
+                } else {
+                    "[device-manager] rebound Mic"
+                };
+                rebind_bridge_mic_if_needed(dsp, dev, label);
+            }
+        }
+    }
+
+    fn sync_selected_device_indices(&mut self, update_playback: bool, update_capture: bool) {
+        if update_playback {
+            let channels_pb: Vec<ChannelId> = self
+                .channels
+                .iter()
+                .map(|ch| ch.id)
+                .filter(|&id| id != ChannelId::Mic)
+                .collect();
+            sync_channel_group_and_bridge(
+                &self.devices,
+                &channels_pb,
+                &self.config.selected_devices,
+                &mut self.selected_device_idx,
+                false,
+                &self.config.device_manager,
+                self.dsp.as_ref(),
+            );
+        }
+        if update_capture {
+            sync_channel_group_and_bridge(
+                &self.capture_devices,
+                &[ChannelId::Mic],
+                &self.config.selected_devices,
+                &mut self.selected_device_idx,
+                true,
+                &self.config.device_manager,
+                self.dsp.as_ref(),
+            );
+        }
+    }
+
+    fn update_cached_device_lists(&mut self, update_playback: bool, update_capture: bool) {
+        if update_playback {
+            apply_cached_device_snapshot(
+                &self.devices,
+                &mut self.cached_playback_names,
+                &mut self.config.cached_playback_devices,
+            );
+            self.config
+                .cached_playback_names
+                .clone_from(&self.cached_playback_names);
+        }
+        if update_capture {
+            apply_cached_device_snapshot(
+                &self.capture_devices,
+                &mut self.cached_capture_names,
+                &mut self.config.cached_capture_devices,
+            );
+            self.config
+                .cached_capture_names
+                .clone_from(&self.cached_capture_names);
         }
     }
 
@@ -1541,151 +1579,68 @@ impl RustMixWinUi {
         let mut playback_ok = false;
         let mut capture_ok = false;
 
-        if let Ok(all_devices) = audio.list_devices() {
-            // Keep only real physical outputs in ComboBoxes so virtual RustMix devices
-            // never cause routing loops or bloated/glitchy flyout widths.
-            let devices: Vec<AudioDevice> = all_devices
-                .into_iter()
-                .filter(|d| !is_virtual_device(&d.name))
-                .collect();
-            let preferred_idx = select_preferred_physical_index(&devices);
-            for ch in &self.channels {
-                if ch.id == ChannelId::Mic {
-                    continue;
-                }
-                if let Some(saved_id) = self.config.selected_devices.get(&ch.id)
-                    && let Some(pos) = devices.iter().position(|d| &d.id == saved_id)
-                {
-                    self.selected_device_idx.insert(ch.id, pos);
-                } else if let Some(idx) = preferred_idx {
-                    self.selected_device_idx.entry(ch.id).or_insert(idx);
-                }
+        let devices_res = audio.list_devices();
+        let capture_res = audio.list_capture_devices();
+        let defaults_res = audio.check_rustmix_defaults();
+
+        let mut pb_updated = false;
+        let mut cap_updated = false;
+        match devices_res {
+            Ok(all_devices) => {
+                // Keep only unique real physical outputs in ComboBoxes so virtual RustMix devices
+                // never cause routing loops or bloated/duplicate flyout entries.
+                self.devices = dedup_physical_devices(all_devices);
+                pb_updated = true;
             }
-            self.cached_playback_names = devices
-                .iter()
-                .map(|d| compact_device_name(&d.name).to_string())
-                .collect();
-            self.config.cached_playback_devices = devices
-                .iter()
-                .map(|d| CachedDevice {
-                    id: d.id.clone(),
-                    name: d.name.clone(),
-                })
-                .collect();
-            // Permanently recover from cold-boot fallback: if the user's persisted
-            // physical output (e.g. Bluetooth Nothing Headphone (a)) is now present
-            // and the bridge fell back to a different device, rebind automatically.
-            if let Some(pref_id) = self
-                .config
-                .selected_devices
-                .get(&ChannelId::Master)
-                .or_else(|| self.config.selected_devices.get(&ChannelId::Game))
-                && let Some(pref_dev) = devices
-                    .iter()
-                    .find(|d| &d.id == pref_id && !is_virtual_device(&d.name))
-                && let Some(dsp) = self.dsp.as_ref()
-            {
-                let cur_id = dsp
-                    .target_output
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                    .map(|(id, _)| id.clone());
-                if cur_id.as_deref() != Some(pref_dev.id.as_str()) {
-                    dsp.set_physical_output(pref_dev.id.clone(), pref_dev.name.clone());
-                    log_line(&format!(
-                        "[bridge] rebound to persisted output \"{}\" (was {:?})",
-                        pref_dev.name, cur_id
-                    ));
-                }
+            Err(err) => {
+                log_line(&format!("[audio] list_devices failed: {err}"));
             }
-            self.devices = devices;
-            playback_ok = true;
-            // All-endpoint bus metadata merge runs once after both playback and capture
-            // lists have been refreshed below (avoids duplicate COM enumeration).
         }
 
-        if let Ok(all_capture) = audio.list_capture_devices() {
-            let capture: Vec<AudioDevice> = all_capture
-                .into_iter()
-                .filter(|d| !is_virtual_device(&d.name))
-                .collect();
-            let preferred_mic = select_preferred_physical_mic_index(&capture);
-            if let Some(saved_id) = self.config.selected_devices.get(&ChannelId::Mic)
-                && let Some(pos) = capture.iter().position(|d| &d.id == saved_id)
-            {
-                self.selected_device_idx.insert(ChannelId::Mic, pos);
-            } else if let Some(idx) = preferred_mic {
-                self.selected_device_idx
-                    .entry(ChannelId::Mic)
-                    .or_insert(idx);
+        match capture_res {
+            Ok(all_capture) => {
+                self.capture_devices = dedup_physical_devices(all_capture);
+                cap_updated = true;
             }
-            self.cached_capture_names = capture
-                .iter()
-                .map(|d| compact_device_name(&d.name).to_string())
-                .collect();
-            self.config.cached_capture_devices = capture
-                .iter()
-                .map(|d| CachedDevice {
-                    id: d.id.clone(),
-                    name: d.name.clone(),
-                })
-                .collect();
-            if let Some(pref_mic) = self.config.selected_devices.get(&ChannelId::Mic)
-                && let Some(mic_dev) = capture
-                    .iter()
-                    .find(|d| &d.id == pref_mic && !is_virtual_device(&d.name))
-                && let Some(dsp) = self.dsp.as_ref()
-            {
-                let cur_id = dsp
-                    .target_mic
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                    .map(|(id, _)| id.clone());
-                if cur_id.as_deref() != Some(mic_dev.id.as_str()) {
-                    dsp.set_physical_mic(mic_dev.id.clone(), mic_dev.name.clone());
-                    log_line(&format!(
-                        "[bridge] rebound to persisted mic \"{}\" (was {:?})",
-                        mic_dev.name, cur_id
-                    ));
-                }
+            Err(err) => {
+                log_line(&format!("[audio] list_capture_devices failed: {err}"));
             }
-            self.capture_devices = capture;
-            capture_ok = true;
         }
 
-        if playback_ok || capture_ok {
-            let live_playback_names: Option<Vec<String>> =
-                playback_ok.then(|| self.devices.iter().map(|d| d.name.clone()).collect());
-            let live_capture_names: Option<Vec<String>> = capture_ok.then(|| {
-                self.capture_devices
-                    .iter()
-                    .map(|d| d.name.clone())
-                    .collect()
-            });
-            self.config.device_manager.sync_connected_devices_partial(
-                live_playback_names.as_deref(),
-                live_capture_names.as_deref(),
-            );
-            // Also merge ALL Windows endpoint states (incl. disconnected/non-present Bluetooth devices)
-            // with bus/interface metadata for accurate Windows-style connector icons, only for
-            // the flow(s) that refreshed successfully.
-            let all_pb = playback_ok
-                .then(|| rustmix_audio::enumerate_all_endpoints_with_bus(false).ok())
-                .flatten();
-            let all_cap = capture_ok
-                .then(|| rustmix_audio::enumerate_all_endpoints_with_bus(true).ok())
-                .flatten();
+        if pb_updated || cap_updated {
+            self.update_cached_device_lists(pb_updated, cap_updated);
+            let live_playback_names: Vec<String> =
+                self.devices.iter().map(|d| d.name.clone()).collect();
+            let live_capture_names: Vec<String> = self
+                .capture_devices
+                .iter()
+                .map(|d| d.name.clone())
+                .collect();
             self.config
                 .device_manager
-                .merge_endpoints_with_bus_partial(all_pb.as_deref(), all_cap.as_deref());
+                .sync_connected_devices(&live_playback_names, &live_capture_names);
+            // Also merge ALL Windows endpoint states (incl. disconnected/non-present Bluetooth devices)
+            // with bus/interface metadata for accurate Windows-style connector icons.
+            let all_pb = rustmix_audio::enumerate_all_endpoints_with_bus(false).unwrap_or_default();
+            let all_cap = rustmix_audio::enumerate_all_endpoints_with_bus(true).unwrap_or_default();
+            self.config
+                .device_manager
+                .merge_all_endpoints_with_bus(&all_pb, &all_cap);
+            self.sync_selected_device_indices(pb_updated, cap_updated);
         }
 
-        if let Ok(status) = audio.check_rustmix_defaults() {
-            self.defaults = status;
-            if self.defaults.all_configured() {
-                self.banner_note = None;
+        match defaults_res {
+            Ok(status) => {
+                self.defaults = status;
+                self.defaults_checked = true;
+                self.last_defaults_check = Some(Instant::now());
+                if self.defaults.all_configured() {
+                    self.banner_note = None;
+                }
+            }
+            Err(err) => {
+                self.last_defaults_check = Some(Instant::now());
+                log_line(&format!("[audio] check_rustmix_defaults failed: {err}"));
             }
         }
 
@@ -2104,47 +2059,72 @@ impl RustMixWinUi {
             .content(content)
     }
 
-    fn mixer_infobar_visible(&self) -> bool {
-        let startup_in_progress = self
-            .shared
-            .borrow()
-            .startup
-            .lock()
-            .ok()
-            .is_some_and(|st| st.in_progress);
-        if startup_in_progress {
-            return true;
-        }
-        let any_rustmix_default = self.defaults.playback_is_rustmix_game
-            || self.defaults.capture_is_rustmix_mic
-            || self
-                .defaults
-                .playback_default_name
-                .as_deref()
-                .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"))
-            || self
-                .defaults
-                .capture_default_name
-                .as_deref()
-                .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"));
-        !any_rustmix_default
-    }
-
-    fn current_mixer_fader_height(&self) -> f64 {
-        current_fader_height_for_banner(self.mixer_infobar_visible())
-    }
-
-    fn build_infobar(&self, ctx: &ViewContext<Self>) -> View {
-        // Show non-blocking startup progress while WASAPI + parallel USB/IP attach run
-        let startup_info = self
-            .shared
+    fn startup_banner_info(&self) -> Option<(String, u128)> {
+        self.shared
             .borrow()
             .startup
             .lock()
             .ok()
             .filter(|st| st.in_progress)
-            .map(|st| (st.stage.clone(), st.started_at.elapsed().as_millis()));
-        if let Some((stage, elapsed_ms)) = startup_info {
+            .map(|st| (st.stage.clone(), st.started_at.elapsed().as_millis()))
+    }
+
+    fn infobar_target_visible(&self) -> bool {
+        self.startup_banner_info().is_some()
+            || should_show_defaults_banner(
+                self.defaults_checked,
+                self.audio.is_some(),
+                &self.defaults,
+            )
+    }
+
+    fn current_mixer_fader_height(&self) -> f64 {
+        current_fader_height_for_banner(self.banner_anim)
+    }
+
+    fn start_banner_transition(&mut self, target_visible: bool, context: &ComponentContext<Self>) {
+        let target = if target_visible { 1.0 } else { 0.0 };
+        if let Some((_, _, cur_target)) = self.banner_anim_track
+            && (cur_target - target).abs() <= f64::EPSILON
+        {
+            return;
+        }
+        if self.banner_anim_track.is_none() && (self.banner_anim - target).abs() <= 0.002 {
+            self.banner_anim = target;
+            return;
+        }
+        self.banner_anim_gen = self.banner_anim_gen.wrapping_add(1);
+        let anim_gen = self.banner_anim_gen;
+        self.banner_anim_track = Some((Instant::now(), self.banner_anim, target));
+        context.spawn_background(move |token| {
+            std::thread::sleep(Duration::from_millis(BANNER_ANIM_TICK_MS));
+            let _ = token;
+            Msg::BannerAnimTick(anim_gen)
+        });
+    }
+
+    fn build_infobar(&self, ctx: &ViewContext<Self>) -> View {
+        let anim = self.banner_anim.clamp(0.0, 1.0);
+        if anim <= 0.002 {
+            return Rectangle::new().width(0.0).height(0.0).into();
+        }
+        let slot_h = (MIXER_INFOBAR_HEIGHT * anim).max(0.0);
+        let bottom_gap = MIXER_INFOBAR_GAP * anim;
+        let shell_opacity = banner_shell_opacity(anim);
+        let content_opacity = banner_content_opacity(anim);
+        let show_content = anim >= BANNER_CONTENT_MIN_ANIM;
+        let border_w = if slot_h >= 2.0 { 1.0 } else { 0.0 };
+        let startup_info = self.startup_banner_info();
+        let show_startup = startup_info.as_ref().is_some()
+            || (self.banner_last_is_startup
+                && !should_show_defaults_banner(
+                    self.defaults_checked,
+                    self.audio.is_some(),
+                    &self.defaults,
+                ));
+        let (bar_bg, badge, inner_opt): (Color, Color, Option<View>) = if show_startup {
+            let (stage, elapsed_ms) =
+                startup_info.unwrap_or_else(|| ("Virtual devices ready".to_owned(), 0));
             let accent = self.accent_color();
             let bar_bg = Color {
                 a: if self.config.dark_mode { 40 } else { 26 },
@@ -2152,99 +2132,57 @@ impl RustMixWinUi {
                 g: accent.g,
                 b: accent.b,
             };
-            return Border::new()
-                .background(bar_bg)
-                .border_brush(accent)
-                .border_thickness(1.0)
-                .corner_radius(6.0)
-                .padding(12.0)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .content(
-                    Grid::new()
-                        .columns([GridLength::Star(1.0), GridLength::Auto])
-                        .column_spacing(12.0)
-                        .children((
-                            StackPanel::new()
-                                .spacing(2.0)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .children((
-                                    TextBlock::new()
-                                        .text(stage)
-                                        .text_wrapping(TextWrapping::Wrap)
-                                        .font_size(13.0),
-                                    TextBlock::new().text("Window ready — virtual devices attach in parallel without blocking the UI.")
-                                        .font_size(11.5)
-                                        .opacity(0.78),
-                                ))
-                                .grid_column(0),
-                            TextBlock::new().text(format!("{elapsed_ms} ms"))
-                                .font_size(11.5)
-                                .opacity(0.75)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(1),
-                        )),
-                )
-                .into();
-        }
-        let any_rustmix_default = self.defaults.playback_is_rustmix_game
-            || self.defaults.capture_is_rustmix_mic
-            || self
-                .defaults
-                .playback_default_name
-                .as_deref()
-                .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"))
-            || self
-                .defaults
-                .capture_default_name
-                .as_deref()
-                .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"));
-        if any_rustmix_default {
-            return StackPanel::new().into();
-        }
-        let mut msg =
-            "Set RustMix devices as your default audio devices in Windows sound settings."
-                .to_string();
-        if let Some(note) = &self.banner_note {
-            msg.push(' ');
-            msg.push_str(note);
-        }
-        let bar_bg = if self.config.dark_mode {
-            Color {
-                a: 42,
-                r: 236,
-                g: 83,
-                b: 86,
-            }
-        } else {
-            Color {
-                a: 28,
-                r: 236,
-                g: 83,
-                b: 86,
-            }
-        };
-        let badge = Color {
-            a: 255,
-            r: 236,
-            g: 83,
-            b: 86,
-        };
-        Border::new()
-            .background(bar_bg)
-            .border_brush(badge)
-            .border_thickness(1.0)
-            .corner_radius(6.0)
-            .padding(12.0)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .content(
+            let inner = show_content.then(|| {
                 Grid::new()
                     .columns([GridLength::Star(1.0), GridLength::Auto])
                     .column_spacing(12.0)
+                    .opacity(content_opacity)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                            .grid_column(1),
+                    ))
+                    .into()
+            });
+            (bar_bg, accent, inner)
+        } else {
+            let mut msg =
+                "Set RustMix devices as your default audio devices in Windows sound settings."
+                    .to_string();
+            if let Some(note) = &self.banner_note {
+                msg.push(' ');
+                msg.push_str(note);
+            }
+            let bar_bg = if self.config.dark_mode {
+                Color {
+                    a: 42,
+                    r: 236,
+                    g: 83,
+                    b: 86,
+                }
+            } else {
+                Color {
+                    a: 28,
+                    r: 236,
+                    g: 83,
+                    b: 86,
+                }
+            };
+            let badge = Color {
+                a: 255,
+                r: 236,
+                g: 83,
+                b: 86,
+            };
+            let inner = show_content.then(|| {
+                Grid::new()
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(12.0)
+                    .opacity(content_opacity)
+                    .vertical_alignment(VerticalAlignment::Center)
                     .children((
                         TextBlock::new()
                             .text(msg)
-                            .text_wrapping(TextWrapping::Wrap)
-                            .font_size(13.0)
+                            .font_size(12.5)
                             .vertical_alignment(VerticalAlignment::Center)
                             .grid_column(0),
                         Button::new()
@@ -2252,15 +2190,50 @@ impl RustMixWinUi {
                             .vertical_alignment(VerticalAlignment::Center)
                             .on_click(ctx.message(Msg::AutoSetDefaults))
                             .grid_column(1),
-                    )),
-            )
+                    ))
+                    .into()
+            });
+            (bar_bg, badge, inner)
+        };
+        let content: View =
+            inner_opt.unwrap_or_else(|| Rectangle::new().width(0.0).height(0.0).into());
+        Border::new()
+            .height(slot_h)
+            .opacity(shell_opacity)
+            .margin(windows_reactor::Thickness::new(0.0, 0.0, 0.0, bottom_gap))
+            .background(bar_bg)
+            .border_brush(badge)
+            .border_thickness(border_w)
+            .corner_radius(6.0)
+            .padding(windows_reactor::Thickness::new(12.0, 0.0, 12.0, 0.0))
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .content(content)
             .into()
     }
 
     #[allow(clippy::too_many_lines)]
     fn build_mixer_page(&self, ctx: &ViewContext<Self>) -> View {
-        let playback_names = &self.cached_playback_names;
-        let capture_names = &self.cached_capture_names;
+        let live_playback_names: Vec<String> = self
+            .devices
+            .iter()
+            .map(|d| compact_device_name(&d.name).to_string())
+            .collect();
+        let live_capture_names: Vec<String> = self
+            .capture_devices
+            .iter()
+            .map(|d| compact_device_name(&d.name).to_string())
+            .collect();
+        let playback_names = if live_playback_names.is_empty() {
+            &self.cached_playback_names
+        } else {
+            &live_playback_names
+        };
+        let capture_names = if live_capture_names.is_empty() {
+            &self.cached_capture_names
+        } else {
+            &live_capture_names
+        };
 
         let accent = self.accent_color();
         let col_count = self.channels.len().max(1);
@@ -2727,7 +2700,7 @@ impl RustMixWinUi {
                         Grid::new()
                             .rows([
                                 GridLength::Auto,
-                                GridLength::Auto,
+                                GridLength::Pixel(MIXER_DEVICE_ROW_HEIGHT),
                                 GridLength::Star(1.0),
                                 GridLength::Auto,
                                 GridLength::Auto,
@@ -2836,6 +2809,8 @@ impl RustMixWinUi {
                                     true,
                                     ctx,
                                 )
+                                .height(MIXER_DEVICE_ROW_HEIGHT)
+                                .vertical_alignment(VerticalAlignment::Top)
                                 .grid_row(1),
                                 fader_row,
                                 Grid::new()
@@ -2960,8 +2935,12 @@ impl RustMixWinUi {
             .on_pointer_released(ctx.callback(|_ev: PointerEventInfo| Msg::EndDrag(None)))
             .content(
                 Grid::new()
-                    .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0)])
-                    .row_spacing(12.0)
+                    .rows([
+                        GridLength::Pixel(MIXER_HEADER_HEIGHT + MIXER_INFOBAR_GAP),
+                        GridLength::Pixel(banner_occupied_height(self.banner_anim)),
+                        GridLength::Star(1.0),
+                    ])
+                    .row_spacing(0.0)
                     .children((
                         {
                             let debug_text: View = if self.config.show_debug_status {
@@ -3031,6 +3010,12 @@ impl RustMixWinUi {
                                     GridLength::Auto,
                                 ])
                                 .column_spacing(12.0)
+                                .margin(windows_reactor::Thickness::new(
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    MIXER_INFOBAR_GAP,
+                                ))
                                 .grid_row(0)
                                 .children((
                                     StackPanel::new()
@@ -3051,9 +3036,12 @@ impl RustMixWinUi {
                                     refresh_btn.grid_column(2),
                                 ))
                         },
-                        StackPanel::new()
+                        Border::new()
+                            .height(banner_occupied_height(self.banner_anim))
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .vertical_alignment(VerticalAlignment::Top)
                             .grid_row(1)
-                            .children((self.build_infobar(ctx),)),
+                            .content(self.build_infobar(ctx)),
                         Grid::new()
                             .columns(vec![GridLength::Star(1.0); col_count])
                             .column_spacing(10.0)
@@ -7229,6 +7217,12 @@ impl Component for RustMixWinUi {
             dragging_eq: None,
             chat_mix: ChatMix::new(config.chat_mix_balance),
             defaults: DefaultEndpointStatus::default(),
+            defaults_checked: false,
+            last_defaults_check: None,
+            banner_anim: 0.0,
+            banner_anim_gen: 0,
+            banner_anim_track: None,
+            banner_last_is_startup: false,
             banner_note: None,
             pending_auto_defaults_until: None,
             pending_defaults_rx: None,
@@ -7268,7 +7262,42 @@ impl Component for RustMixWinUi {
         if app.audio.is_some() {
             app.sync_all_dsp();
             app.refresh_audio();
+        } else {
+            // Pre-populate selected indices from cached devices so the Mixer does not
+            // flash "Select device" while the background audio engine initializes.
+            for ch in &app.channels {
+                let is_capture = ch.kind == ChannelKind::Capture;
+                let cached_devs = if is_capture {
+                    &app.config.cached_capture_devices
+                } else {
+                    &app.config.cached_playback_devices
+                };
+                let cached_names = if is_capture {
+                    &app.cached_capture_names
+                } else {
+                    &app.cached_playback_names
+                };
+                let saved_id = app.config.selected_devices.get(&ch.id).map(String::as_str);
+                if let Some(idx) = resolve_cached_device_index(
+                    cached_devs,
+                    cached_names,
+                    saved_id,
+                    is_capture,
+                    &app.config.device_manager,
+                    ch.id,
+                ) {
+                    app.selected_device_idx.insert(ch.id, idx);
+                }
+            }
         }
+        // Start banner animation settled at its initial state so opening Mixer does not flash.
+        let initial_startup = app.startup_banner_info().is_some();
+        app.banner_last_is_startup = initial_startup;
+        app.banner_anim = if app.infobar_target_visible() {
+            1.0
+        } else {
+            0.0
+        };
         log_line(&format!(
             "[startup] winui_create_ms={} ms (async audio={})",
             t_win.elapsed().as_millis(),
@@ -7304,11 +7333,13 @@ impl Component for RustMixWinUi {
                     match rx.try_recv() {
                         Ok(Ok(status)) if status.all_configured() => {
                             self.defaults = status;
+                            self.defaults_checked = true;
                             self.pending_auto_defaults_until = None;
                             self.banner_note = None;
                         }
                         Ok(Ok(status)) => {
                             self.defaults = status;
+                            self.defaults_checked = true;
                             self.pending_auto_defaults_until =
                                 Some(Instant::now() + Duration::from_secs(30));
                             self.last_defaults_retry = Some(Instant::now());
@@ -7432,47 +7463,68 @@ impl Component for RustMixWinUi {
                         self.virtual_status
                     ));
                 }
-                self.apply_pending_master_after_attach();
-                // Live hot-plug check: detect disconnected/reconnected headphones & mics every ~3s
+                // Retry default endpoint verification if it hasn't succeeded yet.
+                if !self.defaults_checked
+                    && self
+                        .last_defaults_check
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                    && let Some(audio) = self.audio.as_ref()
+                {
+                    self.last_defaults_check = Some(Instant::now());
+                    match audio.check_rustmix_defaults() {
+                        Ok(status) => {
+                            self.defaults = status;
+                            self.defaults_checked = true;
+                            if self.defaults.all_configured() {
+                                self.banner_note = None;
+                            }
+                        }
+                        Err(err) => {
+                            log_line(&format!(
+                                "[audio] check_rustmix_defaults retry failed: {err}"
+                            ));
+                        }
+                    }
+                }
+                // Live hot-plug check: detect disconnected/reconnected headphones & mics every ~1.2s
                 // and auto-switch ALL channels + physical WASAPI bridge immediately.
                 if self.last_device_auto_check.elapsed() >= Duration::from_millis(3000)
                     && let Some(audio) = self.audio.as_ref()
                 {
                     self.last_device_auto_check = Instant::now();
-                    let new_pb: Vec<AudioDevice> = audio
-                        .list_devices()
-                        .ok()
-                        .map(|list| {
-                            list.into_iter()
-                                .filter(|d| !is_virtual_device(&d.name))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let new_cap: Vec<AudioDevice> = audio
-                        .list_capture_devices()
-                        .ok()
-                        .map(|list| {
-                            list.into_iter()
-                                .filter(|d| !is_virtual_device(&d.name))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let pb_changed = !new_pb.is_empty()
-                        && (new_pb.len() != self.devices.len()
-                            || new_pb
-                                .iter()
-                                .zip(self.devices.iter())
-                                .any(|(a, b)| a.id != b.id));
-                    let cap_changed = new_cap.len() != self.capture_devices.len()
-                        || new_cap
-                            .iter()
-                            .zip(self.capture_devices.iter())
-                            .any(|(a, b)| a.id != b.id);
-                    if pb_changed || cap_changed {
-                        if !new_pb.is_empty() {
+                    let (new_pb_opt, new_cap_opt, defaults_res_opt) = {
+                        let new_pb_opt = audio.list_devices().ok().map(dedup_physical_devices);
+                        let new_cap_opt = audio
+                            .list_capture_devices()
+                            .ok()
+                            .map(dedup_physical_devices);
+                        let pb_changed = new_pb_opt
+                            .as_ref()
+                            .is_some_and(|new_pb| device_list_changed(&self.devices, new_pb));
+                        let cap_changed = new_cap_opt.as_ref().is_some_and(|new_cap| {
+                            device_list_changed(&self.capture_devices, new_cap)
+                        });
+                        let defaults_res_opt = if pb_changed || cap_changed {
+                            Some(audio.check_rustmix_defaults())
+                        } else {
+                            None
+                        };
+                        (
+                            pb_changed.then_some(new_pb_opt).flatten(),
+                            cap_changed.then_some(new_cap_opt).flatten(),
+                            defaults_res_opt,
+                        )
+                    };
+                    if new_pb_opt.is_some() || new_cap_opt.is_some() {
+                        let pb_updated = new_pb_opt.is_some();
+                        let cap_updated = new_cap_opt.is_some();
+                        if let Some(new_pb) = new_pb_opt {
                             self.devices = new_pb;
                         }
-                        self.capture_devices = new_cap;
+                        if let Some(new_cap) = new_cap_opt {
+                            self.capture_devices = new_cap;
+                        }
+                        self.update_cached_device_lists(pb_updated, cap_updated);
                         let live_pb_names: Vec<String> =
                             self.devices.iter().map(|d| d.name.clone()).collect();
                         let live_cap_names: Vec<String> = self
@@ -7490,7 +7542,16 @@ impl Component for RustMixWinUi {
                         self.config
                             .device_manager
                             .merge_all_endpoints_with_bus(&all_pb, &all_cap);
+                        self.sync_selected_device_indices(pb_updated, cap_updated);
                         self.apply_device_manager_priority_all_channels();
+                        if let Some(Ok(status)) = defaults_res_opt {
+                            self.defaults = status;
+                            self.defaults_checked = true;
+                            self.last_defaults_check = Some(Instant::now());
+                            if self.defaults.all_configured() {
+                                self.banner_note = None;
+                            }
+                        }
                     }
                 }
                 // Retry queued "auto set defaults" until RustMix - Game & Mic enumerate or timeout expires
@@ -7504,11 +7565,13 @@ impl Component for RustMixWinUi {
                         match audio.set_rustmix_defaults() {
                             Ok(status) if status.all_configured() => {
                                 self.defaults = status;
+                                self.defaults_checked = true;
                                 self.pending_auto_defaults_until = None;
                                 self.banner_note = None;
                             }
                             Ok(status) => {
                                 self.defaults = status;
+                                self.defaults_checked = true;
                                 if now >= deadline {
                                     self.pending_auto_defaults_until = None;
                                     self.banner_note = Some(
@@ -7546,6 +7609,18 @@ impl Component for RustMixWinUi {
                 self.last_meter_tick = now;
 
                 let mut any_meter_active = false;
+                let startup_vis = self.startup_banner_info().is_some();
+                if startup_vis {
+                    self.banner_last_is_startup = true;
+                } else if should_show_defaults_banner(
+                    self.defaults_checked,
+                    self.audio.is_some(),
+                    &self.defaults,
+                ) {
+                    self.banner_last_is_startup = false;
+                }
+                let banner_target = self.infobar_target_visible();
+                self.start_banner_transition(banner_target, context);
                 if self.page == Page::Mixer
                     && let Some(host) = self.virtual_host.as_ref()
                 {
@@ -7804,6 +7879,25 @@ impl Component for RustMixWinUi {
                 }
             }
             Msg::RefreshAudio => self.refresh_audio(),
+            Msg::BannerAnimTick(anim_gen) => {
+                if anim_gen != self.banner_anim_gen {
+                    return;
+                }
+                if let Some((started_at, from, target)) = self.banner_anim_track {
+                    let (next, active) =
+                        eval_banner_anim(from, target, started_at.elapsed().as_secs_f64());
+                    self.banner_anim = next;
+                    if active {
+                        context.spawn_background(move |token| {
+                            std::thread::sleep(Duration::from_millis(BANNER_ANIM_TICK_MS));
+                            let _ = token;
+                            Msg::BannerAnimTick(anim_gen)
+                        });
+                    } else {
+                        self.banner_anim_track = None;
+                    }
+                }
+            }
             Msg::AutoSetDefaults => {
                 const AUTO_DEFAULTS_TIMEOUT_SECS: u64 = 30;
                 if let Some(audio) = self.audio.as_ref() {
@@ -8531,6 +8625,10 @@ impl Component for RustMixWinUi {
                         }
                     }
                     self.config.selected_devices.insert(id, dev.id.clone());
+                    if !is_virtual_device(&dev.name) {
+                        self.config.device_manager.promote_priority(id, &dev.name);
+                    }
+                    self.config.save();
                     save_config = true;
                 }
             }
@@ -8810,35 +8908,6 @@ impl Component for RustMixWinUi {
                         b: 0,
                     }
                 };
-                let indicator = Rectangle::new()
-                    .width(3.0)
-                    .height(if selected {
-                        18.0
-                    } else if hovered {
-                        10.0
-                    } else {
-                        16.0
-                    })
-                    .radius_x(1.5)
-                    .radius_y(1.5)
-                    .fill(if selected {
-                        accent
-                    } else if hovered {
-                        Color {
-                            a: 165,
-                            r: accent.r,
-                            g: accent.g,
-                            b: accent.b,
-                        }
-                    } else {
-                        Color {
-                            a: 0,
-                            r: 0,
-                            g: 0,
-                            b: 0,
-                        }
-                    })
-                    .vertical_alignment(VerticalAlignment::Center);
                 let icon = FontIcon::new()
                     .glyph(glyph)
                     .font_size(15.0)
@@ -10451,6 +10520,231 @@ const fn channel_dsp_index(id: ChannelId) -> Option<usize> {
     }
 }
 
+fn dedup_physical_devices(devices: Vec<AudioDevice>) -> Vec<AudioDevice> {
+    let mut out: Vec<AudioDevice> = Vec::with_capacity(devices.len());
+    for dev in devices {
+        if is_virtual_device(&dev.name) {
+            continue;
+        }
+        if let Some(existing) = out.iter_mut().find(|d| d.id.eq_ignore_ascii_case(&dev.id)) {
+            if dev.is_default {
+                *existing = dev;
+            }
+            continue;
+        }
+        out.push(dev);
+    }
+    out
+}
+
+fn should_show_defaults_banner(
+    defaults_checked: bool,
+    audio_available: bool,
+    status: &DefaultEndpointStatus,
+) -> bool {
+    if !audio_available || !defaults_checked {
+        return false;
+    }
+    let any_rustmix_default = status.playback_is_rustmix_game
+        || status.capture_is_rustmix_mic
+        || status
+            .playback_default_name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"))
+        || status
+            .capture_default_name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"));
+    !any_rustmix_default
+}
+
+fn resolve_channel_device_index(
+    devices: &[AudioDevice],
+    saved_id: Option<&str>,
+    is_capture: bool,
+    dm: &device_manager::DeviceManagerState,
+    ch: ChannelId,
+) -> Option<usize> {
+    if devices.is_empty() {
+        return None;
+    }
+    if dm.auto_switch_fallback {
+        let live_names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
+        if let Some(best) = dm.resolve_best_device(ch, &live_names)
+            && let Some(pos) = devices
+                .iter()
+                .position(|d| d.name.eq_ignore_ascii_case(&best) && !dm.is_excluded(&d.name))
+        {
+            return Some(pos);
+        }
+    }
+    if let Some(saved) = saved_id
+        && let Some(pos) = devices
+            .iter()
+            .position(|d| d.id == saved && !dm.is_excluded(&d.name))
+    {
+        return Some(pos);
+    }
+    let allowed: Vec<(usize, AudioDevice)> = devices
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !dm.is_excluded(&d.name))
+        .map(|(i, d)| (i, d.clone()))
+        .collect();
+    if allowed.is_empty() {
+        return None;
+    }
+    let allowed_devs: Vec<AudioDevice> = allowed.iter().map(|(_, d)| d.clone()).collect();
+    let local_idx = if is_capture {
+        select_preferred_physical_mic_index(&allowed_devs)
+    } else {
+        select_preferred_physical_index(&allowed_devs)
+    };
+    local_idx.and_then(|i| allowed.get(i).map(|(orig, _)| *orig))
+}
+
+fn resolve_cached_device_index(
+    cached_devices: &[CachedDevice],
+    cached_names: &[String],
+    saved_id: Option<&str>,
+    is_capture: bool,
+    dm: &device_manager::DeviceManagerState,
+    ch: ChannelId,
+) -> Option<usize> {
+    if !cached_devices.is_empty() {
+        let as_audio: Vec<AudioDevice> = cached_devices
+            .iter()
+            .map(|d| AudioDevice {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                is_default: false,
+            })
+            .collect();
+        return resolve_channel_device_index(&as_audio, saved_id, is_capture, dm, ch);
+    }
+    cached_names
+        .iter()
+        .position(|name| !is_virtual_device(name) && !dm.is_excluded(name))
+}
+
+fn rebind_bridge_output_if_needed(
+    dsp: &DspHookControls,
+    dev: &AudioDevice,
+    log_label: &str,
+) -> bool {
+    let cur_bridge_id = dsp
+        .target_output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|(id, _)| id.clone());
+    if cur_bridge_id.as_deref() != Some(dev.id.as_str()) {
+        dsp.set_physical_output(dev.id.clone(), dev.name.clone());
+        log_line(&format!("{log_label} -> \"{}\"", dev.name));
+        true
+    } else {
+        false
+    }
+}
+
+fn rebind_bridge_mic_if_needed(dsp: &DspHookControls, dev: &AudioDevice, log_label: &str) -> bool {
+    let cur_bridge_id = dsp
+        .target_mic
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|(id, _)| id.clone());
+    if cur_bridge_id.as_deref() != Some(dev.id.as_str()) {
+        dsp.set_physical_mic(dev.id.clone(), dev.name.clone());
+        log_line(&format!("{log_label} -> \"{}\"", dev.name));
+        true
+    } else {
+        false
+    }
+}
+
+fn sync_channel_group_and_bridge(
+    devices: &[AudioDevice],
+    channels: &[ChannelId],
+    selected_devices: &HashMap<ChannelId, String>,
+    selected_device_idx: &mut HashMap<ChannelId, usize>,
+    is_capture: bool,
+    dm: &device_manager::DeviceManagerState,
+    dsp: Option<&DspHookControls>,
+) {
+    let bridge_channel = if is_capture {
+        ChannelId::Mic
+    } else {
+        ChannelId::Master
+    };
+    for &ch_id in channels {
+        let saved_id = selected_devices.get(&ch_id).map(String::as_str);
+        if let Some(idx) = resolve_channel_device_index(devices, saved_id, is_capture, dm, ch_id) {
+            selected_device_idx.insert(ch_id, idx);
+            if ch_id == bridge_channel
+                && let Some(dsp) = dsp
+            {
+                let dev = &devices[idx];
+                if is_capture {
+                    rebind_bridge_mic_if_needed(dsp, dev, "[bridge] synced mic");
+                } else {
+                    rebind_bridge_output_if_needed(dsp, dev, "[bridge] synced output");
+                }
+            }
+        } else {
+            selected_device_idx.remove(&ch_id);
+        }
+    }
+}
+
+fn apply_cached_device_snapshot(
+    devices: &[AudioDevice],
+    cached_names: &mut Vec<String>,
+    cached_devices: &mut Vec<CachedDevice>,
+) {
+    *cached_names = devices
+        .iter()
+        .map(|d| compact_device_name(&d.name).to_string())
+        .collect();
+    *cached_devices = devices
+        .iter()
+        .map(|d| CachedDevice {
+            id: d.id.clone(),
+            name: d.name.clone(),
+        })
+        .collect();
+}
+
+fn device_list_changed(current: &[AudioDevice], next: &[AudioDevice]) -> bool {
+    next.len() != current.len()
+        || next
+            .iter()
+            .zip(current.iter())
+            .any(|(a, b)| a.id != b.id || a.name != b.name)
+}
+
+fn filter_eligible_devices(
+    devices: &[AudioDevice],
+    dm: &device_manager::DeviceManagerState,
+) -> Vec<AudioDevice> {
+    devices
+        .iter()
+        .filter(|d| !dm.is_excluded(&d.name))
+        .cloned()
+        .collect()
+}
+
+fn resolve_cold_boot_recovery_device(
+    list: &[AudioDevice],
+    want_id: &str,
+    dm: &device_manager::DeviceManagerState,
+) -> Option<AudioDevice> {
+    let eligible = filter_eligible_devices(&dedup_physical_devices(list.to_vec()), dm);
+    let idx = resolve_channel_device_index(&eligible, Some(want_id), false, dm, ChannelId::Master)?;
+    let dev = eligible.get(idx)?;
+    (dev.id == want_id).then(|| dev.clone())
+}
+
 fn select_preferred_physical_mic_index(devices: &[AudioDevice]) -> Option<usize> {
     let is_virtual = |name: &str| is_virtual_device(name);
     devices
@@ -10466,7 +10760,7 @@ fn select_preferred_physical_mic_index(devices: &[AudioDevice]) -> Option<usize>
 }
 
 fn select_preferred_physical_index(devices: &[AudioDevice]) -> Option<usize> {
-    let is_virtual = |name: &str| name.to_ascii_lowercase().starts_with("rustmix - ");
+    let is_virtual = |name: &str| is_virtual_device(name);
     let is_mic_jack = |name: &str| {
         let l = name.to_ascii_lowercase();
         l.contains("microphone") || l.contains("kapsule")
@@ -12807,8 +13101,12 @@ impl Application for RustMixApp {
                             st.stage = "Enumerating audio devices...".to_string();
                         }
                         let t_enum = Instant::now();
-                        let render = thread.list_devices().unwrap_or_default();
-                        let capture = thread.list_capture_devices().unwrap_or_default();
+                        let render = dedup_physical_devices(
+                            thread.list_devices().unwrap_or_default(),
+                        );
+                        let capture = dedup_physical_devices(
+                            thread.list_capture_devices().unwrap_or_default(),
+                        );
                         let enum_ms = t_enum.elapsed().as_millis();
                         log_line(&format!(
                             "[startup] device_enum={enum_ms} ms (render={}, capture={})",
@@ -12999,29 +13297,11 @@ impl Application for RustMixApp {
                                                     "Virtual devices: {done}/{total} attached ({wall_ms} ms)"
                                                 ),
                                             );
-                                        } else {
-                                            st.stage = format!(
-                                                "Attaching virtual devices ({done}/{total}): {name}"
-                                            );
-                                        }
-                                    }
-                                    if done >= total {
-                                        ATTACH_COMPLETE_PENDING.store(true, Ordering::Release);
-                                        log_line(&format!(
-                                            "[startup] attach_complete_signal_sent [wall={wall_ms} ms]"
-                                        ));
-                                    }
-                                });
-                                let msg = format!(
-                                    "Virtual host ready ({virt_ms} ms); attaching 5/5 devices..."
-                                );
-                                log_line(&format!(
-                                    "[startup] bridge_ready={virt_ms} ms (5 devices attaching in parallel)"
-                                ));
-                                // Headless cold-boot recovery: keep the saved recovery target
-                                // separate from the initial fallback so reconnecting the preferred
-                                // device (e.g. Bluetooth) restores it even in `--background` mode.
-                                let recovery_out_id = saved_out_id.map(str::to_owned);
+                                // Headless cold-boot recovery: if the persisted physical output
+                                // (e.g. Bluetooth Nothing Headphone (a)) wasn't ready at t=10ms,
+                                // watch for it for up to 60s and rebind automatically even in
+                                // `--background` tray-only mode.
+                                let pref_out_watch = recovery_out_target;
                                 let dm_watch = config_bg.device_manager.clone();
                                 let dsp_watch = controls.clone();
                                 let watch_start = Instant::now();
@@ -14157,6 +14437,143 @@ mod tests {
             assert!(
                 dist + r <= outer_r + 1e-6,
                 "corner ({cx}, {cy}) r={r} overflows capsule {capsule_w}x{capsule_h} (dist={dist}, outer_r={outer_r})"
+    fn dev(id: &str, name: &str, is_default: bool) -> AudioDevice {
+        AudioDevice {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            is_default,
+        }
+    }
+
+    #[test]
+    fn dedup_physical_devices_filters_virtual_and_duplicate_ids() {
+        let input = vec![
+            dev("id-virt", "Speakers (RustMix - Game)", false),
+            dev("id-1", "Headphones (A)", false),
+            dev("ID-1", "Headphones (A)", true),
+            dev("id-2", "Headphones (B)", false),
+        ];
+        let out = dedup_physical_devices(input);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].id, "ID-1");
+        assert!(out[0].is_default);
+        assert_eq!(out[1].id, "id-2");
+    }
+
+    #[test]
+    fn resolve_channel_device_index_skips_excluded_and_handles_saved() {
+        let devices = vec![
+            dev("id-a", "Headphones (Excluded)", true),
+            dev("id-b", "Headphones (Active)", false),
+        ];
+        let mut dm = device_manager::DeviceManagerState::default();
+        dm.exclude_device("Headphones (Excluded)");
+
+        // Even when auto-switch is off and saved ID points to an excluded device,
+        // pick the non-excluded physical output.
+        dm.auto_switch_fallback = false;
+        assert_eq!(
+            resolve_channel_device_index(&devices, Some("id-a"), false, &dm, ChannelId::Master),
+            Some(1)
+        );
+        // Saved non-excluded device is preserved.
+        assert_eq!(
+            resolve_channel_device_index(&devices, Some("id-b"), false, &dm, ChannelId::Master),
+            Some(1)
+        );
+        // Empty list returns None cleanly.
+        assert_eq!(
+            resolve_channel_device_index(&[], Some("id-b"), false, &dm, ChannelId::Master),
+            None
+        );
+
+        // When auto-switch is enabled, Device Manager priority wins.
+        dm.auto_switch_fallback = true;
+        dm.sync_connected_devices(
+            &[
+                "Headphones (Excluded)".to_owned(),
+                "Headphones (Active)".to_owned(),
+            ],
+            &[],
+        );
+        assert_eq!(
+            resolve_channel_device_index(&devices, None, false, &dm, ChannelId::Master),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn resolve_cached_device_index_prepopulates_before_runtime_adoption() {
+        let cached = vec![
+            CachedDevice {
+                id: "id-excl".to_owned(),
+                name: "Realtek Digital Output (Realtek(R) Audio)".to_owned(),
+            },
+            CachedDevice {
+                id: "id-ok".to_owned(),
+                name: "Headphones (Nothing Headphone (a))".to_owned(),
+            },
+        ];
+        let names = vec![
+            "Realtek Digital Output".to_owned(),
+            "Nothing Headphone (a)".to_owned(),
+        ];
+        let mut dm = device_manager::DeviceManagerState::default();
+        dm.exclude_device("Realtek Digital Output (Realtek(R) Audio)");
+        assert_eq!(
+            resolve_cached_device_index(
+                &cached,
+                &names,
+                Some("id-ok"),
+                false,
+                &dm,
+                ChannelId::Master
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn defaults_banner_only_shows_after_check_when_needed() {
+        let empty = DefaultEndpointStatus::default();
+        assert!(!should_show_defaults_banner(false, true, &empty));
+        assert!(!should_show_defaults_banner(true, false, &empty));
+        assert!(should_show_defaults_banner(true, true, &empty));
+
+        let configured = DefaultEndpointStatus {
+            playback_is_rustmix_game: true,
+            capture_is_rustmix_mic: true,
+            playback_default_name: Some("Speakers (RustMix - Game)".to_owned()),
+            capture_default_name: Some("Microphone (RustMix - Mic)".to_owned()),
+            ..DefaultEndpointStatus::default()
+        };
+        assert!(!should_show_defaults_banner(true, true, &configured));
+    }
+
+    #[test]
+    fn mixer_fader_height_preserves_spacing_across_window_heights() {
+        for win_h in [680.0, 720.0, 756.0, 900.0, 1080.0] {
+            for banner_anim in [0.0, 0.5, 1.0] {
+                let outer_chrome = 36.0
+                    + 40.0
+                    + MIXER_INFOBAR_GAP
+                    + MIXER_HEADER_HEIGHT
+                    + banner_occupied_height(banner_anim);
+                let fader_h = compute_fader_height(win_h, banner_anim);
+                let fader_row_h = win_h - outer_chrome - MIXER_CARD_CHROME_HEIGHT;
+                assert!(
+                    (MIXER_FADER_MIN_HEIGHT..=MIXER_FADER_MAX_HEIGHT).contains(&fader_h),
+                    "fader height {fader_h} out of bounds for win_h={win_h} banner={banner_anim}"
+                );
+                assert!(
+                    fader_h + MIXER_FADER_PAD_Y * 2.0 <= fader_row_h + f64::EPSILON,
+                    "fader height {fader_h} leaves insufficient padding in row {fader_row_h} for win_h={win_h} banner={banner_anim}"
+                );
+            }
+            // When banner collapses, faders must expand to reclaim the freed space.
+            assert!(
+                compute_fader_height(win_h, 0.0) > compute_fader_height(win_h, 1.0),
+                "expected taller fader when banner is hidden at win_h={win_h}"
             );
         }
     }
@@ -14181,6 +14598,166 @@ mod tests {
         assert_eq!(
             full.corner_radius,
             CornerRadius::uniform(MIXER_METER_RADIUS)
+    fn banner_animation_interpolates_and_settles_cleanly() {
+        // Appear (0 -> 1) rises monotonically and settles at exact 1.0.
+        let mut prev = 0.0;
+        for step in 1..=16 {
+            let (next, active) = eval_banner_anim(0.0, 1.0, f64::from(step) * 0.016);
+            assert!(next >= prev);
+            prev = next;
+            if step == 16 {
+                assert!(!active);
+                assert!((next - 1.0).abs() < f64::EPSILON);
+            }
+        }
+        // Disappear (1 -> 0) drops monotonically and settles at exact 0.0.
+        prev = 1.0;
+        for step in 1..=16 {
+            let (next, active) = eval_banner_anim(1.0, 0.0, f64::from(step) * 0.016);
+            assert!(next <= prev);
+            prev = next;
+            if step == 16 {
+                assert!(!active);
+                assert!(next.abs() < f64::EPSILON);
+            }
+        }
+        // Content fades out completely before shell collapses below control height.
+        assert!(banner_content_opacity(BANNER_CONTENT_MIN_ANIM).abs() < f64::EPSILON);
+        assert!(banner_content_opacity(0.4) < f64::EPSILON);
+        assert!((banner_shell_opacity(BANNER_CONTENT_MIN_ANIM) - 1.0).abs() < f64::EPSILON);
+        assert!(banner_shell_opacity(0.31) > 0.45 && banner_shell_opacity(0.31) < 0.55);
+    }
+
+    #[test]
+    fn manual_select_promote_priority_survives_restart_with_auto_switch() {
+        let dev_a = dev("id-a", "Headphones (A)", true);
+        let dev_b = dev("id-b", "Speakers (B)", false);
+        let devices = vec![dev_a.clone(), dev_b.clone()];
+        let mut dm = device_manager::DeviceManagerState {
+            auto_switch_fallback: true,
+            ..Default::default()
+        };
+        dm.channel_priority.insert(
+            ChannelId::Game,
+            vec![dev_a.name.clone(), dev_b.name.clone()],
+        );
+        let mut selected = HashMap::new();
+        selected.insert(ChannelId::Game, dev_b.id.clone());
+        dm.promote_priority(ChannelId::Game, &dev_b.name);
+
+        assert_eq!(
+            resolve_channel_device_index(
+                &devices,
+                selected.get(&ChannelId::Game).map(String::as_str),
+                false,
+                &dm,
+                ChannelId::Game,
+            ),
+            Some(1)
+        );
+        dm.exclude_device(&dev_a.name);
+        dm.promote_priority(ChannelId::Game, &dev_a.name);
+        assert_eq!(dm.channel_priority[&ChannelId::Game][0], dev_b.name);
+    }
+
+    #[test]
+    fn rebind_and_sync_keep_mixer_selection_and_bridge_target_aligned() {
+        let dsp = DspHookControls::default();
+        let mic_a = dev("mic-a", "Microphone (A)", true);
+        let mic_b = dev("mic-b", "Microphone (B)", false);
+        let out_a = dev("out-a", "Speakers (A)", true);
+        let out_b = dev("out-b", "Headphones (B)", false);
+
+        // Start bound to Mic A at index 0.
+        dsp.set_physical_mic(mic_a.id.clone(), mic_a.name.clone());
+        let mut selected = HashMap::new();
+        let mut selected_idx = HashMap::new();
+        selected_idx.insert(ChannelId::Mic, 0);
+
+        // With auto-switch enabled, higher-priority Mic B reconnects at index 1:
+        // syncing updates both the displayed index and dsp.target_mic.
+        let mut dm = device_manager::DeviceManagerState {
+            auto_switch_fallback: true,
+            ..Default::default()
+        };
+        dm.channel_priority.insert(
+            ChannelId::Mic,
+            vec!["Microphone (B)".to_owned(), "Microphone (A)".to_owned()],
+        );
+        sync_channel_group_and_bridge(
+            &[mic_a.clone(), mic_b.clone()],
+            &[ChannelId::Mic],
+            &selected,
+            &mut selected_idx,
+            true,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Mic), Some(&1));
+        assert_eq!(
+            dsp.target_mic
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("mic-b")
+        );
+
+        // Even if selected index is already aligned, rebind_bridge_mic_if_needed updates stale target_mic.
+        dsp.set_physical_mic(mic_a.id.clone(), mic_a.name.clone());
+        assert!(rebind_bridge_mic_if_needed(&dsp, &mic_b, "[test] mic"));
+        assert!(!rebind_bridge_mic_if_needed(&dsp, &mic_b, "[test] mic"));
+        assert_eq!(
+            dsp.target_mic
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("mic-b")
+        );
+
+        // With auto-switch disabled, saved unavailable output falls back and rebinds bridge too.
+        dm.auto_switch_fallback = false;
+        selected.insert(ChannelId::Master, "out-missing".to_owned());
+        dsp.set_physical_output("out-missing".to_owned(), "Headphones (Missing)".to_owned());
+        sync_channel_group_and_bridge(
+            &[out_a.clone(), out_b.clone()],
+            &[ChannelId::Master],
+            &selected,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&0));
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-a")
+        );
+
+        // With auto-switch disabled, saved present output B stays selected even if A is default.
+        selected.insert(ChannelId::Master, "out-b".to_owned());
+        sync_channel_group_and_bridge(
+            &[out_a, out_b],
+            &[ChannelId::Master],
+            &selected,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&1));
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-b")
         );
     }
 
@@ -14452,5 +15029,325 @@ mod fader_drag_tests {
         assert_eq!(shared_cfg.channel_mutes.get(&ChannelId::Chat), Some(&true));
         assert!(shared_states[0].muted);
         assert!((shared_states[0].volume() - 0.25).abs() < 1e-6);
+    fn cache_snapshot_clears_only_updated_direction_and_detects_empty_disconnect() {
+        let mut names = vec!["Old Mic".to_owned()];
+        let mut cached = vec![CachedDevice {
+            id: "mic-old".to_owned(),
+            name: "Microphone (Old Mic)".to_owned(),
+        }];
+
+        // Successful empty enumeration clears that direction's cache.
+        apply_cached_device_snapshot(&[], &mut names, &mut cached);
+        assert_eq!(names, Vec::<String>::new());
+        assert_eq!(cached, Vec::<CachedDevice>::new());
+
+        // Disconnecting the last physical playback device is detected as a list change.
+        let pb = vec![dev("out-1", "Speakers (A)", true)];
+        assert!(device_list_changed(&pb, &[]));
+        assert!(!device_list_changed(&[], &[]));
+        assert!(!device_list_changed(&pb, &pb));
+    }
+
+    #[test]
+    fn resolve_cached_device_index_preserves_exclusion_rejection() {
+        let cached = vec![CachedDevice {
+            id: "id-a".to_owned(),
+            name: "Headphones (A)".to_owned(),
+        }];
+        // Compact display label is "A", which is NOT excluded; full endpoint name IS excluded.
+        let names = vec!["A".to_owned()];
+        let mut dm = device_manager::DeviceManagerState::default();
+        dm.exclude_device("Headphones (A)");
+
+        assert_eq!(
+            resolve_cached_device_index(
+                &cached,
+                &names,
+                Some("id-a"),
+                false,
+                &dm,
+                ChannelId::Master
+            ),
+            None
+        );
+        // When endpoint records are unavailable, name-only fallback still applies.
+        assert_eq!(
+            resolve_cached_device_index(&[], &names, Some("id-a"), false, &dm, ChannelId::Master),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn eligible_filter_and_cold_boot_recovery_enforce_exclusions_and_saved_target() {
+        let out_a = dev("out-a", "Speakers (A)", true);
+        let out_b = dev("out-b", "Headphones (B)", false);
+        let virt = dev("virt", "Speakers (RustMix - Game)", false);
+        let mut dm = device_manager::DeviceManagerState {
+            auto_switch_fallback: false,
+            ..Default::default()
+        };
+        dm.exclude_device("Speakers (A)");
+
+        let eligible = filter_eligible_devices(std::slice::from_ref(&out_a), &dm);
+        assert_eq!(eligible, Vec::<AudioDevice>::new());
+
+        // Excluded saved device is never returned by cold-boot recovery.
+        assert!(
+            resolve_cold_boot_recovery_device(&[out_a.clone(), out_b.clone()], "out-a", &dm)
+                .is_none()
+        );
+        // Virtual device is never returned by cold-boot recovery.
+        assert!(resolve_cold_boot_recovery_device(&[virt], "virt", &dm).is_none());
+        // Eligible saved device B IS recovered even when fallback A is present.
+        dm.restore_device("Speakers (A)");
+        assert_eq!(
+            resolve_cold_boot_recovery_device(&[out_a.clone(), out_b.clone()], "out-b", &dm)
+                .map(|d| d.id),
+            Some("out-b".to_owned())
+        );
+        // When B is absent, recovery returns None (keeps polling, does not stop on fallback A).
+        assert!(
+            resolve_cold_boot_recovery_device(std::slice::from_ref(&out_a), "out-b", &dm).is_none()
+        );
+
+        // With auto-switch enabled, higher-priority A prevents downgrading to lower-priority B.
+        dm.auto_switch_fallback = true;
+        dm.channel_priority.insert(
+            ChannelId::Master,
+            vec!["Speakers (A)".to_owned(), "Headphones (B)".to_owned()],
+        );
+        assert!(
+            resolve_cold_boot_recovery_device(&[out_a.clone(), out_b.clone()], "out-b", &dm)
+                .is_none()
+        );
+        // If saved B has higher priority than A, recovery returns B.
+        dm.channel_priority.insert(
+            ChannelId::Master,
+            vec!["Headphones (B)".to_owned(), "Speakers (A)".to_owned()],
+        );
+        assert_eq!(
+            resolve_cold_boot_recovery_device(&[out_a, out_b], "out-b", &dm).map(|d| d.id),
+            Some("out-b".to_owned())
+        );
+    }
+
+    #[test]
+    fn hot_plug_empty_then_reappear_preserves_saved_selection_without_auto_switch() {
+        let out_a = dev("out-a", "Speakers (A)", true);
+        let out_b = dev("out-b", "Headphones (B)", false);
+        let mic_a = dev("mic-a", "Microphone (A)", true);
+        let mic_b = dev("mic-b", "Microphone (B)", false);
+
+        let dsp = DspHookControls::default();
+        let mut dm = device_manager::DeviceManagerState {
+            auto_switch_fallback: false,
+            ..Default::default()
+        };
+        let pb_channels = [
+            ChannelId::Master,
+            ChannelId::Game,
+            ChannelId::Chat,
+            ChannelId::Media,
+            ChannelId::Aux,
+        ];
+        let selected_devices = HashMap::from([
+            (ChannelId::Master, "out-b".to_owned()),
+            (ChannelId::Game, "out-b".to_owned()),
+            (ChannelId::Mic, "mic-b".to_owned()),
+        ]);
+        let initial_saved = selected_devices.clone();
+        let mut selected_idx = HashMap::new();
+        let mut cached_pb_names = Vec::new();
+        let mut cached_pb_devices = Vec::new();
+
+        // 1. Initial live state: saved non-default devices are selected and bound.
+        let initial_pb = vec![out_a.clone(), out_b.clone()];
+        let initial_cap = vec![mic_a.clone(), mic_b.clone()];
+        dm.sync_connected_devices(
+            &initial_pb
+                .iter()
+                .map(|d| d.name.clone())
+                .collect::<Vec<_>>(),
+            &initial_cap
+                .iter()
+                .map(|d| d.name.clone())
+                .collect::<Vec<_>>(),
+        );
+        apply_cached_device_snapshot(&initial_pb, &mut cached_pb_names, &mut cached_pb_devices);
+        sync_channel_group_and_bridge(
+            &initial_pb,
+            &pb_channels,
+            &selected_devices,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        sync_channel_group_and_bridge(
+            &initial_cap,
+            &[ChannelId::Mic],
+            &selected_devices,
+            &mut selected_idx,
+            true,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&1));
+        assert_eq!(selected_idx.get(&ChannelId::Game), Some(&1));
+        assert_eq!(selected_idx.get(&ChannelId::Mic), Some(&1));
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-b")
+        );
+        assert_eq!(
+            dsp.target_mic
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("mic-b")
+        );
+
+        // 2. Transient empty enumeration: live indices clear, cache clears in memory,
+        //    but saved selected_devices, bridge retry targets, and history entries remain intact.
+        assert!(device_list_changed(&initial_pb, &[]));
+        dm.sync_connected_devices(&[], &[]);
+        apply_cached_device_snapshot(&[], &mut cached_pb_names, &mut cached_pb_devices);
+        sync_channel_group_and_bridge(
+            &[],
+            &pb_channels,
+            &selected_devices,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        sync_channel_group_and_bridge(
+            &[],
+            &[ChannelId::Mic],
+            &selected_devices,
+            &mut selected_idx,
+            true,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), None);
+        assert_eq!(selected_idx.get(&ChannelId::Game), None);
+        assert_eq!(selected_idx.get(&ChannelId::Mic), None);
+        assert_eq!(selected_devices, initial_saved);
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-b")
+        );
+        assert_eq!(
+            dsp.target_mic
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("mic-b")
+        );
+        assert_eq!(cached_pb_names, Vec::<String>::new());
+        assert_eq!(cached_pb_devices, Vec::<CachedDevice>::new());
+        assert!(
+            dm.playback_history
+                .iter()
+                .any(|h| h.name == out_b.name && !h.connected)
+        );
+
+        // 3. Only fallback Speakers (A) appears temporarily: UI & bridge use A,
+        //    but saved selected_devices must NOT be overwritten with A.
+        let fallback_pb = std::slice::from_ref(&out_a);
+        assert!(device_list_changed(&[], fallback_pb));
+        dm.sync_connected_devices(std::slice::from_ref(&out_a.name), &[]);
+        apply_cached_device_snapshot(fallback_pb, &mut cached_pb_names, &mut cached_pb_devices);
+        sync_channel_group_and_bridge(
+            fallback_pb,
+            &pb_channels,
+            &selected_devices,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&0));
+        assert_eq!(selected_idx.get(&ChannelId::Game), Some(&0));
+        assert_eq!(selected_devices, initial_saved);
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-a")
+        );
+
+        // 4. Saved devices reappear alongside default A: both selection and bridge rebind to B,
+        //    saved selected_devices stays unchanged, and cache repopulates cleanly.
+        assert!(device_list_changed(fallback_pb, &initial_pb));
+        dm.sync_connected_devices(
+            &initial_pb
+                .iter()
+                .map(|d| d.name.clone())
+                .collect::<Vec<_>>(),
+            &initial_cap
+                .iter()
+                .map(|d| d.name.clone())
+                .collect::<Vec<_>>(),
+        );
+        apply_cached_device_snapshot(&initial_pb, &mut cached_pb_names, &mut cached_pb_devices);
+        sync_channel_group_and_bridge(
+            &initial_pb,
+            &pb_channels,
+            &selected_devices,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        sync_channel_group_and_bridge(
+            &initial_cap,
+            &[ChannelId::Mic],
+            &selected_devices,
+            &mut selected_idx,
+            true,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&1));
+        assert_eq!(selected_idx.get(&ChannelId::Game), Some(&1));
+        assert_eq!(selected_idx.get(&ChannelId::Mic), Some(&1));
+        assert_eq!(selected_devices, initial_saved);
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-b")
+        );
+        assert_eq!(
+            dsp.target_mic
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("mic-b")
+        );
+        assert_eq!(cached_pb_names, vec!["A".to_owned(), "B".to_owned()]);
+        assert_eq!(cached_pb_devices.len(), 2);
+        assert!(
+            dm.playback_history
+                .iter()
+                .any(|h| h.name == out_b.name && h.connected)
+        );
     }
 }

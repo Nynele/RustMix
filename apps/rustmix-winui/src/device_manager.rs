@@ -465,7 +465,8 @@ impl DeviceManagerState {
         capture: Option<&[(String, bool, String)]>,
     ) {
         if let Some(pb) = playback {
-            for (name, connected, bus_hint) in pb {
+            let dedup_pb = dedup_endpoint_batch(pb);
+            for (name, connected, bus_hint) in &dedup_pb {
                 merge_history_entry(
                     &mut self.playback_history,
                     name,
@@ -487,7 +488,8 @@ impl DeviceManagerState {
             }
         }
         if let Some(cap) = capture {
-            for (name, connected, bus_hint) in cap {
+            let dedup_cap = dedup_endpoint_batch(cap);
+            for (name, connected, bus_hint) in &dedup_cap {
                 merge_history_entry(&mut self.capture_history, name, true, *connected, bus_hint);
             }
             let mic_list = self.channel_priority.entry(ChannelId::Mic).or_default();
@@ -604,6 +606,22 @@ impl DeviceManagerState {
         }
         let target_name = visible[next_vis].name.clone();
         self.move_priority_to_target(channel, name, &target_name);
+    }
+
+    /// Promote a non-excluded physical device to the front of `channel`'s priority list
+    /// so manual selections stick across restarts even when `auto_switch_fallback` is enabled.
+    pub fn promote_priority(&mut self, channel: ChannelId, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || is_virtual_rustmix_device(trimmed) || self.is_excluded(trimmed) {
+            return;
+        }
+        let list = self.channel_priority.entry(channel).or_default();
+        if let Some(pos) = list.iter().position(|n| n.eq_ignore_ascii_case(trimmed)) {
+            let item = list.remove(pos);
+            list.insert(0, item);
+        } else {
+            list.insert(0, trimmed.to_owned());
+        }
     }
 
     /// Choose the highest-priority connected, non-excluded physical device for `channel`.
@@ -726,6 +744,33 @@ fn merge_history_entry(
             connector: detected,
         });
     }
+}
+
+fn dedup_endpoint_batch(entries: &[(String, bool, String)]) -> Vec<(String, bool, String)> {
+    let mut out: Vec<(String, bool, String)> = Vec::with_capacity(entries.len());
+    for (name, connected, bus_hint) in entries {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || is_virtual_rustmix_device(trimmed) {
+            continue;
+        }
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(trimmed))
+        {
+            if *connected {
+                if !existing.1 && !bus_hint.trim().is_empty() {
+                    existing.2 = bus_hint.clone();
+                }
+                existing.1 = true;
+            }
+            if existing.2.trim().is_empty() && !bus_hint.trim().is_empty() {
+                existing.2 = bus_hint.clone();
+            }
+        } else {
+            out.push((trimmed.to_owned(), *connected, bus_hint.clone()));
+        }
+    }
+    out
 }
 
 fn append_missing_unique(list: &mut Vec<String>, history: &[DeviceHistoryEntry]) {
@@ -1113,5 +1158,44 @@ mod tests {
                 .iter()
                 .any(|e| e.name == "Headphones" && e.connected)
         );
+
+    fn multi_state_duplicates_keep_connected_and_unique() {
+        let mut dm = DeviceManagerState::default();
+        dm.merge_all_endpoints_with_bus(
+            &[
+                (
+                    "Headphones (Nothing Headphone (a))".to_owned(),
+                    true,
+                    "BTHENUM".to_owned(),
+                ),
+                (
+                    "headphones (nothing headphone (a))".to_owned(),
+                    false,
+                    "OLD".to_owned(),
+                ),
+            ],
+            &[
+                ("RustMix Mic 300".to_owned(), false, String::new()),
+                ("RustMix Mic 300".to_owned(), true, "USB".to_owned()),
+            ],
+        );
+        // Physical headphones appear once and remain connected despite trailing NOTPRESENT entry.
+        assert_eq!(dm.playback_history.len(), 1);
+        assert!(dm.playback_history[0].connected);
+        assert_eq!(dm.playback_history[0].connector, DeviceConnector::Bluetooth);
+        // Virtual RustMix Mic 300 is auto-excluded and never duplicated in history.
+        assert_eq!(dm.capture_history, []);
+
+        // When no ACTIVE record exists in the next batch, connected flips to false.
+        dm.merge_all_endpoints_with_bus(
+            &[(
+                "Headphones (Nothing Headphone (a))".to_owned(),
+                false,
+                "BTHENUM".to_owned(),
+            )],
+            &[],
+        );
+        assert_eq!(dm.playback_history.len(), 1);
+        assert!(!dm.playback_history[0].connected);
     }
 }
