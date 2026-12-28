@@ -51,7 +51,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,11 +74,11 @@ use virtual_bridge::{
 use windows_reactor::{
     App, Application, ApplicationContext, ApplicationView, ApplicationViewContext, Border, Button,
     Canvas, Color, Component, ComponentContext, CornerRadius, Ellipse, FontIcon, Grid, GridLength,
-    HorizontalAlignment, Image, InputSystemCursorShape, Key, Line, LocalSender, Menu, MenuItem,
-    NotifyIcon, Orientation, PointerEventInfo, Rectangle, ScreenPoint, ScrollBarVisibility,
-    ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextBox,
-    TextWrapping, TitleBar, VerticalAlignment, View, ViewContext, WindowTheme,
-    WindowTitleBarHeight, WindowVisuals,
+    HorizontalAlignment, Image, InputSystemCursorShape, Key, KeyEventInfo, Line, LocalSender, Menu,
+    MenuItem, NotifyIcon, Orientation, PointerEventInfo, Rectangle, RoutedCallback, ScreenPoint,
+    ScrollBarVisibility, ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment,
+    TextBlock, TextBox, TextWrapping, TitleBar, VerticalAlignment, View, ViewContext, VirtualKey,
+    WindowTheme, WindowTitleBarHeight, WindowVisuals,
 };
 
 const DEFAULT_ACCENT: [u8; 3] = [245, 148, 66];
@@ -108,7 +108,21 @@ const EQ_PRESETS: [(&str, [f64; 5]); 6] = [
     ("Warm", [3.5, 2.5, 0.5, -1.5, -2.5]),
     ("Bright", [-1.0, -0.5, 1.0, 3.5, 5.5]),
 ];
-const LEGACY_EQ_FREQS: [f64; 5] = [80.0, 260.0, 1_000.0, 4_000.0, 12_000.0];
+const LEGACY_EQ_5: [(FilterKind, f64, f64); 5] = [
+    (FilterKind::LowShelf, 80.0, 0.7),
+    (FilterKind::Peaking, 260.0, 1.0),
+    (FilterKind::Peaking, 1_000.0, 1.0),
+    (FilterKind::Peaking, 4_000.0, 1.0),
+    (FilterKind::HighShelf, 12_000.0, 0.7),
+];
+
+fn normalize_preamp_db(preamp_db: f64) -> f64 {
+    if preamp_db.is_finite() {
+        preamp_db.clamp(-12.0, 12.0)
+    } else {
+        0.0
+    }
+}
 
 fn default_eq_nodes() -> Vec<EqNodeState> {
     DEFAULT_EQ_6
@@ -123,17 +137,35 @@ fn default_eq_nodes() -> Vec<EqNodeState> {
         .collect()
 }
 
+fn legacy_eq_nodes(gains: [f64; 5]) -> Vec<EqNodeState> {
+    LEGACY_EQ_5
+        .iter()
+        .enumerate()
+        .map(|(i, &(kind, freq_hz, q))| EqNodeState {
+            enabled: true,
+            kind,
+            freq_hz,
+            gain_db: if gains[i].is_finite() {
+                gains[i].clamp(-12.0, 12.0)
+            } else {
+                0.0
+            },
+            q,
+        })
+        .collect()
+}
+
 fn interpolate_legacy_gain(gains: [f64; 5], freq_hz: f64) -> f64 {
     let f_log = freq_hz.ln();
-    if f_log <= LEGACY_EQ_FREQS[0].ln() {
+    if f_log <= LEGACY_EQ_5[0].1.ln() {
         return gains[0];
     }
-    if f_log >= LEGACY_EQ_FREQS[4].ln() {
+    if f_log >= LEGACY_EQ_5[4].1.ln() {
         return gains[4];
     }
     for s in 0..4 {
-        let a = LEGACY_EQ_FREQS[s].ln();
-        let b = LEGACY_EQ_FREQS[s + 1].ln();
+        let a = LEGACY_EQ_5[s].1.ln();
+        let b = LEGACY_EQ_5[s + 1].1.ln();
         if f_log <= b {
             let t = (f_log - a) / (b - a);
             return (((gains[s + 1] - gains[s]).mul_add(t, gains[s])) * 2.0).round() / 2.0;
@@ -144,6 +176,51 @@ fn interpolate_legacy_gain(gains: [f64; 5], freq_hz: f64) -> f64 {
 
 fn preset_5_to_6_gains(gains: [f64; 5]) -> [f64; 6] {
     std::array::from_fn(|i| interpolate_legacy_gain(gains, DEFAULT_EQ_6[i].1))
+}
+
+fn match_eq_preset(nodes: &[EqNodeState]) -> Option<usize> {
+    if nodes.len() != DEFAULT_EQ_6.len() {
+        return None;
+    }
+    EQ_PRESETS.iter().position(|(_, vals)| {
+        let expected = preset_5_to_6_gains(*vals);
+        nodes
+            .iter()
+            .zip(DEFAULT_EQ_6.iter())
+            .zip(expected.iter())
+            .all(|((n, &(kind, freq_hz, q)), &gain_db)| {
+                n.enabled
+                    && n.kind == kind
+                    && (n.freq_hz - freq_hz).abs() < 0.5
+                    && (n.q - q).abs() < 0.01
+                    && (n.gain_db - gain_db).abs() < 0.08
+            })
+    })
+}
+
+fn eq_response_frequency_axis(base_points: usize, nodes: &[EqNodeState]) -> Vec<f32> {
+    const OFFSETS_BW: [f64; 17] = [
+        -3.0, -2.0, -1.5, -1.0, -0.75, -0.5, -0.25, -0.1, 0.0, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0,
+        3.0,
+    ];
+    let mut freqs = log_frequency_axis(base_points);
+    for node in nodes {
+        if !node.enabled {
+            continue;
+        }
+        let fc = node.freq_hz.clamp(20.0, 20_000.0);
+        let q = node.q.clamp(0.1, 18.0);
+        let fc_ln = fc.ln();
+        // Half -3 dB bandwidth in natural-log frequency units for an RBJ biquad.
+        let half_bw_ln = (1.0 / (2.0 * q)).asinh();
+        for &mult in &OFFSETS_BW {
+            let f = (fc_ln + mult * half_bw_ln).exp().clamp(20.0, 20_000.0);
+            freqs.push(f as f32);
+        }
+    }
+    freqs.sort_by(f32::total_cmp);
+    freqs.dedup_by(|b, a| *a > 0.0 && (*b / *a) <= 1.0001);
+    freqs
 }
 
 fn format_eq_freq(freq_hz: f64) -> String {
@@ -186,6 +263,19 @@ enum BackdropKind {
     MicaAlt,
     Acrylic,
     None,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct EqV2ChannelState {
+    eq_nodes: Vec<EqNodeState>,
+    #[serde(default)]
+    eq_preamp_db: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct EqV2Sidecar {
+    version: u32,
+    channels: HashMap<ChannelId, EqV2ChannelState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,13 +326,8 @@ impl ChannelPageState {
             }
             return nodes;
         }
-        // Migrate legacy 5-band configs onto the 6 cleanly spaced base nodes.
-        let mut nodes = default_eq_nodes();
-        let migrated = preset_5_to_6_gains(self.eq_gains_db);
-        for (i, node) in nodes.iter_mut().enumerate() {
-            node.gain_db = migrated[i].clamp(-12.0, 12.0);
-        }
-        nodes
+        // Migrate legacy 5-band configs retaining their exact filter kind, frequency, and Q.
+        legacy_eq_nodes(self.eq_gains_db)
     }
 
     fn ensure_eq_nodes_mut(&mut self) -> &mut Vec<EqNodeState> {
@@ -454,18 +539,80 @@ impl WinUiConfig {
         base.join("RustMix").join("winui_config.json")
     }
 
+    fn eq_sidecar_path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("winui_config.eq_v2.json")
+    }
+
+    fn write_json_atomic(path: &Path, json: &str) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            if fs::rename(&tmp, path).is_err() {
+                let _ = fs::write(path, json);
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::write(path, json);
+        }
+    }
+
     fn load() -> Self {
         let path = Self::path();
-        let mut cfg = match fs::read_to_string(&path) {
+        let sidecar_path = Self::eq_sidecar_path(&path);
+        Self::load_from_paths(&path, &sidecar_path)
+    }
+
+    fn load_from_paths(path: &Path, eq_sidecar_path: &Path) -> Self {
+        let mut cfg = match fs::read_to_string(path) {
             Ok(raw) => serde_json::from_str::<Self>(&raw).unwrap_or_else(|err| {
                 log_line(&format!(
                     "Config parse failed ({err}); preserving backup and using defaults"
                 ));
-                let _ = fs::copy(&path, path.with_extension("json.bak"));
+                let _ = fs::copy(path, path.with_extension("json.bak"));
                 Self::default()
             }),
             Err(_) => Self::default(),
         };
+        // Restore parametric EQ v2 nodes & preamp from sidecar if an older build
+        // rewrote winui_config.json without those fields during rollback.
+        if let Ok(raw_sidecar) = fs::read_to_string(eq_sidecar_path) {
+            match serde_json::from_str::<EqV2Sidecar>(&raw_sidecar) {
+                Ok(sidecar) if sidecar.version == 2 => {
+                    for (id, eq_v2) in sidecar.channels {
+                        if eq_v2.eq_nodes.is_empty() {
+                            continue;
+                        }
+                        match cfg.playback_pages.entry(id) {
+                            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                                let page = occ.get_mut();
+                                if page.eq_nodes.is_empty() {
+                                    page.eq_nodes = eq_v2.eq_nodes;
+                                    page.eq_preamp_db = eq_v2.eq_preamp_db;
+                                }
+                            }
+                            std::collections::hash_map::Entry::Vacant(vac) => {
+                                vac.insert(ChannelPageState {
+                                    eq_nodes: eq_v2.eq_nodes,
+                                    eq_preamp_db: eq_v2.eq_preamp_db,
+                                    ..ChannelPageState::default()
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(sidecar) => {
+                    log_line(&format!(
+                        "Ignoring EQ v2 sidecar with unexpected version {}",
+                        sidecar.version
+                    ));
+                }
+                Err(err) => {
+                    log_line(&format!("EQ v2 sidecar parse failed ({err}); ignoring"));
+                }
+            }
+        }
         // Clamp legacy high thresholds (e.g. -10 dB) that muted normal speech.
         cfg.mic_page.gate_threshold_db = cfg.mic_page.gate_threshold_db.clamp(-80.0, -20.0);
         cfg.chat_mix_balance = if cfg.chat_mix_balance.is_finite() {
@@ -480,23 +627,43 @@ impl WinUiConfig {
                 1.0
             };
         }
+        for page in cfg.playback_pages.values_mut() {
+            page.eq_preamp_db = normalize_preamp_db(page.eq_preamp_db);
+        }
         cfg
     }
 
     fn save(&self) {
         let path = Self::path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        let sidecar_path = Self::eq_sidecar_path(&path);
+        self.save_to_paths(&path, &sidecar_path);
+    }
+
+    fn save_to_paths(&self, path: &Path, eq_sidecar_path: &Path) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                if fs::rename(&tmp, &path).is_err() {
-                    let _ = fs::write(&path, &json);
-                    let _ = fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = fs::write(&path, &json);
+            Self::write_json_atomic(path, &json);
+        }
+        let channels: HashMap<ChannelId, EqV2ChannelState> = self
+            .playback_pages
+            .iter()
+            .filter(|(_, page)| !page.eq_nodes.is_empty())
+            .map(|(&id, page)| {
+                (
+                    id,
+                    EqV2ChannelState {
+                        eq_nodes: page.normalized_eq_nodes(),
+                        eq_preamp_db: normalize_preamp_db(page.eq_preamp_db),
+                    },
+                )
+            })
+            .collect();
+        if !channels.is_empty() {
+            let sidecar = EqV2Sidecar {
+                version: 2,
+                channels,
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&sidecar) {
+                Self::write_json_atomic(eq_sidecar_path, &json);
             }
         }
     }
@@ -2795,14 +2962,7 @@ impl RustMixWinUi {
                                     }),
                             )),
                             {
-                                let eq_sel = EQ_PRESETS.iter().position(|(_, vals)| {
-                                    let expected = preset_5_to_6_gains(*vals);
-                                    nodes.len() == expected.len()
-                                        && nodes
-                                            .iter()
-                                            .zip(expected.iter())
-                                            .all(|(n, &e)| (n.gain_db - e).abs() < 0.08)
-                                });
+                                let eq_sel = match_eq_preset(&nodes);
                                 let eq_label = eq_sel.map_or("", |idx| EQ_PRESETS[idx].0);
                                 self.build_accent_dropdown(
                                     DropdownId::EqPreset(id),
@@ -3607,20 +3767,11 @@ impl RustMixWinUi {
                     .iter()
                     .map(|(n, _)| (*n).to_string())
                     .collect::<Vec<_>>();
-                let sel = self.config.playback_pages.get(&ch_id).and_then(|page| {
-                    let nodes = page.normalized_eq_nodes();
-                    let expected_len = DEFAULT_EQ_6.len();
-                    if nodes.len() != expected_len {
-                        return None;
-                    }
-                    EQ_PRESETS.iter().position(|(_, vals)| {
-                        let expected = preset_5_to_6_gains(*vals);
-                        nodes
-                            .iter()
-                            .zip(expected.iter())
-                            .all(|(n, &e)| (n.gain_db - e).abs() < 0.08)
-                    })
-                });
+                let sel = self
+                    .config
+                    .playback_pages
+                    .get(&ch_id)
+                    .and_then(|page| match_eq_preset(&page.normalized_eq_nodes()));
                 (names, sel)
             }
             DropdownId::EqFilterType(ch_id) => {
@@ -7360,39 +7511,43 @@ impl Component for RustMixWinUi {
                 }
                 // Close open custom dropdown or EQ context menu on Escape.
                 #[cfg(target_os = "windows")]
-                if self.open_dropdown.is_some() && flyout_win32::escape_pressed() {
-                    self.open_dropdown = None;
-                    self.hovered_dropdown_item = None;
-                }
-                #[cfg(target_os = "windows")]
-                if self.eq_context_menu.is_some() && flyout_win32::escape_pressed() {
-                    self.eq_context_menu = None;
-                }
-                // Handle Enter (commit) and Esc (cancel) while editing inline channel %.
-                #[cfg(target_os = "windows")]
-                if let Some(edit_id) = self.editing_vol {
-                    if flyout_win32::escape_pressed() {
-                        self.editing_vol = None;
-                        self.editing_vol_text.clear();
-                    } else if flyout_win32::enter_pressed() {
-                        let cleaned: String = self
-                            .editing_vol_text
-                            .chars()
-                            .filter(|c| c.is_ascii_digit() || *c == '.')
-                            .collect();
-                        if let Ok(parsed) = cleaned.parse::<f64>() {
-                            #[allow(clippy::cast_possible_truncation)]
-                            let vol = (parsed / 100.0).clamp(0.0, 1.5) as f32;
-                            if let Some(state) = self.states.iter_mut().find(|s| s.id == edit_id) {
-                                state.set_volume(vol.min(1.0));
+                {
+                    let esc = flyout_win32::take_escape_pressed() || flyout_win32::escape_pressed();
+                    if esc && self.open_dropdown.is_some() {
+                        self.open_dropdown = None;
+                        self.hovered_dropdown_item = None;
+                    }
+                    if esc && self.eq_context_menu.is_some() {
+                        self.eq_context_menu = None;
+                        self.hovered_eq_menu_item = None;
+                    }
+                    // Handle Enter (commit) and Esc (cancel) while editing inline channel %.
+                    if let Some(edit_id) = self.editing_vol {
+                        if esc {
+                            self.editing_vol = None;
+                            self.editing_vol_text.clear();
+                        } else if flyout_win32::enter_pressed() {
+                            let cleaned: String = self
+                                .editing_vol_text
+                                .chars()
+                                .filter(|c| c.is_ascii_digit() || *c == '.')
+                                .collect();
+                            if let Ok(parsed) = cleaned.parse::<f64>() {
+                                #[allow(clippy::cast_possible_truncation)]
+                                let vol = (parsed / 100.0).clamp(0.0, 1.5) as f32;
+                                if let Some(state) =
+                                    self.states.iter_mut().find(|s| s.id == edit_id)
+                                {
+                                    state.set_volume(vol.min(1.0));
+                                }
+                                self.config.channel_volumes.insert(edit_id, vol);
+                                self.apply_channel_audio(edit_id);
+                                save_config = true;
+                                sync_app = true;
                             }
-                            self.config.channel_volumes.insert(edit_id, vol);
-                            self.apply_channel_audio(edit_id);
-                            save_config = true;
-                            sync_app = true;
+                            self.editing_vol = None;
+                            self.editing_vol_text.clear();
                         }
-                        self.editing_vol = None;
-                        self.editing_vol_text.clear();
                     }
                 }
                 // Keep header virtual_status synced with background attach progress
@@ -7982,6 +8137,8 @@ impl Component for RustMixWinUi {
                         current_eq_graph_width(self.pane_open)
                     };
                     if right_click {
+                        #[cfg(target_os = "windows")]
+                        let _ = flyout_win32::take_escape_pressed();
                         let nodes = page.ensure_eq_nodes_mut();
                         if let Some(hit) = eq_find_hit_node(nodes, x, y, gw, 20.0) {
                             self.selected_eq_band.insert(id, hit);
@@ -8734,7 +8891,7 @@ impl Component for RustMixWinUi {
                     .playback_pages
                     .entry(id)
                     .or_default()
-                    .eq_preamp_db = preamp_db.clamp(-12.0, 12.0);
+                    .eq_preamp_db = normalize_preamp_db(preamp_db);
                 self.sync_channel_dsp(id);
                 save_config = true;
             }
@@ -9512,7 +9669,23 @@ impl Component for RustMixWinUi {
                 .children(layers)
                 .into()
         };
-        ctx.window_frame("", final_root)
+        let mut root_border = Border::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .content(final_root);
+        if self.eq_context_menu.is_some() {
+            let sender = ctx.sender();
+            root_border =
+                root_border.on_preview_key_down(RoutedCallback::new(move |ev: KeyEventInfo| {
+                    if ev.key == VirtualKey::ESCAPE {
+                        let _ = sender.send(Msg::CloseEqContextMenu);
+                        true
+                    } else {
+                        false
+                    }
+                }));
+        }
+        ctx.window_frame("", root_border)
     }
 }
 
@@ -10140,9 +10313,10 @@ fn draw_eq_bars(
         );
     }
 
-    // Evaluate real combined RBJ biquad magnitude response across 128 log frequencies
+    // Evaluate real combined RBJ biquad magnitude response with extra bandwidth-aware
+    // samples around each enabled node so narrow high-Q peaks/notches are never clipped.
     let steps = 128usize;
-    let axis = log_frequency_axis(steps + 1);
+    let axis = eq_response_frequency_axis(steps + 1, nodes);
     let mut eq = ParametricEq::flat_12();
     eq.enabled = enabled;
     #[allow(clippy::cast_possible_truncation)]
@@ -10651,10 +10825,12 @@ enum AppMsg {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod flyout_win32 {
+    use std::sync::atomic::{AtomicBool, Ordering};
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
     const WS_EX_APPWINDOW: isize = 0x0004_0000;
     const VK_ESCAPE: i32 = 0x1B;
+    static ESCAPE_PENDING: AtomicBool = AtomicBool::new(false);
     const SW_HIDE: i32 = 0;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SW_SHOW: i32 = 5;
@@ -11039,6 +11215,7 @@ mod flyout_win32 {
             l_param: isize,
         ) -> isize {
             const WM_SETCURSOR: u32 = 0x0020;
+            const WM_KEYDOWN: u32 = 0x0100;
             const HTCLIENT: isize = 1;
             const IDC_ARROW: usize = 32512;
             const IDC_SIZENWSE: usize = 32642;
@@ -11046,6 +11223,10 @@ mod flyout_win32 {
             const IDC_SIZEWE: usize = 32644;
             const IDC_SIZENS: usize = 32645;
             const IDC_IBEAM: usize = 32513;
+
+            if msg == WM_KEYDOWN && w_param == VK_ESCAPE as usize {
+                ESCAPE_PENDING.store(true, Ordering::Release);
+            }
 
             let orig = ORIG_WNDPROCS
                 .lock()
@@ -11130,6 +11311,10 @@ mod flyout_win32 {
         unsafe {
             EnumChildWindows(search.found_hwnd, enum_child_cb, 0);
         }
+    }
+
+    pub fn take_escape_pressed() -> bool {
+        ESCAPE_PENDING.swap(false, Ordering::AcqRel)
     }
 
     pub fn escape_pressed() -> bool {
@@ -12382,17 +12567,54 @@ mod eq_ui_tests {
     }
 
     #[test]
-    fn eq_migration_preserves_saved_12_and_migrates_legacy_5() {
-        // Legacy config with empty eq_nodes migrates to 6 cleanly spaced base nodes.
+    fn eq_migration_preserves_saved_12_and_legacy_5() {
+        // Legacy config with empty eq_nodes retains exact 5-band kind, freq, Q, and gain.
+        let legacy_gains = [6.0, 2.0, -1.5, 6.0, -3.0];
         let legacy = ChannelPageState {
-            eq_gains_db: [6.0, 0.0, 0.0, 0.0, -3.0],
+            eq_gains_db: legacy_gains,
             eq_nodes: Vec::new(),
             ..ChannelPageState::default()
         };
         let migrated = legacy.normalized_eq_nodes();
-        assert_eq!(migrated.len(), 6);
-        assert!((migrated[0].gain_db - 6.0).abs() < 0.1);
-        assert!((migrated[5].gain_db - (-3.0)).abs() < 0.1);
+        assert_eq!(migrated.len(), 5);
+        for (i, &(kind, freq_hz, q)) in LEGACY_EQ_5.iter().enumerate() {
+            assert!(migrated[i].enabled);
+            assert_eq!(migrated[i].kind, kind);
+            assert!((migrated[i].freq_hz - freq_hz).abs() < 1e-6);
+            assert!((migrated[i].q - q).abs() < 1e-6);
+            assert!((migrated[i].gain_db - legacy_gains[i]).abs() < 1e-6);
+        }
+
+        // Verify the migrated ParametricEq produces the exact legacy RBJ response curve.
+        let probe_freqs = [40.0_f32, 80.0, 260.0, 1_000.0, 1_400.0, 4_000.0, 12_000.0];
+        let mut legacy_eq = ParametricEq {
+            enabled: true,
+            preamp_db: 0.0,
+            bands: LEGACY_EQ_5
+                .iter()
+                .enumerate()
+                .map(|(i, &(kind, f, q))| {
+                    EqBand::new(
+                        (i + 1) as u8,
+                        kind,
+                        f as f32,
+                        legacy_gains[i] as f32,
+                        q as f32,
+                    )
+                })
+                .collect(),
+            macros: rustmix_core::EqMacroSliders::default(),
+        };
+        let migrated_eq = build_parametric_eq(&legacy);
+        let mut proc = ParametricEqProcessor::new(48_000, 2).expect("valid sr");
+        proc.update_params(&legacy_eq);
+        let expected_db = proc.response_curve_db(&probe_freqs);
+        proc.update_params(&migrated_eq);
+        let actual_db = proc.response_curve_db(&probe_freqs);
+        for (a, b) in actual_db.iter().zip(expected_db.iter()) {
+            assert!((a - b).abs() < 1e-4, "response mismatch: {a} vs {b}");
+        }
+        legacy_eq.enabled = false;
 
         // Existing saved 12-node config is preserved intact without truncation below 12.
         let saved_12 = ChannelPageState {
@@ -12411,5 +12633,186 @@ mod eq_ui_tests {
         assert_eq!(kept.len(), 12);
         assert!(kept[0].enabled);
         assert!(!kept[1].enabled);
+    }
+
+    #[test]
+    fn eq_preset_matcher_checks_all_node_parameters() {
+        let flat = default_eq_nodes();
+        assert_eq!(match_eq_preset(&flat), Some(0));
+
+        let mut high_pass = flat.clone();
+        high_pass[0].kind = FilterKind::HighPass;
+        high_pass[0].freq_hz = 1_000.0;
+        assert_eq!(match_eq_preset(&high_pass), None);
+
+        let mut disabled = flat.clone();
+        disabled[2].enabled = false;
+        assert_eq!(match_eq_preset(&disabled), None);
+
+        let mut shifted_freq = flat.clone();
+        shifted_freq[3].freq_hz += 25.0;
+        assert_eq!(match_eq_preset(&shifted_freq), None);
+
+        let mut changed_q = flat.clone();
+        changed_q[1].q = 2.0;
+        assert_eq!(match_eq_preset(&changed_q), None);
+
+        let mut changed_gain = flat;
+        changed_gain[4].gain_db = 1.0;
+        assert_eq!(match_eq_preset(&changed_gain), None);
+
+        for (idx, &(_, gains)) in EQ_PRESETS.iter().enumerate() {
+            let mapped = preset_5_to_6_gains(gains);
+            let nodes: Vec<EqNodeState> = DEFAULT_EQ_6
+                .iter()
+                .enumerate()
+                .map(|(i, &(kind, freq_hz, q))| EqNodeState {
+                    enabled: true,
+                    kind,
+                    freq_hz,
+                    gain_db: mapped[i],
+                    q,
+                })
+                .collect();
+            assert_eq!(match_eq_preset(&nodes), Some(idx));
+        }
+    }
+
+    #[test]
+    fn eq_response_axis_captures_high_q_peak_and_notch() {
+        for &gain_db in &[12.0_f64, -12.0_f64] {
+            let nodes = vec![EqNodeState {
+                enabled: true,
+                kind: FilterKind::Peaking,
+                freq_hz: 1_000.0,
+                gain_db,
+                q: 18.0,
+            }];
+            let axis = eq_response_frequency_axis(129, &nodes);
+            assert!(axis.windows(2).all(|w| w[0] < w[1]));
+            assert!(axis.iter().all(|&f| (20.0..=20_000.0).contains(&f)));
+
+            let mut eq = ParametricEq::flat_12();
+            eq.enabled = true;
+            eq.bands = vec![EqBand::new(
+                1,
+                FilterKind::Peaking,
+                1_000.0,
+                gain_db as f32,
+                18.0,
+            )];
+            let mut proc = ParametricEqProcessor::new(48_000, 2).expect("valid sr");
+            proc.update_params(&eq);
+            let curve = proc.response_curve_db(&axis);
+            let extreme = if gain_db > 0.0 {
+                curve.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            } else {
+                curve.iter().copied().fold(f32::INFINITY, f32::min)
+            };
+            assert!(
+                (f64::from(extreme) - gain_db).abs() < 0.05,
+                "expected high-Q extreme near {gain_db} dB, got {extreme}"
+            );
+        }
+    }
+
+    #[test]
+    fn winui_config_clamps_saved_preamp_on_load() {
+        let dir =
+            std::env::temp_dir().join(format!("rustmix_preamp_clamp_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("winui_config.json");
+        let sidecar_path = WinUiConfig::eq_sidecar_path(&cfg_path);
+
+        let mut cfg = WinUiConfig::default();
+        cfg.playback_pages.insert(
+            ChannelId::Game,
+            ChannelPageState {
+                eq_preamp_db: 24.0,
+                ..ChannelPageState::default()
+            },
+        );
+        cfg.playback_pages.insert(
+            ChannelId::Chat,
+            ChannelPageState {
+                eq_preamp_db: -30.0,
+                ..ChannelPageState::default()
+            },
+        );
+        fs::write(
+            &cfg_path,
+            serde_json::to_string(&cfg).expect("serialize config"),
+        )
+        .expect("write config");
+
+        let loaded = WinUiConfig::load_from_paths(&cfg_path, &sidecar_path);
+        assert!((loaded.playback_pages[&ChannelId::Game].eq_preamp_db - 12.0).abs() < 1e-6);
+        assert!((loaded.playback_pages[&ChannelId::Chat].eq_preamp_db - (-12.0)).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn winui_config_rollback_preserves_custom_eq_via_sidecar() {
+        let dir =
+            std::env::temp_dir().join(format!("rustmix_eq_rollback_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("winui_config.json");
+        let sidecar_path = WinUiConfig::eq_sidecar_path(&cfg_path);
+
+        let custom_nodes = vec![
+            EqNodeState {
+                enabled: true,
+                kind: FilterKind::HighPass,
+                freq_hz: 65.0,
+                gain_db: 0.0,
+                q: 0.85,
+            },
+            EqNodeState {
+                enabled: true,
+                kind: FilterKind::Peaking,
+                freq_hz: 2_350.0,
+                gain_db: 5.5,
+                q: 4.2,
+            },
+        ];
+        let mut head_cfg = WinUiConfig::default();
+        head_cfg.playback_pages.insert(
+            ChannelId::Game,
+            ChannelPageState {
+                eq_gains_db: [0.0; 5],
+                eq_nodes: custom_nodes.clone(),
+                eq_preamp_db: -3.5,
+                ..ChannelPageState::default()
+            },
+        );
+        head_cfg.save_to_paths(&cfg_path, &sidecar_path);
+
+        // Simulate older build rewriting winui_config.json without eq_nodes / eq_preamp_db.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).expect("read config"))
+                .expect("parse json");
+        if let Some(page_obj) = value
+            .get_mut("playback_pages")
+            .and_then(|m| m.get_mut("game"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            page_obj.remove("eq_nodes");
+            page_obj.remove("eq_preamp_db");
+        }
+        fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&value).expect("serialize stripped config"),
+        )
+        .expect("write stripped config");
+
+        let recovered = WinUiConfig::load_from_paths(&cfg_path, &sidecar_path);
+        let game = &recovered.playback_pages[&ChannelId::Game];
+        assert_eq!(game.eq_nodes, custom_nodes);
+        assert!((game.eq_preamp_db - (-3.5)).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -101,7 +101,10 @@ impl ParametricEqProcessor {
         }
 
         let needed_states = coeffs.len() * self.channels;
-        if self.states.len() != needed_states {
+        if coeffs.len() != self.filters.len() || self.states.len() != needed_states {
+            // Active filter layout changed: clear delay lines so channel histories
+            // are never reinterpreted under a different filter-count stride.
+            self.states.clear();
             self.states.resize(needed_states, BiquadState::default());
         }
         self.filters = coeffs;
@@ -263,6 +266,51 @@ mod tests {
             cancelled[0].abs() < 0.15,
             "expected ~0 dB at 1 kHz, got {}",
             cancelled[0]
+        );
+    }
+
+    use rustmix_core::{EqBand, EqMacroSliders};
+
+    #[test]
+    fn deleting_or_disabling_node_resets_states_without_channel_crosstalk() {
+        let mut proc = ParametricEqProcessor::new(48_000, 2).expect("valid sr");
+        let mut eq = ParametricEq {
+            enabled: true,
+            preamp_db: 0.0,
+            bands: vec![
+                EqBand::new(1, FilterKind::Peaking, 200.0, 0.0, 1.0),
+                EqBand::new(2, FilterKind::Peaking, 1_000.0, 12.0, 1.0),
+            ],
+            macros: EqMacroSliders::default(),
+        };
+        proc.update_params(&eq);
+
+        // Excite only the left channel.
+        let mut impulse = [0.25_f32, 0.0];
+        proc.process_interleaved(&mut impulse);
+
+        // Delete the first node (filter count 2 -> 1).
+        let mut deleted = eq.clone();
+        deleted.bands.remove(0);
+        proc.update_params(&deleted);
+        let mut silence = [0.0_f32, 0.0];
+        proc.process_interleaved(&mut silence);
+        assert!(
+            silence[1].abs() < f32::EPSILON,
+            "right channel leaked left history after delete: {silence:?}"
+        );
+
+        // Repeat for disabling the first node (active filter count 2 -> 1).
+        proc.update_params(&eq);
+        let mut impulse2 = [0.25_f32, 0.0];
+        proc.process_interleaved(&mut impulse2);
+        eq.bands[0].enabled = false;
+        proc.update_params(&eq);
+        let mut silence2 = [0.0_f32, 0.0];
+        proc.process_interleaved(&mut silence2);
+        assert!(
+            silence2[1].abs() < f32::EPSILON,
+            "right channel leaked left history after disable: {silence2:?}"
         );
     }
 }
