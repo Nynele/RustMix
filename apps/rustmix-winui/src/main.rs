@@ -1819,43 +1819,13 @@ impl RustMixWinUi {
                 } else {
                     ch_dot_color
                 };
-                // Shared rounded capsule geometry matching the fader line exactly in width & radius.
-                let mut meter_children: Vec<View> = vec![
-                    rounded_panel(
-                        0.0,
-                        0.0,
-                        MIXER_METER_WIDTH,
-                        meter_h,
-                        CornerRadius::uniform(MIXER_METER_RADIUS),
-                        self.subtle_surface(),
-                    ),
-                    rounded_panel(
-                        0.0,
-                        0.0,
-                        MIXER_METER_WIDTH,
-                        tick_y,
-                        CornerRadius::new(MIXER_METER_RADIUS, MIXER_METER_RADIUS, 0.0, 0.0),
-                        Color {
-                            a: 48,
-                            r: 160,
-                            g: 166,
-                            b: 178,
-                        },
-                    ),
-                    rounded_rect(
-                        (MIXER_METER_WIDTH - MIXER_METER_TICK_WIDTH) * 0.5,
-                        tick_y - MIXER_TICK_HEIGHT * 0.5,
-                        MIXER_METER_TICK_WIDTH,
-                        MIXER_TICK_HEIGHT,
-                        MIXER_TICK_RADIUS,
-                        Color {
-                            a: 185,
-                            r: 220,
-                            g: 224,
-                            b: 232,
-                        },
-                    ),
-                ];
+                // Shared rounded capsule geometry matching the fader line exactly in width, radius & colors.
+                let mut meter_children = build_mixer_rail_base(0.0, meter_h, tick_y);
+                meter_children.push(build_mixer_rail_tick(
+                    (MIXER_METER_WIDTH - MIXER_METER_TICK_WIDTH) * 0.5,
+                    MIXER_METER_TICK_WIDTH,
+                    tick_y,
+                ));
                 if let Some(seg) = compute_meter_fill_geometry(meter_peak, meter_h) {
                     meter_children.push(render_capsule_segment(seg, meter_color));
                 }
@@ -1877,65 +1847,26 @@ impl RustMixWinUi {
                     .grid_column(1)
                     .children(meter_children);
                 let fader_w = MIXER_FADER_HIT_WIDTH;
-                let track_w = MIXER_FADER_TRACK_WIDTH;
-                let track_x = (fader_w - track_w) * 0.5;
                 let thumb_y = fader_y_from_pct_with_height(f64::from(vol_f32) * 100.0, meter_h);
                 // Follow the single user-selected accent color everywhere (logo, faders, EQ, tray).
                 let blue_fill = accent;
-                let boost_zone_bg = Color {
-                    a: 95,
-                    r: 138,
-                    g: 144,
-                    b: 158,
-                };
-                let base_track_bg = Color {
-                    a: 55,
-                    r: 160,
-                    g: 166,
-                    b: 178,
-                };
-                let tick_color = Color {
-                    a: 215,
-                    r: 225,
-                    g: 230,
-                    b: 238,
-                };
-                let mut fader_children: Vec<View> = vec![
-                    // Lower 0-100% track (flat top meets boost zone seamlessly at 100%)
-                    rounded_panel(
-                        track_x,
-                        tick_y,
-                        track_w,
-                        (meter_h - tick_y).max(0.0),
-                        CornerRadius::new(0.0, 0.0, MIXER_FADER_RADIUS, MIXER_FADER_RADIUS),
-                        base_track_bg,
-                    ),
-                    // Upper 100-150% grey extension zone (rounded top pill, flat bottom at 100%)
-                    rounded_panel(
-                        track_x,
-                        0.0,
-                        track_w,
-                        tick_y,
-                        CornerRadius::new(MIXER_FADER_RADIUS, MIXER_FADER_RADIUS, 0.0, 0.0),
-                        boost_zone_bg,
-                    ),
-                ];
-                if let Some(mut seg) =
+                // Render the fader rail as a direct bare sibling Canvas matching meter_bar exactly
+                // so wrapping inside the Border hit-target never clips its top/bottom rounded caps.
+                let mut fader_rail_children = build_mixer_rail_base(0.0, meter_h, tick_y);
+                if let Some(seg) =
                     compute_fader_fill_geometry(f64::from(vol_f32) * 100.0, meter_h, tick_y)
                 {
-                    seg.left += track_x;
-                    fader_children.push(render_capsule_segment(seg, blue_fill));
+                    fader_rail_children.push(render_capsule_segment(seg, blue_fill));
                 }
-                // Crisp rounded tick mark at 100%
-                fader_children.push(rounded_rect(
-                    (fader_w - MIXER_FADER_TICK_WIDTH) * 0.5,
-                    tick_y - MIXER_TICK_HEIGHT * 0.5,
-                    MIXER_FADER_TICK_WIDTH,
-                    MIXER_TICK_HEIGHT,
-                    MIXER_TICK_RADIUS,
-                    tick_color,
-                ));
-                // Draggable thumb knob (Ellipse for smooth anti-aliased circle at all DPI scales)
+                let fader_rail = Canvas::new()
+                    .width(MIXER_RAIL_WIDTH)
+                    .height(meter_h)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .is_hit_test_visible(false)
+                    .grid_column(0)
+                    .children(fader_rail_children);
+                // Crisp rounded tick mark at 100% and draggable thumb knob (Ellipse for smooth AA circle).
                 let thumb_size = MIXER_FADER_THUMB_SIZE;
                 let thumb_stroke = if f64::from(vol_f32) > 1.005 {
                     Color {
@@ -1947,7 +1878,12 @@ impl RustMixWinUi {
                 } else {
                     blue_fill
                 };
-                fader_children.push(
+                let fader_overlay_children: Vec<View> = vec![
+                    build_mixer_rail_tick(
+                        (fader_w - MIXER_FADER_TICK_WIDTH) * 0.5,
+                        MIXER_FADER_TICK_WIDTH,
+                        tick_y,
+                    ),
                     Ellipse::new()
                         .width(thumb_size)
                         .height(thumb_size)
@@ -1962,8 +1898,16 @@ impl RustMixWinUi {
                         .canvas_left((fader_w - thumb_size) * 0.5)
                         .canvas_top((thumb_y - thumb_size * 0.5).clamp(0.0, meter_h - thumb_size))
                         .into(),
-                );
-                let fader_canvas = Border::new()
+                ];
+                let fader_overlay = Canvas::new()
+                    .width(fader_w)
+                    .height(meter_h)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .is_hit_test_visible(false)
+                    .grid_column(0)
+                    .children(fader_overlay_children);
+                let fader_hit = Border::new()
                     .background(Color {
                         a: 1,
                         r: 0,
@@ -1990,20 +1934,17 @@ impl RustMixWinUi {
                         }
                     }))
                     .on_pointer_released(ctx.callback(|_: PointerEventInfo| Msg::FaderPointerUp))
-                    .grid_column(0)
-                    .content(
-                        Canvas::new()
-                            .width(fader_w)
-                            .height(meter_h)
-                            .children(fader_children),
-                    );
+                    .grid_column(0);
                 let fader_row = Grid::new()
-                    .columns([GridLength::Auto, GridLength::Auto])
+                    .columns([
+                        GridLength::Pixel(fader_w),
+                        GridLength::Pixel(MIXER_METER_WIDTH),
+                    ])
                     .column_spacing(10.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_row(2)
-                    .children((fader_canvas, meter_bar));
+                    .children((fader_rail, fader_overlay, fader_hit, meter_bar));
 
                 Border::new()
                     .background(self.card_bg())
@@ -8747,10 +8688,28 @@ const EQ_PAD_BOTTOM: f64 = 18.0;
 // across all 6 strips (including Master) so both match exactly in width and corner radius.
 const MIXER_RAIL_WIDTH: f64 = 6.0;
 const MIXER_RAIL_RADIUS: f64 = MIXER_RAIL_WIDTH * 0.5;
+const MIXER_RAIL_BASE_COLOR: Color = Color {
+    a: 55,
+    r: 160,
+    g: 166,
+    b: 178,
+};
+const MIXER_RAIL_BOOST_OVERLAY: Color = Color {
+    a: 48,
+    r: 160,
+    g: 166,
+    b: 178,
+};
+const MIXER_RAIL_TICK_COLOR: Color = Color {
+    a: 215,
+    r: 225,
+    g: 230,
+    b: 238,
+};
 
 const MIXER_METER_WIDTH: f64 = MIXER_RAIL_WIDTH;
 const MIXER_METER_RADIUS: f64 = MIXER_RAIL_RADIUS;
-const MIXER_METER_TICK_WIDTH: f64 = 8.0;
+const MIXER_METER_TICK_WIDTH: f64 = 10.0;
 const MIXER_PEAK_HOLD_HEIGHT: f64 = 2.0;
 const MIXER_PEAK_HOLD_RADIUS: f64 = MIXER_PEAK_HOLD_HEIGHT * 0.5;
 
@@ -8919,6 +8878,38 @@ fn rounded_rect(left: f64, top: f64, width: f64, height: f64, radius: f64, fill:
         .canvas_left(left)
         .canvas_top(top)
         .into()
+}
+
+fn build_mixer_rail_base(left: f64, meter_h: f64, tick_y: f64) -> Vec<View> {
+    vec![
+        rounded_rect(
+            left,
+            0.0,
+            MIXER_RAIL_WIDTH,
+            meter_h,
+            MIXER_RAIL_RADIUS,
+            MIXER_RAIL_BASE_COLOR,
+        ),
+        rounded_panel(
+            left,
+            0.0,
+            MIXER_RAIL_WIDTH,
+            tick_y,
+            CornerRadius::new(MIXER_RAIL_RADIUS, MIXER_RAIL_RADIUS, 0.0, 0.0),
+            MIXER_RAIL_BOOST_OVERLAY,
+        ),
+    ]
+}
+
+fn build_mixer_rail_tick(left: f64, width: f64, tick_y: f64) -> View {
+    rounded_rect(
+        left,
+        tick_y - MIXER_TICK_HEIGHT * 0.5,
+        width,
+        MIXER_TICK_HEIGHT,
+        MIXER_TICK_RADIUS,
+        MIXER_RAIL_TICK_COLOR,
+    )
 }
 
 /// Dispatches a `CapsuleSegment` to the WinUI 3 primitive that rounds cleanly at its exact size:
