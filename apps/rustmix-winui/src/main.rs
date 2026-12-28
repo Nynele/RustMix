@@ -473,6 +473,7 @@ enum Msg {
     EndDrag(Option<ChannelId>),
     RefreshAudio,
     CycleDevBannerOverride,
+    BannerAnimTick(u64),
     AutoSetDefaults,
     ChannelVolume {
         id: ChannelId,
@@ -670,6 +671,8 @@ struct RustMixWinUi {
     defaults_checked: bool,
     last_defaults_check: Option<Instant>,
     banner_anim: f64,
+    banner_anim_gen: u64,
+    banner_anim_track: Option<(Instant, f64, f64)>,
     banner_last_is_startup: bool,
     #[cfg(debug_assertions)]
     dev_banner_override: Option<bool>,
@@ -1523,13 +1526,38 @@ impl RustMixWinUi {
         current_fader_height_for_banner(self.banner_anim)
     }
 
+    fn start_banner_transition(&mut self, target_visible: bool, context: &ComponentContext<Self>) {
+        let target = if target_visible { 1.0 } else { 0.0 };
+        if let Some((_, _, cur_target)) = self.banner_anim_track
+            && (cur_target - target).abs() <= f64::EPSILON
+        {
+            return;
+        }
+        if self.banner_anim_track.is_none() && (self.banner_anim - target).abs() <= 0.002 {
+            self.banner_anim = target;
+            return;
+        }
+        self.banner_anim_gen = self.banner_anim_gen.wrapping_add(1);
+        let anim_gen = self.banner_anim_gen;
+        self.banner_anim_track = Some((Instant::now(), self.banner_anim, target));
+        context.spawn_background(move |token| {
+            std::thread::sleep(Duration::from_millis(BANNER_ANIM_TICK_MS));
+            let _ = token;
+            Msg::BannerAnimTick(anim_gen)
+        });
+    }
+
     fn build_infobar(&self, ctx: &ViewContext<Self>) -> View {
         let anim = self.banner_anim.clamp(0.0, 1.0);
-        if anim <= 0.004 {
+        if anim <= 0.002 {
             return Rectangle::new().width(0.0).height(0.0).into();
         }
         let slot_h = (MIXER_INFOBAR_HEIGHT * anim).max(0.0);
         let bottom_gap = MIXER_INFOBAR_GAP * anim;
+        let shell_opacity = banner_shell_opacity(anim);
+        let content_opacity = banner_content_opacity(anim);
+        let show_content = anim >= BANNER_CONTENT_MIN_ANIM;
+        let border_w = if slot_h >= 2.0 { 1.0 } else { 0.0 };
         let startup_info = self.startup_banner_info();
         let forced_on = self.dev_banner_override_state() == Some(true);
         let show_startup = !forced_on
@@ -1540,7 +1568,7 @@ impl RustMixWinUi {
                         self.audio.is_some(),
                         &self.defaults,
                     )));
-        let card: Border = if show_startup {
+        let (bar_bg, badge, inner_opt): (Color, Color, Option<View>) = if show_startup {
             let (stage, elapsed_ms) =
                 startup_info.unwrap_or_else(|| ("Virtual devices ready".to_owned(), 0));
             let accent = self.accent_color();
@@ -1550,52 +1578,41 @@ impl RustMixWinUi {
                 g: accent.g,
                 b: accent.b,
             };
-            Border::new()
-                .height(slot_h)
-                .opacity(anim)
-                .margin(windows_reactor::Thickness::new(0.0, 0.0, 0.0, bottom_gap))
-                .background(bar_bg)
-                .border_brush(accent)
-                .border_thickness(1.0)
-                .corner_radius(6.0)
-                .padding(windows_reactor::Thickness::new(12.0, 8.0 * anim, 12.0, 8.0 * anim))
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .vertical_alignment(VerticalAlignment::Stretch)
-                .content(
-                    Grid::new()
-                        .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-                        .column_spacing(12.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .children((
-                            Rectangle::new()
-                                .width(4.0)
-                                .height((24.0 * anim).max(0.0))
-                                .radius_x(2.0)
-                                .radius_y(2.0)
-                                .fill(accent)
-                                .vertical_alignment(VerticalAlignment::Center),
-                            StackPanel::new()
-                                .spacing(2.0)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .children((
-                                    TextBlock::new()
-                                        .text(stage)
-                                        .text_wrapping(TextWrapping::Wrap)
-                                        .font_size(13.0),
-                                    TextBlock::new()
-                                        .text("Window ready — virtual devices attach in parallel without blocking the UI.")
-                                        .font_size(11.5)
-                                        .opacity(0.78),
-                                ))
-                                .grid_column(1),
-                            TextBlock::new()
-                                .text(format!("{elapsed_ms} ms"))
-                                .font_size(11.5)
-                                .opacity(0.75)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(2),
-                        )),
-                )
+            let inner = show_content.then(|| {
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(12.0)
+                    .opacity(content_opacity)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        Rectangle::new()
+                            .width(4.0)
+                            .height(24.0)
+                            .radius_x(2.0)
+                            .radius_y(2.0)
+                            .fill(accent)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        StackPanel::new()
+                            .spacing(2.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .children((
+                                TextBlock::new().text(stage).font_size(13.0),
+                                TextBlock::new()
+                                    .text("Window ready — virtual devices attach in parallel without blocking the UI.")
+                                    .font_size(11.5)
+                                    .opacity(0.78),
+                            ))
+                            .grid_column(1),
+                        TextBlock::new()
+                            .text(format!("{elapsed_ms} ms"))
+                            .font_size(11.5)
+                            .opacity(0.75)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(2),
+                    ))
+                    .into()
+            });
+            (bar_bg, accent, inner)
         } else {
             let mut msg =
                 "Set RustMix devices as your default audio devices in Windows sound settings."
@@ -1625,51 +1642,51 @@ impl RustMixWinUi {
                 g: 83,
                 b: 86,
             };
-            Border::new()
-                .height(slot_h)
-                .opacity(anim)
-                .margin(windows_reactor::Thickness::new(0.0, 0.0, 0.0, bottom_gap))
-                .background(bar_bg)
-                .border_brush(badge)
-                .border_thickness(1.0)
-                .corner_radius(6.0)
-                .padding(windows_reactor::Thickness::new(
-                    12.0,
-                    8.0 * anim,
-                    12.0,
-                    8.0 * anim,
-                ))
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .vertical_alignment(VerticalAlignment::Stretch)
-                .content(
-                    Grid::new()
-                        .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-                        .column_spacing(12.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .children((
-                            Rectangle::new()
-                                .width(4.0)
-                                .height((24.0 * anim).max(0.0))
-                                .radius_x(2.0)
-                                .radius_y(2.0)
-                                .fill(badge)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(0),
-                            TextBlock::new()
-                                .text(msg)
-                                .text_wrapping(TextWrapping::Wrap)
-                                .font_size(12.5)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(1),
-                            Button::new()
-                                .content("Click to auto set defaults")
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .on_click(ctx.message(Msg::AutoSetDefaults))
-                                .grid_column(2),
-                        )),
-                )
+            let inner = show_content.then(|| {
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                    .column_spacing(12.0)
+                    .opacity(content_opacity)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        Rectangle::new()
+                            .width(4.0)
+                            .height(24.0)
+                            .radius_x(2.0)
+                            .radius_y(2.0)
+                            .fill(badge)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(0),
+                        TextBlock::new()
+                            .text(msg)
+                            .font_size(12.5)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(1),
+                        Button::new()
+                            .content("Click to auto set defaults")
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .on_click(ctx.message(Msg::AutoSetDefaults))
+                            .grid_column(2),
+                    ))
+                    .into()
+            });
+            (bar_bg, badge, inner)
         };
-        card.into()
+        let content: View =
+            inner_opt.unwrap_or_else(|| Rectangle::new().width(0.0).height(0.0).into());
+        Border::new()
+            .height(slot_h)
+            .opacity(shell_opacity)
+            .margin(windows_reactor::Thickness::new(0.0, 0.0, 0.0, bottom_gap))
+            .background(bar_bg)
+            .border_brush(badge)
+            .border_thickness(border_w)
+            .corner_radius(6.0)
+            .padding(windows_reactor::Thickness::new(12.0, 0.0, 12.0, 0.0))
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .content(content)
+            .into()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6568,6 +6585,8 @@ impl Component for RustMixWinUi {
             defaults_checked: false,
             last_defaults_check: None,
             banner_anim: 0.0,
+            banner_anim_gen: 0,
+            banner_anim_track: None,
             banner_last_is_startup: false,
             #[cfg(debug_assertions)]
             dev_banner_override: None,
@@ -6969,12 +6988,7 @@ impl Component for RustMixWinUi {
                     self.banner_last_is_startup = false;
                 }
                 let banner_target = self.infobar_target_visible();
-                let (next_banner_anim, banner_animating) =
-                    step_banner_anim(self.banner_anim, banner_target, f64::from(dt_s));
-                self.banner_anim = next_banner_anim;
-                if banner_animating {
-                    any_meter_active = true;
-                }
+                self.start_banner_transition(banner_target, context);
                 if self.page == Page::Mixer
                     && let Some(host) = self.virtual_host.as_ref()
                 {
@@ -7235,11 +7249,27 @@ impl Component for RustMixWinUi {
                         self.banner_last_is_startup = false;
                     }
                     log_line(&format!("[dev] defaults alert override -> {next:?}"));
-                    context.spawn_background(|token| {
-                        std::thread::sleep(Duration::from_millis(16));
-                        let _ = token;
-                        Msg::Tick
-                    });
+                    let target_visible = self.infobar_target_visible();
+                    self.start_banner_transition(target_visible, context);
+                }
+            }
+            Msg::BannerAnimTick(anim_gen) => {
+                if anim_gen != self.banner_anim_gen {
+                    return;
+                }
+                if let Some((started_at, from, target)) = self.banner_anim_track {
+                    let (next, active) =
+                        eval_banner_anim(from, target, started_at.elapsed().as_secs_f64());
+                    self.banner_anim = next;
+                    if active {
+                        context.spawn_background(move |token| {
+                            std::thread::sleep(Duration::from_millis(BANNER_ANIM_TICK_MS));
+                            let _ = token;
+                            Msg::BannerAnimTick(anim_gen)
+                        });
+                    } else {
+                        self.banner_anim_track = None;
+                    }
                 }
             }
             Msg::AutoSetDefaults => {
@@ -9108,7 +9138,9 @@ const EQ_PAD_BOTTOM: f64 = 18.0;
 const MIXER_HEADER_HEIGHT: f64 = 38.0;
 const MIXER_INFOBAR_HEIGHT: f64 = 64.0;
 const MIXER_INFOBAR_GAP: f64 = 12.0;
-const MIXER_BANNER_ANIM_TAU_S: f64 = 0.07;
+const BANNER_ANIM_TICK_MS: u64 = 16; // ~60 fps single-loop transition
+const BANNER_ANIM_DURATION_S: f64 = 0.24;
+const BANNER_CONTENT_MIN_ANIM: f64 = 0.62; // unmounts inner controls before height shrinks below 40px
 const MIXER_DEVICE_ROW_HEIGHT: f64 = 56.0;
 // Card chrome: padding (20) + border (2) + 6 row gaps (36) + title (28) + Device row (56)
 // + volume/mute row (32) + divider (1) + "Assigned apps" label (17) + apps box (86) = 278.
@@ -9146,19 +9178,32 @@ fn should_show_banner_with_override(
     }
 }
 
-fn step_banner_anim(cur: f64, target_visible: bool, dt_s: f64) -> (f64, bool) {
-    let target = if target_visible { 1.0 } else { 0.0 };
-    let diff = target - cur;
-    if diff.abs() <= 0.004 {
+/// Duration-based banner progress evaluation (`60 fps` friendly, zero recursive tail jitter).
+/// Uses Fluent ease-out cubic on appear (`0 -> 1`) and smooth ease-in-out cubic on disappear (`1 -> 0`).
+fn eval_banner_anim(from: f64, target: f64, elapsed_s: f64) -> (f64, bool) {
+    let p = (elapsed_s / BANNER_ANIM_DURATION_S).clamp(0.0, 1.0);
+    if p >= 1.0 {
         return (target, false);
     }
-    let alpha = 1.0 - (-dt_s.clamp(0.001, 0.25) / MIXER_BANNER_ANIM_TAU_S).exp();
-    let next = diff.mul_add(alpha, cur).clamp(0.0, 1.0);
-    if (target - next).abs() <= 0.004 {
-        (target, false)
+    let eased = if target >= from {
+        // Ease-out cubic: brisk responsive open, gentle settle.
+        1.0 - (1.0 - p).powi(3)
+    } else if p < 0.5 {
+        // Ease-in-out cubic: stable soft start and clean zero settle on disappear.
+        4.0 * p * p * p
     } else {
-        (next, true)
-    }
+        1.0 - (-2.0 * p + 2.0).powi(3) / 2.0
+    };
+    let next = (target - from).mul_add(eased, from).clamp(0.0, 1.0);
+    (next, true)
+}
+
+fn banner_shell_opacity(anim: f64) -> f64 {
+    (anim / BANNER_CONTENT_MIN_ANIM).clamp(0.0, 1.0)
+}
+
+fn banner_content_opacity(anim: f64) -> f64 {
+    ((anim - BANNER_CONTENT_MIN_ANIM) / (1.0 - BANNER_CONTENT_MIN_ANIM)).clamp(0.0, 1.0)
 }
 
 fn banner_occupied_height(anim: f64) -> f64 {
@@ -11734,32 +11779,33 @@ mod tests {
 
     #[test]
     fn banner_animation_interpolates_and_settles_cleanly() {
-        let mut anim = 0.0;
-        let mut steps = 0;
-        loop {
-            let (next, active) = step_banner_anim(anim, true, 0.033);
-            assert!(next >= anim);
-            anim = next;
-            steps += 1;
-            if !active || steps > 60 {
-                break;
+        // Appear (0 -> 1) rises monotonically and settles at exact 1.0.
+        let mut prev = 0.0;
+        for step in 1..=16 {
+            let (next, active) = eval_banner_anim(0.0, 1.0, f64::from(step) * 0.016);
+            assert!(next >= prev);
+            prev = next;
+            if step == 16 {
+                assert!(!active);
+                assert!((next - 1.0).abs() < f64::EPSILON);
             }
         }
-        assert!((anim - 1.0).abs() < f64::EPSILON);
-        assert!(steps > 1 && steps < 30);
-
-        steps = 0;
-        loop {
-            let (next, active) = step_banner_anim(anim, false, 0.033);
-            assert!(next <= anim);
-            anim = next;
-            steps += 1;
-            if !active || steps > 60 {
-                break;
+        // Disappear (1 -> 0) drops monotonically and settles at exact 0.0.
+        prev = 1.0;
+        for step in 1..=16 {
+            let (next, active) = eval_banner_anim(1.0, 0.0, f64::from(step) * 0.016);
+            assert!(next <= prev);
+            prev = next;
+            if step == 16 {
+                assert!(!active);
+                assert!(next.abs() < f64::EPSILON);
             }
         }
-        assert!(anim.abs() < f64::EPSILON);
-        assert!(steps > 1 && steps < 30);
+        // Content fades out completely before shell collapses below control height.
+        assert!(banner_content_opacity(BANNER_CONTENT_MIN_ANIM).abs() < f64::EPSILON);
+        assert!(banner_content_opacity(0.4) < f64::EPSILON);
+        assert!((banner_shell_opacity(BANNER_CONTENT_MIN_ANIM) - 1.0).abs() < f64::EPSILON);
+        assert!(banner_shell_opacity(0.31) > 0.45 && banner_shell_opacity(0.31) < 0.55);
     }
 
     #[test]
