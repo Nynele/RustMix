@@ -1518,13 +1518,14 @@ impl RustMixWinUi {
                 if ch == ChannelId::Master
                     && let Some(dsp) = self.dsp.as_ref()
                 {
-                    let cur_bridge_id = dsp
+                    let cur_bridge = dsp
                         .target_output
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .as_ref()
-                        .map(|(id, _)| id.clone());
-                    if cur_bridge_id.as_deref() != Some(dev.id.as_str()) {
+                        .clone();
+                    let cur_bridge_id = cur_bridge.as_ref().map(|(id, _)| id.as_str());
+                    if cur_bridge_id != Some(dev.id.as_str()) {
+                        let prev_name = cur_bridge.as_ref().map(|(_, n)| n.as_str());
                         dsp.set_physical_output(dev.id.clone(), dev.name.clone());
                         let verb = if idx_changed {
                             "auto-switched"
@@ -1535,6 +1536,19 @@ impl RustMixWinUi {
                             "[device-manager] {verb} bridge output -> \"{}\"",
                             dev.name
                         ));
+                        if let Some(old_name) = prev_name {
+                            let is_fallback = !live_pb_names
+                                .iter()
+                                .any(|n| n.eq_ignore_ascii_case(old_name));
+                            let (title, body) = format_device_switch_notification(
+                                self.config.language,
+                                false,
+                                Some(old_name),
+                                &dev.name,
+                                is_fallback,
+                            );
+                            native_tray::notify(&title, &body);
+                        }
                     }
                 } else if idx_changed {
                     log_line(&format!(
@@ -1569,11 +1583,32 @@ impl RustMixWinUi {
                 config_dirty = true;
             }
             if idx_changed && let Some(dsp) = self.dsp.as_ref() {
+                let prev_mic_name = dsp
+                    .target_mic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(|(_, n)| n.clone());
                 dsp.set_physical_mic(dev.id.clone(), dev.name.clone());
                 log_line(&format!(
                     "[device-manager] auto-switched Mic -> \"{}\"",
                     dev.name
                 ));
+                if let Some(old_name) = prev_mic_name.as_deref()
+                    && !old_name.eq_ignore_ascii_case(&dev.name)
+                {
+                    let is_fallback = !live_cap_names
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(old_name));
+                    let (title, body) = format_device_switch_notification(
+                        self.config.language,
+                        true,
+                        Some(old_name),
+                        &dev.name,
+                        is_fallback,
+                    );
+                    native_tray::notify(&title, &body);
+                }
             }
         }
 
@@ -14134,6 +14169,8 @@ mod native_tray {
     const NIF_MESSAGE: u32 = 0x0000_0001;
     const NIF_ICON: u32 = 0x0000_0002;
     const NIF_TIP: u32 = 0x0000_0004;
+    const NIF_INFO: u32 = 0x0000_0010;
+    const NIIF_INFO: u32 = 0x0000_0001;
     const ICON_ID: u32 = 1;
 
     const IMAGE_ICON: u32 = 1;
@@ -14581,6 +14618,30 @@ mod native_tray {
         TRAY_STATE.with(|cell| cell.borrow_mut().last_menu_anchor.take())
     }
 
+    /// Shows a native Windows notification balloon/toast anchored to the RustMix tray icon.
+    pub fn notify(title: &str, body: &str) {
+        TRAY_STATE.with(|cell| {
+            let st = cell.borrow();
+            if !st.added || st.hwnd.is_null() {
+                return;
+            }
+            let mut nid = make_nid(st.hwnd, st.hicon);
+            nid.u_flags = NIF_INFO;
+            nid.dw_info_flags = NIIF_INFO;
+            write_utf16_buf(&mut nid.sz_info_title, title);
+            write_utf16_buf(&mut nid.sz_info, body);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+        });
+    }
+
+    fn write_utf16_buf<const N: usize>(buf: &mut [u16; N], text: &str) {
+        let units: Vec<u16> = text.encode_utf16().take(N.saturating_sub(1)).collect();
+        buf.fill(0);
+        buf[..units.len()].copy_from_slice(&units);
+    }
+
     pub fn remove() {
         TRAY_STATE.with(|cell| {
             let mut st = cell.borrow_mut();
@@ -14606,7 +14667,39 @@ mod native_tray {
     pub fn take_last_anchor() -> Option<ScreenPoint> {
         None
     }
+    pub fn notify(_title: &str, _body: &str) {}
     pub fn remove() {}
+}
+
+fn format_device_switch_notification(
+    lang: AppLanguage,
+    is_mic: bool,
+    from_name: Option<&str>,
+    to_name: &str,
+    is_fallback: bool,
+) -> (String, String) {
+    let to_short = compact_device_name(to_name);
+    let from_short = from_name.map(compact_device_name);
+    let es = lang == AppLanguage::Spanish;
+    let title = match (is_mic, is_fallback, es) {
+        (false, true, false) => "Audio output switched (fallback)",
+        (false, true, true) => "Salida de audio cambiada (alternativa)",
+        (false, false, false) => "Audio output switched",
+        (false, false, true) => "Salida de audio cambiada",
+        (true, true, false) => "Microphone switched (fallback)",
+        (true, true, true) => "Micrófono cambiado (alternativa)",
+        (true, false, false) => "Microphone switched",
+        (true, false, true) => "Micrófono cambiado",
+    };
+    let body = match (from_short, is_fallback, es) {
+        (Some(old), true, false) => format!("Using \"{to_short}\" instead of \"{old}\""),
+        (Some(old), true, true) => format!("Usando \"{to_short}\" en lugar de \"{old}\""),
+        (Some(old), false, false) => format!("Now using \"{to_short}\" (was \"{old}\")"),
+        (Some(old), false, true) => format!("Ahora usando \"{to_short}\" (antes \"{old}\")"),
+        (None, _, false) => format!("Now using \"{to_short}\""),
+        (None, _, true) => format!("Ahora usando \"{to_short}\""),
+    };
+    (title.to_owned(), body)
 }
 
 fn spawn_restart_self() -> bool {
@@ -15883,5 +15976,30 @@ mod fader_drag_tests {
                 .iter()
                 .any(|h| h.name == out_b.name && h.connected)
         );
-    }
-}
+
+mod device_notification_tests {
+    use super::*;
+
+    #[test]
+    fn formats_device_switch_and_fallback_notifications() {
+        let (t, b) = format_device_switch_notification(
+            AppLanguage::English,
+            false,
+            Some("Realtek HD Audio 2nd output (Realtek(R) Audio)"),
+            "Headphones (Krom Kapsule Microphone)",
+            true,
+        );
+        assert!(t.contains("fallback"));
+        assert!(b.contains("Krom Kapsule Microphone"));
+        assert!(b.contains("Realtek HD Audio 2nd output"));
+
+        let (t_es, b_es) = format_device_switch_notification(
+            AppLanguage::Spanish,
+            true,
+            Some("Microphone (USB)"),
+            "Microphone (Headset)",
+            false,
+        );
+        assert!(t_es.contains("Micrófono"));
+        assert!(b_es.contains("Headset"));
+        assert!(b_es.contains("USB"));
