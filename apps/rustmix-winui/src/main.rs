@@ -5520,13 +5520,6 @@ impl RustMixWinUi {
             }
         }
 
-        let badge_bg = Color {
-            a: if is_dark { 42 } else { 26 },
-            r: accent.r,
-            g: accent.g,
-            b: accent.b,
-        };
-
         let mut action_children: Vec<View> = Vec::new();
         if has_update {
             action_children.push(
@@ -5634,66 +5627,40 @@ impl RustMixWinUi {
             .vertical_alignment(VerticalAlignment::Stretch)
             .content(
                 Grid::new()
-                    .rows([
-                        GridLength::Auto,
-                        GridLength::Star(1.0),
-                        GridLength::Auto,
-                    ])
+                    .rows([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
                     .row_spacing(16.0)
                     .children((
                         Grid::new()
                             .columns([GridLength::Star(1.0), GridLength::Auto])
                             .grid_row(0)
                             .children((
-                                StackPanel::new()
-                                    .spacing(6.0)
-                                    .grid_column(0)
-                                    .children((
-                                        StackPanel::new()
-                                            .orientation(Orientation::Horizontal)
-                                            .spacing(12.0)
-                                            .vertical_alignment(VerticalAlignment::Center)
-                                            .children((
-                                                TextBlock::new()
-                                                    .text(lang.tr("What's new", "Novedades"))
-                                                    .font_size(26.0),
-                                                Border::new()
-                                                    .background(badge_bg)
-                                                    .border_brush(accent)
-                                                    .border_thickness(1.0)
-                                                    .corner_radius(12.0)
-                                                    .padding(4.0)
-                                                    .vertical_alignment(
-                                                        VerticalAlignment::Center,
-                                                    )
-                                                    .content(
-                                                        TextBlock::new()
-                                                            .text(&tag_label)
-                                                            .font_size(12.0)
-                                                            .foreground(accent),
-                                                    ),
-                                            )),
-                                        TextBlock::new()
-                                            .text(if has_update {
-                                                format!(
-                                                    "{}: v{}  →  {}: {} · {} · {} · {}",
-                                                    lang.tr("Current", "Actual"),
-                                                    env!("CARGO_PKG_VERSION"),
-                                                    lang.tr("New", "Nueva"),
-                                                    tag_label,
-                                                    channel_label,
-                                                    size_label,
-                                                    lang.tr("SHA-256 verified", "SHA-256 verificado"),
-                                                )
-                                            } else {
-                                                format!(
-                                                    "Installed: v{} · {channel_label} channel · {size_label}",
-                                                    env!("CARGO_PKG_VERSION")
-                                                )
-                                            })
-                                            .font_size(12.0)
-                                            .foreground(self.muted_text()),
-                                    )),
+                                StackPanel::new().spacing(6.0).grid_column(0).children((
+                                    TextBlock::new()
+                                        .text(lang.tr("What's new", "Novedades"))
+                                        .font_size(26.0),
+                                    TextBlock::new()
+                                        .text(if has_update {
+                                            format!(
+                                                "{}: v{}  →  {}: {} · {} · {} · {}",
+                                                lang.tr("Current", "Actual"),
+                                                env!("CARGO_PKG_VERSION"),
+                                                lang.tr("New", "Nueva"),
+                                                tag_label,
+                                                channel_label,
+                                                size_label,
+                                                lang.tr("SHA-256 verified", "SHA-256 verificado"),
+                                            )
+                                        } else {
+                                            format!(
+                                                "{}: v{} · {} {channel_label} · {size_label}",
+                                                lang.tr("Installed", "Instalada"),
+                                                env!("CARGO_PKG_VERSION"),
+                                                lang.tr("channel", "canal"),
+                                            )
+                                        })
+                                        .font_size(12.0)
+                                        .foreground(self.muted_text()),
+                                )),
                                 Button::new()
                                     .content(
                                         self.config
@@ -5715,26 +5682,17 @@ impl RustMixWinUi {
                             .grid_row(1)
                             .content(
                                 ScrollViewer::new()
-                                    .horizontal_scroll_bar_visibility(
-                                        ScrollBarVisibility::Disabled,
-                                    )
+                                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
                                     .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                                    .content(
-                                        StackPanel::new()
-                                            .spacing(8.0)
-                                            .children(note_views),
-                                    ),
+                                    .content(StackPanel::new().spacing(8.0).children(note_views)),
                             ),
-                        StackPanel::new()
-                            .spacing(12.0)
-                            .grid_row(2)
-                            .children((
-                                StackPanel::new().children(progress_views),
-                                StackPanel::new()
-                                    .orientation(Orientation::Horizontal)
-                                    .spacing(10.0)
-                                    .children(action_children),
-                            )),
+                        StackPanel::new().spacing(12.0).grid_row(2).children((
+                            StackPanel::new().children(progress_views),
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(10.0)
+                                .children(action_children),
+                        )),
                     )),
             )
             .into()
