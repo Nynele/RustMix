@@ -2386,7 +2386,7 @@ impl RustMixWinUi {
         if let Some(drag) = &self.drag {
             let offset_x = if self.pane_open { 270.0 } else { 122.0 };
             let ghost_left = (drag.x - offset_x).max(0.0);
-            let ghost_top = (drag.y - 20.0 - dev_bar::reserved_height()).max(0.0);
+            let ghost_top = dev_bar::drag_ghost_top(drag.y, 20.0);
             let ghost_inner: View = if let Some(img) = drag
                 .icon_path
                 .as_deref()
@@ -8329,7 +8329,7 @@ impl Component for RustMixWinUi {
         if let Some(drag) = &self.dm_drag {
             let accent = self.accent_color();
             let ghost_left = (drag.x - 16.0).max(0.0);
-            let ghost_top = (drag.y - 22.0 - dev_bar::reserved_height()).max(0.0);
+            let ghost_top = dev_bar::drag_ghost_top(drag.y, 22.0);
             let ghost_fg = if drag.connected {
                 Color {
                     a: 255,

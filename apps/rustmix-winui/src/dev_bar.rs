@@ -21,6 +21,20 @@ pub const fn reserved_height() -> f64 {
     0.0
 }
 
+/// Computes the vertical coordinate for drag ghosts positioned inside `app_root` from
+/// window-client pointer `window_y` and cursor `grab_offset`.
+///
+/// In dev builds `app_root` begins below the 48 DIP custom title bar; in production builds
+/// `app_root` starts at the window top via `window_frame`.
+pub fn drag_ghost_top(window_y: f64, grab_offset: f64) -> f64 {
+    drag_ghost_top_for_mode(window_y, grab_offset, IS_DEV_BUILD)
+}
+
+fn drag_ghost_top_for_mode(window_y: f64, grab_offset: f64, is_dev: bool) -> f64 {
+    let dev_offset = if is_dev { titlebar_height() } else { 0.0 };
+    (window_y - grab_offset - dev_offset).max(0.0)
+}
+
 /// Compile-time build identity emitted by `build.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuildInfo {
@@ -498,6 +512,20 @@ mod tests {
     #[test]
     fn titlebar_height_matches_build_mode() {
         assert_eq!(titlebar_height(), if IS_DEV_BUILD { 48.0 } else { 32.0 });
+    }
+
+    #[test]
+    fn drag_ghost_top_offsets_only_in_dev_builds() {
+        if IS_DEV_BUILD {
+            assert!((drag_ghost_top(120.0, 20.0) - 52.0).abs() < f64::EPSILON);
+            assert!((drag_ghost_top(120.0, 22.0) - 50.0).abs() < f64::EPSILON);
+            assert!((drag_ghost_top(40.0, 20.0) - 0.0).abs() < f64::EPSILON);
+        } else {
+            assert!((drag_ghost_top(120.0, 20.0) - 100.0).abs() < f64::EPSILON);
+            assert!((drag_ghost_top(120.0, 22.0) - 98.0).abs() < f64::EPSILON);
+            assert!((drag_ghost_top(10.0, 20.0) - 0.0).abs() < f64::EPSILON);
+        }
+        assert!((drag_ghost_top_for_mode(100.0, 20.0, false) - 80.0).abs() < f64::EPSILON);
     }
 
     #[test]

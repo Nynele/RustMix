@@ -209,11 +209,11 @@ fn watch_path_or_nearest_parent(path: &Path) {
         println!("cargo::rerun-if-changed={}", path.display());
         return;
     }
-    // Emit the non-existent ref path so Cargo detects its creation, and also watch
-    // its nearest existing ancestor directory for platforms that track dir mtime.
-    println!("cargo::rerun-if-changed={}", path.display());
+    // Watch only the nearest existing ancestor directory (not the missing path itself):
+    // Cargo treats missing rerun-if-changed paths as permanently dirty, forcing every
+    // subsequent build to rerun the build script and recompile the crate.
     for ancestor in path.ancestors().skip(1) {
-        if ancestor.exists() {
+        if !ancestor.as_os_str().is_empty() && ancestor.exists() {
             println!("cargo::rerun-if-changed={}", ancestor.display());
             break;
         }
