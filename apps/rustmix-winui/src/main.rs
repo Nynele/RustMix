@@ -668,6 +668,8 @@ struct RustMixWinUi {
     defaults: DefaultEndpointStatus,
     defaults_checked: bool,
     last_defaults_check: Option<Instant>,
+    banner_anim: f64,
+    banner_last_is_startup: bool,
     banner_note: Option<String>,
     pending_auto_defaults_until: Option<Instant>,
     pending_defaults_rx:
@@ -1483,17 +1485,47 @@ impl RustMixWinUi {
             .content(content)
     }
 
-    fn build_infobar(&self, ctx: &ViewContext<Self>) -> View {
-        // Show non-blocking startup progress while WASAPI + parallel USB/IP attach run
-        let startup_info = self
-            .shared
+    fn startup_banner_info(&self) -> Option<(String, u128)> {
+        self.shared
             .borrow()
             .startup
             .lock()
             .ok()
             .filter(|st| st.in_progress)
-            .map(|st| (st.stage.clone(), st.started_at.elapsed().as_millis()));
-        if let Some((stage, elapsed_ms)) = startup_info {
+            .map(|st| (st.stage.clone(), st.started_at.elapsed().as_millis()))
+    }
+
+    fn infobar_target_visible(&self) -> bool {
+        self.startup_banner_info().is_some()
+            || should_show_defaults_banner(
+                self.defaults_checked,
+                self.audio.is_some(),
+                &self.defaults,
+            )
+    }
+
+    fn current_mixer_fader_height(&self) -> f64 {
+        current_fader_height_for_banner(self.banner_anim)
+    }
+
+    fn build_infobar(&self, ctx: &ViewContext<Self>) -> View {
+        let anim = self.banner_anim.clamp(0.0, 1.0);
+        if anim <= 0.004 {
+            return Rectangle::new().width(0.0).height(0.0).into();
+        }
+        let slot_h = (MIXER_INFOBAR_HEIGHT * anim).max(0.0);
+        let bottom_gap = MIXER_INFOBAR_GAP * anim;
+        let startup_info = self.startup_banner_info();
+        let show_startup = startup_info.as_ref().is_some()
+            || (self.banner_last_is_startup
+                && !should_show_defaults_banner(
+                    self.defaults_checked,
+                    self.audio.is_some(),
+                    &self.defaults,
+                ));
+        let card: Border = if show_startup {
+            let (stage, elapsed_ms) =
+                startup_info.unwrap_or_else(|| ("Virtual devices ready".to_owned(), 0));
             let accent = self.accent_color();
             let bar_bg = Color {
                 a: if self.config.dark_mode { 40 } else { 26 },
@@ -1501,13 +1533,15 @@ impl RustMixWinUi {
                 g: accent.g,
                 b: accent.b,
             };
-            return Border::new()
-                .height(MIXER_INFOBAR_HEIGHT)
+            Border::new()
+                .height(slot_h)
+                .opacity(anim)
+                .margin(windows_reactor::Thickness::new(0.0, 0.0, 0.0, bottom_gap))
                 .background(bar_bg)
                 .border_brush(accent)
                 .border_thickness(1.0)
                 .corner_radius(6.0)
-                .padding(windows_reactor::Thickness::new(12.0, 8.0, 12.0, 8.0))
+                .padding(windows_reactor::Thickness::new(12.0, 8.0 * anim, 12.0, 8.0 * anim))
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .vertical_alignment(VerticalAlignment::Stretch)
                 .content(
@@ -1518,7 +1552,7 @@ impl RustMixWinUi {
                         .children((
                             Rectangle::new()
                                 .width(4.0)
-                                .height(24.0)
+                                .height((24.0 * anim).max(0.0))
                                 .radius_x(2.0)
                                 .radius_y(2.0)
                                 .fill(accent)
@@ -1531,92 +1565,94 @@ impl RustMixWinUi {
                                         .text(stage)
                                         .text_wrapping(TextWrapping::Wrap)
                                         .font_size(13.0),
-                                    TextBlock::new().text("Window ready — virtual devices attach in parallel without blocking the UI.")
+                                    TextBlock::new()
+                                        .text("Window ready — virtual devices attach in parallel without blocking the UI.")
                                         .font_size(11.5)
                                         .opacity(0.78),
                                 ))
                                 .grid_column(1),
-                            TextBlock::new().text(format!("{elapsed_ms} ms"))
+                            TextBlock::new()
+                                .text(format!("{elapsed_ms} ms"))
                                 .font_size(11.5)
                                 .opacity(0.75)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .grid_column(2),
                         )),
                 )
-                .into();
-        }
-        if !should_show_defaults_banner(self.defaults_checked, self.audio.is_some(), &self.defaults)
-        {
-            return Border::new()
-                .height(MIXER_INFOBAR_HEIGHT)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into();
-        }
-        let mut msg =
-            "Set RustMix devices as your default audio devices in Windows sound settings."
-                .to_string();
-        if let Some(note) = &self.banner_note {
-            msg.push(' ');
-            msg.push_str(note);
-        }
-        let bar_bg = if self.config.dark_mode {
-            Color {
-                a: 42,
-                r: 236,
-                g: 83,
-                b: 86,
-            }
         } else {
-            Color {
-                a: 28,
+            let mut msg =
+                "Set RustMix devices as your default audio devices in Windows sound settings."
+                    .to_string();
+            if let Some(note) = &self.banner_note {
+                msg.push(' ');
+                msg.push_str(note);
+            }
+            let bar_bg = if self.config.dark_mode {
+                Color {
+                    a: 42,
+                    r: 236,
+                    g: 83,
+                    b: 86,
+                }
+            } else {
+                Color {
+                    a: 28,
+                    r: 236,
+                    g: 83,
+                    b: 86,
+                }
+            };
+            let badge = Color {
+                a: 255,
                 r: 236,
                 g: 83,
                 b: 86,
-            }
+            };
+            Border::new()
+                .height(slot_h)
+                .opacity(anim)
+                .margin(windows_reactor::Thickness::new(0.0, 0.0, 0.0, bottom_gap))
+                .background(bar_bg)
+                .border_brush(badge)
+                .border_thickness(1.0)
+                .corner_radius(6.0)
+                .padding(windows_reactor::Thickness::new(
+                    12.0,
+                    8.0 * anim,
+                    12.0,
+                    8.0 * anim,
+                ))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .content(
+                    Grid::new()
+                        .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                        .column_spacing(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            Rectangle::new()
+                                .width(4.0)
+                                .height((24.0 * anim).max(0.0))
+                                .radius_x(2.0)
+                                .radius_y(2.0)
+                                .fill(badge)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(0),
+                            TextBlock::new()
+                                .text(msg)
+                                .text_wrapping(TextWrapping::Wrap)
+                                .font_size(12.5)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(1),
+                            Button::new()
+                                .content("Click to auto set defaults")
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_click(ctx.message(Msg::AutoSetDefaults))
+                                .grid_column(2),
+                        )),
+                )
         };
-        let badge = Color {
-            a: 255,
-            r: 236,
-            g: 83,
-            b: 86,
-        };
-        Border::new()
-            .height(MIXER_INFOBAR_HEIGHT)
-            .background(bar_bg)
-            .border_brush(badge)
-            .border_thickness(1.0)
-            .corner_radius(6.0)
-            .padding(windows_reactor::Thickness::new(12.0, 8.0, 12.0, 8.0))
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .vertical_alignment(VerticalAlignment::Stretch)
-            .content(
-                Grid::new()
-                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
-                    .column_spacing(12.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        Rectangle::new()
-                            .width(4.0)
-                            .height(24.0)
-                            .radius_x(2.0)
-                            .radius_y(2.0)
-                            .fill(badge)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(0),
-                        TextBlock::new()
-                            .text(msg)
-                            .text_wrapping(TextWrapping::Wrap)
-                            .font_size(12.5)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(1),
-                        Button::new()
-                            .content("Click to auto set defaults")
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .on_click(ctx.message(Msg::AutoSetDefaults))
-                            .grid_column(2),
-                    )),
-            )
-            .into()
+        card.into()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1840,7 +1876,7 @@ impl RustMixWinUi {
                         .unwrap_or(0.0)
                         .clamp(0.0, 1.0)
                 };
-                let meter_h = current_fader_height();
+                let meter_h = self.current_mixer_fader_height();
                 let meter_fill_h = (f64::from(meter_peak) * meter_h).clamp(0.0, meter_h);
                 let hold_top =
                     ((1.0 - f64::from(hold_peak)) * meter_h - 1.0).clamp(0.0, meter_h - 2.0);
@@ -1939,8 +1975,8 @@ impl RustMixWinUi {
                 let fader_w = 34.0_f64;
                 let track_w = 6.0_f64;
                 let track_x = (fader_w - track_w) * 0.5;
-                let tick_y = fader_y_from_pct(100.0);
-                let thumb_y = fader_y_from_pct(f64::from(vol_f32) * 100.0);
+                let tick_y = fader_y_from_pct(100.0, meter_h);
+                let thumb_y = fader_y_from_pct(f64::from(vol_f32) * 100.0, meter_h);
                 let fill_top = thumb_y.max(tick_y);
                 let fill_h = (meter_h - fill_top).max(0.0);
                 // Follow the single user-selected accent color everywhere (logo, faders, EQ, tray).
@@ -2347,11 +2383,11 @@ impl RustMixWinUi {
             .content(
                 Grid::new()
                     .rows([
-                        GridLength::Pixel(MIXER_HEADER_HEIGHT),
-                        GridLength::Pixel(MIXER_INFOBAR_HEIGHT),
+                        GridLength::Pixel(MIXER_HEADER_HEIGHT + MIXER_INFOBAR_GAP),
+                        GridLength::Pixel(banner_occupied_height(self.banner_anim)),
                         GridLength::Star(1.0),
                     ])
-                    .row_spacing(12.0)
+                    .row_spacing(0.0)
                     .children((
                         {
                             let debug_text: View = if self.config.show_debug_status {
@@ -2421,6 +2457,12 @@ impl RustMixWinUi {
                                     GridLength::Auto,
                                 ])
                                 .column_spacing(12.0)
+                                .margin(windows_reactor::Thickness::new(
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    MIXER_INFOBAR_GAP,
+                                ))
                                 .grid_row(0)
                                 .children((
                                     StackPanel::new()
@@ -2442,9 +2484,9 @@ impl RustMixWinUi {
                                 ))
                         },
                         Border::new()
-                            .height(MIXER_INFOBAR_HEIGHT)
+                            .height(banner_occupied_height(self.banner_anim))
                             .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .vertical_alignment(VerticalAlignment::Stretch)
+                            .vertical_alignment(VerticalAlignment::Top)
                             .grid_row(1)
                             .content(self.build_infobar(ctx)),
                         Grid::new()
@@ -6419,6 +6461,8 @@ impl Component for RustMixWinUi {
             defaults: DefaultEndpointStatus::default(),
             defaults_checked: false,
             last_defaults_check: None,
+            banner_anim: 0.0,
+            banner_last_is_startup: false,
             banner_note: None,
             pending_auto_defaults_until: None,
             pending_defaults_rx: None,
@@ -6482,6 +6526,14 @@ impl Component for RustMixWinUi {
                 }
             }
         }
+        // Start banner animation settled at its initial state so opening Mixer does not flash.
+        let initial_startup = app.startup_banner_info().is_some();
+        app.banner_last_is_startup = initial_startup;
+        app.banner_anim = if app.infobar_target_visible() {
+            1.0
+        } else {
+            0.0
+        };
         log_line(&format!(
             "[startup] winui_create_ms={} ms (async audio={})",
             t_win.elapsed().as_millis(),
@@ -6795,6 +6847,23 @@ impl Component for RustMixWinUi {
                 self.last_meter_tick = now;
 
                 let mut any_meter_active = false;
+                let startup_vis = self.startup_banner_info().is_some();
+                if startup_vis {
+                    self.banner_last_is_startup = true;
+                } else if should_show_defaults_banner(
+                    self.defaults_checked,
+                    self.audio.is_some(),
+                    &self.defaults,
+                ) {
+                    self.banner_last_is_startup = false;
+                }
+                let banner_target = self.infobar_target_visible();
+                let (next_banner_anim, banner_animating) =
+                    step_banner_anim(self.banner_anim, banner_target, f64::from(dt_s));
+                self.banner_anim = next_banner_anim;
+                if banner_animating {
+                    any_meter_active = true;
+                }
                 if self.page == Page::Mixer
                     && let Some(host) = self.virtual_host.as_ref()
                 {
@@ -7153,7 +7222,7 @@ impl Component for RustMixWinUi {
             }
             Msg::FaderPointerDown { id, y } => {
                 self.dragging_fader = Some(id);
-                let val = fader_y_to_pct(y);
+                let val = fader_y_to_pct(y, self.current_mixer_fader_height());
                 #[allow(clippy::cast_possible_truncation)]
                 let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
                 if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
@@ -7166,7 +7235,7 @@ impl Component for RustMixWinUi {
             }
             Msg::FaderPointerMove { id, y, pressed } => {
                 if self.dragging_fader == Some(id) && pressed {
-                    let val = fader_y_to_pct(y);
+                    let val = fader_y_to_pct(y, self.current_mixer_fader_height());
                     #[allow(clippy::cast_possible_truncation)]
                     let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
                     if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
@@ -8911,40 +8980,61 @@ const EQ_PAD_BOTTOM: f64 = 18.0;
 
 const MIXER_HEADER_HEIGHT: f64 = 38.0;
 const MIXER_INFOBAR_HEIGHT: f64 = 64.0;
+const MIXER_INFOBAR_GAP: f64 = 12.0;
+const MIXER_BANNER_ANIM_TAU_S: f64 = 0.07;
 const MIXER_DEVICE_ROW_HEIGHT: f64 = 56.0;
 // Card chrome: padding (20) + border (2) + 6 row gaps (36) + title (28) + Device row (56)
 // + volume/mute row (32) + divider (1) + "Assigned apps" label (17) + apps box (86) = 278.
 const MIXER_CARD_CHROME_HEIGHT: f64 = 278.0;
 const MIXER_FADER_PAD_Y: f64 = 14.0;
 const MIXER_FADER_MIN_HEIGHT: f64 = 140.0;
-const MIXER_FADER_MAX_HEIGHT: f64 = 560.0;
+const MIXER_FADER_MAX_HEIGHT: f64 = 760.0;
 
-fn compute_fader_height(win_h: f64) -> f64 {
+fn step_banner_anim(cur: f64, target_visible: bool, dt_s: f64) -> (f64, bool) {
+    let target = if target_visible { 1.0 } else { 0.0 };
+    let diff = target - cur;
+    if diff.abs() <= 0.004 {
+        return (target, false);
+    }
+    let alpha = 1.0 - (-dt_s.clamp(0.001, 0.25) / MIXER_BANNER_ANIM_TAU_S).exp();
+    let next = diff.mul_add(alpha, cur).clamp(0.0, 1.0);
+    if (target - next).abs() <= 0.004 {
+        (target, false)
+    } else {
+        (next, true)
+    }
+}
+
+fn banner_occupied_height(anim: f64) -> f64 {
+    (MIXER_INFOBAR_HEIGHT + MIXER_INFOBAR_GAP) * anim.clamp(0.0, 1.0)
+}
+
+fn compute_fader_height(win_h: f64, banner_anim: f64) -> f64 {
     // Fixed space outside the channel cards:
-    // titlebar (~36) + mixer padding (40) + 2 row gaps (24) + header (38) + reserved infobar (64) = 202.
-    let outer_chrome = 36.0 + 40.0 + 24.0 + MIXER_HEADER_HEIGHT + MIXER_INFOBAR_HEIGHT;
+    // titlebar (~36) + mixer padding (40) + header-to-content gap (12) + header (38)
+    // + animated banner occupied height (0 when hidden, 76 when fully visible).
+    let outer_chrome =
+        36.0 + 40.0 + MIXER_INFOBAR_GAP + MIXER_HEADER_HEIGHT + banner_occupied_height(banner_anim);
     let available = win_h - outer_chrome - MIXER_CARD_CHROME_HEIGHT - MIXER_FADER_PAD_Y * 2.0;
     available.clamp(MIXER_FADER_MIN_HEIGHT, MIXER_FADER_MAX_HEIGHT)
 }
 
-fn current_fader_height() -> f64 {
+fn current_fader_height_for_banner(banner_anim: f64) -> f64 {
     #[cfg(target_os = "windows")]
     let win_h = flyout_win32::main_client_size_dip()
         .map(|(_, h)| h)
         .unwrap_or(720.0);
     #[cfg(not(target_os = "windows"))]
     let win_h = 720.0_f64;
-    compute_fader_height(win_h)
+    compute_fader_height(win_h, banner_anim)
 }
 
-fn fader_y_from_pct(pct: f64) -> f64 {
-    let h = current_fader_height();
+fn fader_y_from_pct(pct: f64, h: f64) -> f64 {
     let clamped = pct.clamp(0.0, 150.0);
     h * (1.0 - clamped / 150.0)
 }
 
-fn fader_y_to_pct(y: f64) -> f64 {
-    let h = current_fader_height();
+fn fader_y_to_pct(y: f64, h: f64) -> f64 {
     let norm = (1.0 - y / h).clamp(0.0, 1.0);
     norm * 150.0
 }
@@ -11460,18 +11550,59 @@ mod tests {
 
     #[test]
     fn mixer_fader_height_preserves_spacing_across_window_heights() {
-        let outer_chrome = 36.0 + 40.0 + 24.0 + MIXER_HEADER_HEIGHT + MIXER_INFOBAR_HEIGHT;
         for win_h in [680.0, 720.0, 756.0, 900.0, 1080.0] {
-            let fader_h = compute_fader_height(win_h);
-            let fader_row_h = win_h - outer_chrome - MIXER_CARD_CHROME_HEIGHT;
+            for banner_anim in [0.0, 0.5, 1.0] {
+                let outer_chrome = 36.0
+                    + 40.0
+                    + MIXER_INFOBAR_GAP
+                    + MIXER_HEADER_HEIGHT
+                    + banner_occupied_height(banner_anim);
+                let fader_h = compute_fader_height(win_h, banner_anim);
+                let fader_row_h = win_h - outer_chrome - MIXER_CARD_CHROME_HEIGHT;
+                assert!(
+                    (MIXER_FADER_MIN_HEIGHT..=MIXER_FADER_MAX_HEIGHT).contains(&fader_h),
+                    "fader height {fader_h} out of bounds for win_h={win_h} banner={banner_anim}"
+                );
+                assert!(
+                    fader_h + MIXER_FADER_PAD_Y * 2.0 <= fader_row_h + f64::EPSILON,
+                    "fader height {fader_h} leaves insufficient padding in row {fader_row_h} for win_h={win_h} banner={banner_anim}"
+                );
+            }
+            // When banner collapses, faders must expand to reclaim the freed space.
             assert!(
-                (MIXER_FADER_MIN_HEIGHT..=MIXER_FADER_MAX_HEIGHT).contains(&fader_h),
-                "fader height {fader_h} out of bounds for win_h={win_h}"
-            );
-            assert!(
-                fader_h + MIXER_FADER_PAD_Y * 2.0 <= fader_row_h + f64::EPSILON,
-                "fader height {fader_h} leaves insufficient padding in row {fader_row_h} for win_h={win_h}"
+                compute_fader_height(win_h, 0.0) > compute_fader_height(win_h, 1.0),
+                "expected taller fader when banner is hidden at win_h={win_h}"
             );
         }
+    }
+
+    #[test]
+    fn banner_animation_interpolates_and_settles_cleanly() {
+        let mut anim = 0.0;
+        let mut steps = 0;
+        loop {
+            let (next, active) = step_banner_anim(anim, true, 0.033);
+            assert!(next >= anim);
+            anim = next;
+            steps += 1;
+            if !active || steps > 60 {
+                break;
+            }
+        }
+        assert!((anim - 1.0).abs() < f64::EPSILON);
+        assert!(steps > 1 && steps < 30);
+
+        steps = 0;
+        loop {
+            let (next, active) = step_banner_anim(anim, false, 0.033);
+            assert!(next <= anim);
+            anim = next;
+            steps += 1;
+            if !active || steps > 60 {
+                break;
+            }
+        }
+        assert!(anim.abs() < f64::EPSILON);
+        assert!(steps > 1 && steps < 30);
     }
 }
