@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-`RustMix` itself is licensed under the PolyForm Noncommercial License 1.0.0 (see [LICENSE](LICENSE)).
+`RustMix` itself is licensed under the GNU General Public License v3.0 only (`GPL-3.0-only`) (see [LICENSE](LICENSE)).
 
 For Phase 2 virtual audio devices, `RustMix` integrates with the **unmodified, separately distributed** `usbip-win2` client driver package over the standard USB/IP wire protocol (`127.0.0.1` loopback). No `usbip-win2` source code or binaries are modified or committed to this repository.
 
