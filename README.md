@@ -7,7 +7,7 @@
     <img src="https://img.shields.io/github/actions/workflow/status/Nynele/RustMix/ci.yml?branch=development&label=Windows%20CI" alt="Windows CI" />
   </a>
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-e85d1c" alt="License" />
+    <img src="https://img.shields.io/badge/license-GPL--3.0--only-blue" alt="License: GPL-3.0-only" />
   </a>
   <img src="https://img.shields.io/badge/rust-stable%20(2024%20edition)-orange" alt="Rust" />
   <img src="https://img.shields.io/badge/platform-Windows%2011%20(x64)-0078d4" alt="Windows 11" />
@@ -57,7 +57,7 @@ Download **`RustMix-Setup.exe`** (and its matching **`RustMix-Setup.exe.sha256`*
 The NSIS installer bundles:
 - `rustmix-winui.exe` + the **self-contained Windows App SDK runtime**
 - Optional unmodified, Microsoft-signed **`usbip-win2`** (`USBip-0.9.8.1-x64.exe`, skipped if already installed)
-- Full **PolyForm Noncommercial 1.0.0** license and **BSD 2-Clause** notice for `usbip-win2`
+- Full **GPL-3.0-only** license and **BSD 2-Clause** notice for `usbip-win2`
 
 Silent install / uninstall:
 ```powershell
@@ -133,8 +133,8 @@ For security vulnerabilities, see [SECURITY.md](SECURITY.md).
 ## License & Third-Party Notices
 
 ### RustMix
-Licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**.
-Required Notice: `Copyright (c) 2026 Nynele`
+Licensed under the **[GNU General Public License v3.0 only (`GPL-3.0-only`)](LICENSE)** (OSI-approved). Anyone may use, modify, redistribute, and sell RustMix provided they comply with `GPL-3.0-only`; distributed derivative works must remain open source under `GPL-3.0-only` and cannot be closed-source.
+Copyright (c) 2026 Nynele
 
 ### usbip-win2 (BSD 2-Clause License)
 For Phase 2 virtual audio devices, RustMix integrates with and optionally bundles the **unmodified**, Microsoft-signed [`usbip-win2`](https://github.com/vadimgrn/usbip-win2) installer (`USBip-0.9.8.1-x64.exe`, SHA-256 `38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a`):
