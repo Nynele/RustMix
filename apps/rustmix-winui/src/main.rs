@@ -747,6 +747,23 @@ enum Msg {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+enum EqContextMenu {
+    Node {
+        id: ChannelId,
+        band: usize,
+        wx: f64,
+        wy: f64,
+    },
+    Empty {
+        id: ChannelId,
+        freq_hz: f64,
+        gain_db: f64,
+        wx: f64,
+        wy: f64,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DropdownId {
     Device(ChannelId),
@@ -811,7 +828,7 @@ struct RustMixWinUi {
     drag_eq_offset: (f64, f64),
     drag_eq_graph_w: f64,
     selected_eq_band: HashMap<ChannelId, usize>,
-    eq_context_menu: Option<(ChannelId, usize, f64, f64)>,
+    eq_context_menu: Option<EqContextMenu>,
     eq_limit_notice: Option<ChannelId>,
     chat_mix: ChatMix,
     defaults: DefaultEndpointStatus,
@@ -3977,19 +3994,25 @@ impl RustMixWinUi {
     }
 
     fn build_eq_context_menu_overlay(&self, ctx: &ViewContext<Self>) -> Option<View> {
-        let (id, band, wx, wy) = self.eq_context_menu?;
+        let menu_state = self.eq_context_menu?;
+        let (id, wx, wy) = match menu_state {
+            EqContextMenu::Node { id, wx, wy, .. } | EqContextMenu::Empty { id, wx, wy, .. } => {
+                (id, wx, wy)
+            }
+        };
         let page = self.config.playback_pages.get(&id)?;
         let nodes = page.normalized_eq_nodes();
-        let node_enabled = nodes.get(band)?.enabled;
-        let can_delete = nodes.len() > EQ_MIN_NODES;
         let is_dark = self.config.dark_mode;
         #[cfg(target_os = "windows")]
         let (win_w, win_h) = flyout_win32::main_client_size_dip().unwrap_or((1424.0, 757.0));
         #[cfg(not(target_os = "windows"))]
         let (win_w, win_h) = (1424.0_f64, 757.0_f64);
 
-        let menu_w = 188.0;
-        let menu_h = 92.0;
+        let menu_w = 212.0;
+        let menu_h = match menu_state {
+            EqContextMenu::Node { .. } => 88.0,
+            EqContextMenu::Empty { .. } => 48.0,
+        };
         let left = wx.clamp(12.0, (win_w - menu_w - 12.0).max(12.0));
         let top = (wy - 26.0).clamp(12.0, (win_h - menu_h - 12.0).max(12.0));
         let menu_bg = if is_dark {
@@ -4038,27 +4061,21 @@ impl RustMixWinUi {
             }
         };
 
-        let toggle_label = if node_enabled {
-            format!("Disable node {}", band + 1)
-        } else {
-            format!("Enable node {}", band + 1)
-        };
-        let delete_label = if can_delete {
-            format!("Delete node {}", band + 1)
-        } else {
-            "Delete (min 1 node)".to_string()
-        };
-        let menu_card = Border::new()
-            .width(menu_w)
-            .background(menu_bg)
-            .border_brush(menu_border)
-            .border_thickness(1.0)
-            .corner_radius(8.0)
-            .padding(4.0)
-            .canvas_left(left)
-            .canvas_top(top)
-            .content(
-                StackPanel::new().spacing(2.0).children((
+        let items: Vec<View> = match menu_state {
+            EqContextMenu::Node { id, band, .. } => {
+                let node_enabled = nodes.get(band)?.enabled;
+                let can_delete = nodes.len() > EQ_MIN_NODES;
+                let toggle_label = if node_enabled {
+                    format!("Disable node {}", band + 1)
+                } else {
+                    format!("Enable node {}", band + 1)
+                };
+                let delete_label = if can_delete {
+                    format!("Delete node {}", band + 1)
+                } else {
+                    "Delete (min 1 node)".to_string()
+                };
+                vec![
                     Border::new()
                         .background(Color {
                             a: 1,
@@ -4081,7 +4098,8 @@ impl RustMixWinUi {
                                 .text(toggle_label)
                                 .font_size(12.5)
                                 .foreground(fg),
-                        ),
+                        )
+                        .into(),
                     Border::new()
                         .background(Color {
                             a: 1,
@@ -4113,9 +4131,65 @@ impl RustMixWinUi {
                                 } else {
                                     self.muted_text()
                                 }),
-                        ),
-                )),
-            );
+                        )
+                        .into(),
+                ]
+            }
+            EqContextMenu::Empty {
+                id,
+                freq_hz,
+                gain_db,
+                ..
+            } => {
+                let can_add = nodes.len() < EQ_MAX_NODES;
+                let label = if can_add {
+                    "Create node here".to_string()
+                } else {
+                    "Create node here (max 12)".to_string()
+                };
+                vec![
+                    Border::new()
+                        .background(Color {
+                            a: 1,
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                        })
+                        .corner_radius(5.0)
+                        .padding(8.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
+                            if can_add {
+                                Msg::AddEqNode {
+                                    id,
+                                    freq_hz,
+                                    gain_db,
+                                }
+                            } else {
+                                Msg::CloseEqContextMenu
+                            }
+                        }))
+                        .content(
+                            TextBlock::new()
+                                .text(label)
+                                .font_size(12.5)
+                                .foreground(if can_add { fg } else { self.muted_text() }),
+                        )
+                        .into(),
+                ]
+            }
+        };
+
+        let menu_card = Border::new()
+            .width(menu_w)
+            .background(menu_bg)
+            .border_brush(menu_border)
+            .border_thickness(1.0)
+            .corner_radius(8.0)
+            .padding(4.0)
+            .canvas_left(left)
+            .canvas_top(top)
+            .content(StackPanel::new().spacing(2.0).children(items));
 
         Some(
             Grid::new()
@@ -7016,11 +7090,15 @@ impl Component for RustMixWinUi {
                         }
                     }
                 }
-                // Close open custom dropdown on Escape.
+                // Close open custom dropdown or EQ context menu on Escape.
                 #[cfg(target_os = "windows")]
                 if self.open_dropdown.is_some() && flyout_win32::escape_pressed() {
                     self.open_dropdown = None;
                     self.hovered_dropdown_item = None;
+                }
+                #[cfg(target_os = "windows")]
+                if self.eq_context_menu.is_some() && flyout_win32::escape_pressed() {
+                    self.eq_context_menu = None;
                 }
                 // Handle Enter (commit) and Esc (cancel) while editing inline channel %.
                 #[cfg(target_os = "windows")]
@@ -7639,20 +7717,23 @@ impl Component for RustMixWinUi {
                         let nodes = page.ensure_eq_nodes_mut();
                         if let Some(hit) = eq_find_hit_node(nodes, x, y, gw, 20.0) {
                             self.selected_eq_band.insert(id, hit);
-                            self.eq_context_menu = Some((id, hit, wx, wy));
-                        } else if nodes.len() >= EQ_MAX_NODES {
-                            self.eq_limit_notice = Some(id);
+                            self.eq_context_menu = Some(EqContextMenu::Node {
+                                id,
+                                band: hit,
+                                wx,
+                                wy,
+                            });
                         } else {
-                            let freq_hz = eq_x_to_freq(x, gw);
-                            let gain_db = eq_y_to_db(y);
-                            self.update(
-                                Msg::AddEqNode {
-                                    id,
-                                    freq_hz,
-                                    gain_db,
-                                },
-                                context,
-                            );
+                            if nodes.len() >= EQ_MAX_NODES {
+                                self.eq_limit_notice = Some(id);
+                            }
+                            self.eq_context_menu = Some(EqContextMenu::Empty {
+                                id,
+                                freq_hz: eq_x_to_freq(x, gw),
+                                gain_db: eq_y_to_db(y),
+                                wx,
+                                wy,
+                            });
                         }
                         return;
                     }
@@ -8270,6 +8351,7 @@ impl Component for RustMixWinUi {
                 freq_hz,
                 gain_db,
             } => {
+                self.eq_context_menu = None;
                 let page = self.config.playback_pages.entry(id).or_default();
                 let nodes = page.ensure_eq_nodes_mut();
                 if nodes.len() >= EQ_MAX_NODES {
