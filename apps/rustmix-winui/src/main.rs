@@ -8602,13 +8602,12 @@ impl RustMixWinUi {
             ),
         };
 
-        // Single rigid group: icon + label translate together with zero overlap or clipping.
-        // Right margin anchors the trailing text right beside Minimize (fromRight = 156px,
-        // 12px gap before the 144px native caption area), while the closed shift keeps the
-        // 12px icon centered inside the 4th 48px caption slot (fromRight = 168px).
+        // Single rigid group inside a hardware-clipped ScrollViewer whose right edge sits
+        // flush with the native Minimize button (fromRight = 144px). Any pixels sliding right
+        // are clipped cleanly behind that boundary instead of bleeding over Minimize.
         const GROUP_GAP: f64 = 6.0;
-        const OPEN_RIGHT_MARGIN: f64 = 156.0;
-        let closed_shift_x: f64 = (label_w + GROUP_GAP) + (OPEN_RIGHT_MARGIN - 162.0);
+        const INNER_RIGHT_PAD: f64 = 12.0;
+        let closed_shift_x: f64 = label_w + GROUP_GAP - 6.0; // centers 12px icon at fromRight = 168px
         let hit_w = if expanded {
             label_w + GROUP_GAP + 30.0
         } else {
@@ -8620,7 +8619,7 @@ impl RustMixWinUi {
             .margin(windows_reactor::Thickness::new(
                 0.0,
                 0.0,
-                OPEN_RIGHT_MARGIN,
+                INNER_RIGHT_PAD,
                 0.0,
             ))
             .horizontal_alignment(HorizontalAlignment::Right)
@@ -8646,7 +8645,7 @@ impl RustMixWinUi {
                             .opacity_transition(Duration::from_millis(if expanded {
                                 180
                             } else {
-                                70
+                                120
                             }))
                             .content(
                                 TextBlock::new()
@@ -8657,6 +8656,22 @@ impl RustMixWinUi {
                                     .vertical_alignment(VerticalAlignment::Center),
                             ),
                     )),
+            );
+
+        let clipped_visual = ScrollViewer::new()
+            .width(160.0)
+            .height(height)
+            .margin(windows_reactor::Thickness::new(0.0, 0.0, 144.0, 0.0))
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Center)
+            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Hidden)
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+            .is_hit_test_visible(false)
+            .content(
+                Grid::new()
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .children((visual_group,)),
             );
 
         // Separate hit target so resizing it never clips the animated label.
@@ -8680,7 +8695,7 @@ impl RustMixWinUi {
         Grid::new()
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
-            .children((visual_group, hit_box))
+            .children((clipped_visual, hit_box))
             .into()
     }
 }
