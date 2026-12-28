@@ -447,7 +447,7 @@ impl WinUiConfig {
         cfg
     }
 
-    fn save(&self) {
+    fn save(&self) -> bool {
         let mut snapshot = self.clone();
         snapshot.device_manager.revision = device_manager::DeviceManagerState::next_revision();
 
@@ -474,16 +474,20 @@ impl WinUiConfig {
             }
             Ok(())
         })();
+        let mut ok = true;
         if let Err(err) = cfg_result {
             log_line(&format!("Config save failed ({err}); retaining dirty flag"));
             mark_config_dirty();
+            ok = false;
         }
         if let Err(err) = snapshot.device_manager.save_stable() {
             log_line(&format!(
                 "Device Manager stable save failed ({err}); retaining dirty flag"
             ));
             mark_config_dirty();
+            ok = false;
         }
+        ok
     }
 
     fn capture_states(&mut self, states: &[ChannelState]) {
@@ -1613,7 +1617,15 @@ impl RustMixWinUi {
         }
 
         if config_dirty {
-            self.config.save();
+            {
+                let mut shared = self.shared.borrow_mut();
+                shared
+                    .config
+                    .selected_devices
+                    .clone_from(&self.config.selected_devices);
+                shared.config.device_manager = self.config.device_manager.clone();
+            }
+            let _ = self.config.save();
         }
     }
 
@@ -5815,7 +5827,7 @@ impl RustMixWinUi {
                     is_drop_target && drag_source_idx.is_some_and(|src| idx < src);
                 let indicator_below =
                     is_drop_target && drag_source_idx.is_some_and(|src| idx > src);
-                let es = lang == AppLanguage::Spanish;
+                let es = lang.resolve() == AppLanguage::Spanish;
                 let connector = entry.connector;
                 let role_badge = if entry.connected {
                     connected_seen += 1;
@@ -6140,7 +6152,7 @@ impl RustMixWinUi {
                 .map(|name| {
                     let restore_name = name.clone();
                     let excl_conn = dm.connector_for(name, active_ch == ChannelId::Mic);
-                    let es = lang == AppLanguage::Spanish;
+                    let es = lang.resolve() == AppLanguage::Spanish;
                     Border::new()
                         .corner_radius(7.0)
                         .padding(windows_reactor::Thickness::new(10.0, 6.0, 8.0, 6.0))
@@ -7702,8 +7714,8 @@ impl Component for RustMixWinUi {
                             .device_manager
                             .merge_all_endpoints_with_bus(&all_pb, &all_cap);
                         self.config.device_manager.sync_connected_devices_partial(
-                            Some(&live_pb_names),
-                            Some(&live_cap_names),
+                            pb_updated.then_some(live_pb_names.as_slice()),
+                            cap_updated.then_some(live_cap_names.as_slice()),
                         );
                         self.apply_device_manager_priority_all_channels();
                         if let Some(Ok(status)) = defaults_res_opt {
@@ -10380,6 +10392,17 @@ const BANNER_ANIM_TICK_MS: u64 = 16;
 const BANNER_ANIM_DURATION_S: f64 = 0.24;
 const BANNER_CONTENT_MIN_ANIM: f64 = 0.62;
 const MIXER_DEVICE_ROW_HEIGHT: f64 = 56.0;
+const MIXER_CARD_CHROME_HEIGHT: f64 = 278.0;
+const MIXER_FADER_PAD_Y: f64 = 14.0;
+const MIXER_FADER_MIN_HEIGHT: f64 = 140.0;
+const MIXER_FADER_MAX_HEIGHT: f64 = 760.0;
+
+fn compute_fader_height(win_h: f64, banner_anim: f64) -> f64 {
+    let outer_chrome =
+        36.0 + 40.0 + MIXER_INFOBAR_GAP + MIXER_HEADER_HEIGHT + banner_occupied_height(banner_anim);
+    let available = win_h - outer_chrome - MIXER_CARD_CHROME_HEIGHT - MIXER_FADER_PAD_Y * 2.0;
+    available.clamp(MIXER_FADER_MIN_HEIGHT, MIXER_FADER_MAX_HEIGHT)
+}
 
 fn eval_banner_anim(from: f64, target: f64, elapsed_s: f64) -> (f64, bool) {
     let p = (elapsed_s / BANNER_ANIM_DURATION_S).clamp(0.0, 1.0);
@@ -10713,8 +10736,6 @@ fn fader_volume_from_pointer(y: f64, rendered_height: f64) -> f32 {
         (val / 100.0).clamp(0.0, 1.5) as f32
     }
 }
-
-
 
 fn fader_y_to_pct(y: f64) -> f64 {
     fader_y_to_pct_with_height(y, current_fader_height())
@@ -14104,8 +14125,9 @@ impl RustMixApp {
         let mut shared = self.shared.borrow_mut();
         let states_snapshot = shared.states.clone();
         shared.config.capture_states(&states_snapshot);
-        shared.config.save();
-        clear_config_dirty();
+        if shared.config.save() {
+            clear_config_dirty();
+        }
     }
 }
 
@@ -14680,7 +14702,7 @@ fn format_device_switch_notification(
 ) -> (String, String) {
     let to_short = compact_device_name(to_name);
     let from_short = from_name.map(compact_device_name);
-    let es = lang == AppLanguage::Spanish;
+    let es = lang.resolve() == AppLanguage::Spanish;
     let title = match (is_mic, is_fallback, es) {
         (false, true, false) => "Audio output switched (fallback)",
         (false, true, true) => "Salida de audio cambiada (alternativa)",
@@ -15056,7 +15078,7 @@ mod tests {
         }
     }
 
-    fn dev(id: &str, name: &str, is_default: bool) -> AudioDevice {
+    pub fn dev(id: &str, name: &str, is_default: bool) -> AudioDevice {
         AudioDevice {
             id: id.to_owned(),
             name: name.to_owned(),
@@ -15496,6 +15518,7 @@ mod tests {
 
 #[cfg(test)]
 mod fader_drag_tests {
+    use super::tests::dev;
     use super::*;
 
     #[test]
@@ -16005,5 +16028,6 @@ mod device_notification_tests {
         );
         assert!(t_es.contains("Micrófono"));
         assert!(b_es.contains("Headset"));
-        assert!(b_es.contains("USB"));    }
+        assert!(b_es.contains("USB"));
+    }
 }
