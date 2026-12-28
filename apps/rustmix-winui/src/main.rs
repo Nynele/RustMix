@@ -6432,24 +6432,33 @@ impl Component for RustMixWinUi {
                     }
                 }
                 // Clear temporary "Logs copied" / "Copy failed" feedback in the top bar.
+                // Keep expanded and roll back to "Copy logs" if the cursor is still over it.
                 if let Some((_, at)) = self.dev_copy_feedback
                     && at.elapsed() >= Duration::from_millis(2400)
                 {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let tb_h = if dev_bar::IS_DEV_BUILD { 48.0 } else { 32.0 };
+                        let hit_w = copy_logs_expanded_hit_width(self.dev_copy_feedback);
+                        self.hovered_copy_logs =
+                            flyout_win32::cursor_client_dip().is_some_and(|(cx, cy, ww, _)| {
+                                cx >= ww - (144.0 + hit_w)
+                                    && cx < ww - 144.0
+                                    && cy >= 0.0
+                                    && cy < tb_h
+                            });
+                    }
                     self.dev_copy_feedback = None;
                 }
-                // Guard against missed pointer-exit when moving from the Copy logs caption button
+                // Guard against missed pointer-exit when moving from the Copy logs caption control
                 // directly into native Win32 Minimize/Maximize/Close buttons.
                 #[cfg(target_os = "windows")]
                 if self.hovered_copy_logs {
                     let tb_h = if dev_bar::IS_DEV_BUILD { 48.0 } else { 32.0 };
-                    let left_offset = if self.dev_copy_feedback.is_some() {
-                        280.0
-                    } else {
-                        268.0
-                    };
+                    let hit_w = copy_logs_expanded_hit_width(self.dev_copy_feedback);
                     let inside =
                         flyout_win32::cursor_client_dip().is_some_and(|(cx, cy, ww, _)| {
-                            cx >= ww - left_offset && cx < ww - 144.0 && cy >= 0.0 && cy < tb_h
+                            cx >= ww - (144.0 + hit_w) && cx < ww - 144.0 && cy >= 0.0 && cy < tb_h
                         });
                     if !inside {
                         self.hovered_copy_logs = false;
@@ -8557,49 +8566,53 @@ impl RustMixWinUi {
     fn build_copy_logs_caption_control(&self, ctx: &ViewContext<Self>, height: f64) -> View {
         let is_dark = self.config.effective_theme() != ThemeMode::Light;
         let expanded = self.hovered_copy_logs || self.dev_copy_feedback.is_some();
-        let (glyph, label, label_w, fg) = match self.dev_copy_feedback {
-            Some((true, _)) => (
-                "\u{E73E}",
-                "Logs copied",
-                68.0,
-                Color {
-                    a: 255,
-                    r: if is_dark { 118 } else { 28 },
-                    g: if is_dark { 222 } else { 126 },
-                    b: if is_dark { 154 } else { 66 },
-                },
-            ),
-            Some((false, _)) => (
-                "\u{E783}",
-                "Copy failed",
-                64.0,
-                Color {
-                    a: 255,
-                    r: if is_dark { 255 } else { 176 },
-                    g: if is_dark { 142 } else { 42 },
-                    b: if is_dark { 144 } else { 44 },
-                },
-            ),
-            None => (
-                "\u{E8C8}",
-                "Copy logs",
-                56.0,
-                if is_dark {
-                    Color {
-                        a: if self.hovered_copy_logs { 255 } else { 220 },
-                        r: 238,
-                        g: 240,
-                        b: 246,
-                    }
-                } else {
-                    Color {
-                        a: if self.hovered_copy_logs { 255 } else { 215 },
-                        r: 24,
-                        g: 28,
-                        b: 36,
-                    }
-                },
-            ),
+        let is_copied = matches!(self.dev_copy_feedback, Some((true, _)));
+        let is_failed = matches!(self.dev_copy_feedback, Some((false, _)));
+        let label_w = match self.dev_copy_feedback {
+            Some((true, _)) => COPY_LOGS_COPIED_W,
+            Some((false, _)) => COPY_LOGS_FAILED_W,
+            None => COPY_LOGS_LABEL_W,
+        };
+        let default_fg = if is_dark {
+            Color {
+                a: if self.hovered_copy_logs { 255 } else { 220 },
+                r: 238,
+                g: 240,
+                b: 246,
+            }
+        } else {
+            Color {
+                a: if self.hovered_copy_logs { 255 } else { 215 },
+                r: 24,
+                g: 28,
+                b: 36,
+            }
+        };
+        let copied_fg = Color {
+            a: 255,
+            r: if is_dark { 118 } else { 28 },
+            g: if is_dark { 222 } else { 126 },
+            b: if is_dark { 154 } else { 66 },
+        };
+        let failed_fg = Color {
+            a: 255,
+            r: if is_dark { 255 } else { 176 },
+            g: if is_dark { 142 } else { 42 },
+            b: if is_dark { 144 } else { 44 },
+        };
+        let icon_fg = if is_copied {
+            copied_fg
+        } else if is_failed {
+            failed_fg
+        } else {
+            default_fg
+        };
+        let glyph = if is_copied {
+            "\u{E73E}"
+        } else if is_failed {
+            "\u{E783}"
+        } else {
+            "\u{E8C8}"
         };
 
         // Single rigid group inside a hardware-clipped ScrollViewer whose right edge sits
@@ -8609,10 +8622,41 @@ impl RustMixWinUi {
         const INNER_RIGHT_PAD: f64 = 12.0;
         let closed_shift_x: f64 = label_w + GROUP_GAP - 6.0; // centers 12px icon at fromRight = 168px
         let hit_w = if expanded {
-            label_w + GROUP_GAP + 30.0
+            copy_logs_expanded_hit_width(self.dev_copy_feedback)
         } else {
             48.0
         };
+
+        // Vertical roll + cross-fade between "Copy logs", "Logs copied", and "Copy failed".
+        let make_slot_label = |text: &'static str, fg: Color, active: bool, rest_y: f64| -> View {
+            let show = expanded && active;
+            Border::new()
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Center)
+                .translation(0.0, if show { 0.0 } else { rest_y })
+                .translation_transition(Duration::from_millis(190))
+                .opacity(if show { 1.0 } else { 0.0 })
+                .opacity_transition(Duration::from_millis(if show { 170 } else { 120 }))
+                .content(
+                    TextBlock::new()
+                        .text(text)
+                        .font_size(11.5)
+                        .foreground(fg)
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )
+                .into()
+        };
+
+        let animated_label_stack = Grid::new()
+            .width(label_w)
+            .height(20.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                make_slot_label("Copy logs", default_fg, !is_copied && !is_failed, -9.0),
+                make_slot_label("Logs copied", copied_fg, is_copied, 9.0),
+                make_slot_label("Copy failed", failed_fg, is_failed, 9.0),
+            ));
 
         let visual_group = Border::new()
             .height(height)
@@ -8636,25 +8680,9 @@ impl RustMixWinUi {
                         FontIcon::new()
                             .glyph(glyph)
                             .font_size(12.0)
-                            .foreground(fg)
+                            .foreground(icon_fg)
                             .vertical_alignment(VerticalAlignment::Center),
-                        Border::new()
-                            .width(label_w)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .opacity(if expanded { 1.0 } else { 0.0 })
-                            .opacity_transition(Duration::from_millis(if expanded {
-                                180
-                            } else {
-                                120
-                            }))
-                            .content(
-                                TextBlock::new()
-                                    .text(label)
-                                    .font_size(11.5)
-                                    .foreground(fg)
-                                    .horizontal_alignment(HorizontalAlignment::Right)
-                                    .vertical_alignment(VerticalAlignment::Center),
-                            ),
+                        animated_label_stack,
                     )),
             );
 
@@ -9104,6 +9132,20 @@ const EQ_GRAPH_W: f64 = 640.0;
 const EQ_GRAPH_H: f64 = 200.0;
 const EQ_PAD_TOP: f64 = 18.0;
 const EQ_PAD_BOTTOM: f64 = 18.0;
+
+const COPY_LOGS_LABEL_W: f64 = 56.0;
+const COPY_LOGS_COPIED_W: f64 = 68.0;
+const COPY_LOGS_FAILED_W: f64 = 64.0;
+
+const fn copy_logs_expanded_hit_width(feedback: Option<(bool, Instant)>) -> f64 {
+    let label_w = match feedback {
+        Some((true, _)) => COPY_LOGS_COPIED_W,
+        Some((false, _)) => COPY_LOGS_FAILED_W,
+        None => COPY_LOGS_LABEL_W,
+    };
+    // Right pad (12) + label + gap (6) + icon (12) + generous left padding (22).
+    12.0 + label_w + 6.0 + 12.0 + 22.0
+}
 
 fn current_fader_height() -> f64 {
     #[cfg(target_os = "windows")]
