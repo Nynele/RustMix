@@ -469,7 +469,10 @@ impl AudioCaptureStream {
         self.healthy.load(Ordering::Acquire)
     }
 
-    /// Non-blocking drain of all currently queued interleaved `f32` samples.
+    /// Drains all currently queued interleaved `f32` samples.
+    ///
+    /// Synchronizes briefly via an in-memory `Mutex` held only across slice copies
+    /// (never across WASAPI calls or waits).
     pub fn drain_samples(&self, out: &mut Vec<f32>) {
         if let Ok(mut ring) = self.ring.lock() {
             ring.drain_all_into(out);
@@ -747,8 +750,11 @@ impl AudioRenderStream {
         self.healthy.load(Ordering::Acquire)
     }
 
-    /// Enqueues interleaved `f32` PCM samples for playback without allocating or blocking.
+    /// Enqueues interleaved `f32` PCM samples for playback without allocating on the queue path.
     /// Oldest buffered frames are dropped if the 40 ms ring overflows.
+    ///
+    /// Synchronizes briefly via an in-memory `Mutex` held only across slice copies
+    /// (never across WASAPI calls or waits).
     pub fn push_samples(&self, samples: &[f32]) -> Result<(), AudioError> {
         if !self.is_healthy() {
             return Err(AudioError::Backend("render stream invalidated".to_owned()));

@@ -39,6 +39,20 @@ use crate::uac1::{ControlResponse, EndpointDirection, VirtualAudioDevice};
 const ERR_EPIPE: i32 = -32;
 /// Linux `-ENOENT` returned for `CMD_UNLINK` when no matching URB is queued.
 const ERR_ENOENT: i32 = -2;
+/// Baseline per-connection scratch buffer sizes (sized for normal ISO audio URBs).
+const SCRATCH_DATA_CAP: usize = BYTES_PER_MS * 16;
+const SCRATCH_ISO_CAP: usize = 32;
+const SCRATCH_WIRE_CAP: usize = SCRATCH_DATA_CAP + 512;
+/// Shrink oversized per-connection scratch buffers back to baseline after large transfers.
+const SCRATCH_SHRINK_DATA_THRESHOLD: usize = 64 * 1024;
+const SCRATCH_SHRINK_ISO_THRESHOLD: usize = 256;
+
+fn trim_scratch<T>(buf: &mut Vec<T>, baseline: usize, threshold: usize) {
+    if buf.capacity() > threshold {
+        buf.clear();
+        buf.shrink_to(baseline);
+    }
+}
 
 /// Live counters exposed by [`UsbIpServer::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -237,11 +251,11 @@ fn handle_connection(
             let mut logged_first_urb = false;
 
             // Reusable per-connection scratch buffers (zero heap allocations per ISO URB).
-            let mut data_buf = Vec::with_capacity(BYTES_PER_MS * 16);
-            let mut iso_buf = Vec::with_capacity(32);
-            let mut in_buf = Vec::with_capacity(BYTES_PER_MS * 16);
-            let mut reply_descs = Vec::with_capacity(32);
-            let mut wire_buf = Vec::with_capacity(BYTES_PER_MS * 16 + 512);
+            let mut data_buf = Vec::with_capacity(SCRATCH_DATA_CAP);
+            let mut iso_buf = Vec::with_capacity(SCRATCH_ISO_CAP);
+            let mut in_buf = Vec::with_capacity(SCRATCH_DATA_CAP);
+            let mut reply_descs = Vec::with_capacity(SCRATCH_ISO_CAP);
+            let mut wire_buf = Vec::with_capacity(SCRATCH_WIRE_CAP);
 
             while !stop.load(Ordering::Relaxed) {
                 let cmd = match read_command_into(&mut stream, &mut data_buf, &mut iso_buf) {
@@ -296,6 +310,23 @@ fn handle_connection(
                         }
                     }
                 }
+                trim_scratch(
+                    &mut data_buf,
+                    SCRATCH_DATA_CAP,
+                    SCRATCH_SHRINK_DATA_THRESHOLD,
+                );
+                trim_scratch(&mut in_buf, SCRATCH_DATA_CAP, SCRATCH_SHRINK_DATA_THRESHOLD);
+                trim_scratch(
+                    &mut wire_buf,
+                    SCRATCH_WIRE_CAP,
+                    SCRATCH_SHRINK_DATA_THRESHOLD,
+                );
+                trim_scratch(&mut iso_buf, SCRATCH_ISO_CAP, SCRATCH_SHRINK_ISO_THRESHOLD);
+                trim_scratch(
+                    &mut reply_descs,
+                    SCRATCH_ISO_CAP,
+                    SCRATCH_SHRINK_ISO_THRESHOLD,
+                );
             }
             Ok(())
         }
@@ -498,4 +529,22 @@ fn handle_iso_urb(
         in_buf,
         reply_descs,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_scratch_keeps_normal_capacity_and_shrinks_oversized_buffers() {
+        let mut normal = Vec::<u8>::with_capacity(SCRATCH_DATA_CAP);
+        let normal_cap = normal.capacity();
+        trim_scratch(&mut normal, SCRATCH_DATA_CAP, SCRATCH_SHRINK_DATA_THRESHOLD);
+        assert_eq!(normal.capacity(), normal_cap);
+
+        let mut large = vec![0u8; 512 * 1024];
+        trim_scratch(&mut large, SCRATCH_DATA_CAP, SCRATCH_SHRINK_DATA_THRESHOLD);
+        assert_eq!(large, [] as [u8; 0]);
+        assert!(large.capacity() < 512 * 1024);
+    }
 }

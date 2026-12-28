@@ -882,6 +882,7 @@ impl RustMixWinUi {
         let Some(audio) = self.audio.as_ref() else {
             return;
         };
+        let mut refreshed_any = false;
 
         if let Ok(all_devices) = audio.list_devices() {
             // Keep only real physical outputs in ComboBoxes so virtual RustMix devices
@@ -942,6 +943,7 @@ impl RustMixWinUi {
                 }
             }
             self.devices = devices;
+            refreshed_any = true;
             // All-endpoint bus metadata merge runs once after both playback and capture
             // lists have been refreshed below (avoids duplicate COM enumeration).
         }
@@ -993,6 +995,10 @@ impl RustMixWinUi {
                 }
             }
             self.capture_devices = capture;
+            refreshed_any = true;
+        }
+
+        if refreshed_any {
             let live_playback_names: Vec<String> =
                 self.devices.iter().map(|d| d.name.clone()).collect();
             let live_capture_names: Vec<String> = self

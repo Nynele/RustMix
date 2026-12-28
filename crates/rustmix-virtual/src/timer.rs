@@ -19,6 +19,7 @@ mod imp {
     const TIMER_MODIFY_STATE: u32 = 0x0002;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -75,6 +76,7 @@ mod imp {
                 std::thread::sleep(duration);
                 return;
             }
+            let deadline = Instant::now() + duration;
             // Relative due time in negative 100-ns units.
             let hundred_ns = duration.as_nanos() / 100;
             let due_100ns = -i64::try_from(hundred_ns.max(1)).unwrap_or(i64::MAX);
@@ -92,7 +94,12 @@ mod imp {
                 std::thread::sleep(duration);
                 return;
             }
-            let _ = unsafe { WaitForSingleObject(self.handle, INFINITE) };
+            if unsafe { WaitForSingleObject(self.handle, INFINITE) } != WAIT_OBJECT_0 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    std::thread::sleep(remaining);
+                }
+            }
         }
 
         pub fn sleep_until(&self, deadline: Instant) {

@@ -155,13 +155,73 @@ impl Drop for SessionEventsHandle {
 ///   [`WasapiBackend::sync_session_notifications`].
 /// - Field declaration order ensures callbacks unregister and COM interfaces drop
 ///   **before** [`ComGuard`] calls `CoUninitialize`.
+struct RenderManagerCache<M> {
+    entries: Vec<(String, M)>,
+    complete: bool,
+}
+
+impl<M: Clone> RenderManagerCache<M> {
+    const fn new(entries: Vec<(String, M)>, complete: bool) -> Self {
+        Self { entries, complete }
+    }
+
+    fn managers(&self) -> Vec<M> {
+        self.entries.iter().map(|(_, m)| m.clone()).collect()
+    }
+
+    fn is_current(&self, current_ids: &[(u32, String)]) -> bool {
+        self.complete
+            && !self.entries.is_empty()
+            && self.entries.len() == current_ids.len()
+            && self
+                .entries
+                .iter()
+                .zip(current_ids.iter())
+                .all(|((cached_id, _), (_, cur_id))| cached_id == cur_id)
+    }
+
+    fn refresh<F>(
+        &mut self,
+        current_ids: &[(u32, String)],
+        ids_complete: bool,
+        mut activate: F,
+    ) -> Vec<M>
+    where
+        F: FnMut(u32, &str) -> Option<M>,
+    {
+        if ids_complete && self.is_current(current_ids) {
+            return self.managers();
+        }
+        let mut next = Vec::with_capacity(current_ids.len());
+        let mut all_ok = ids_complete;
+        for (idx, id) in current_ids {
+            if let Some((_, existing)) = self.entries.iter().find(|(eid, _)| eid == id) {
+                next.push((id.clone(), existing.clone()));
+            } else if let Some(manager) = activate(*idx, id) {
+                next.push((id.clone(), manager));
+            } else {
+                all_ok = false;
+            }
+        }
+        if !next.is_empty() {
+            self.entries = next;
+            self.complete = all_ok;
+        } else if current_ids.is_empty() && ids_complete {
+            self.entries.clear();
+            self.complete = true;
+        } else {
+            self.complete = false;
+        }
+        self.managers()
+    }
+}
+
 pub struct WasapiBackend {
     session_events: Vec<SessionEventsHandle>,
     registered_ids: HashSet<String>,
     session_notifications: Vec<SessionNotificationHandle>,
-    managers: RefCell<Vec<IAudioSessionManager2>>,
+    managers: RefCell<RenderManagerCache<IAudioSessionManager2>>,
     enumerator: IMMDeviceEnumerator,
-    last_render_count: Cell<u32>,
     event_tx: SyncSender<SessionEvent>,
     event_rx: Receiver<SessionEvent>,
     _thread_affine: PhantomData<Rc<()>>,
@@ -178,16 +238,17 @@ impl WasapiBackend {
         .map_err(|e| AudioError::Backend(format!("CoCreateInstance(MMDeviceEnumerator): {e}")))?;
 
         let (tx, rx) = mpsc::sync_channel::<SessionEvent>(EVENT_QUEUE_CAPACITY);
-        let (managers, session_notifications) = activate_all_render_managers(&enumerator, &tx)?;
-        let initial_count = u32::try_from(managers.len()).unwrap_or(0);
+        let activated = activate_all_render_managers(&enumerator, &tx)?;
 
         let mut backend = Self {
             session_events: Vec::new(),
             registered_ids: HashSet::new(),
-            session_notifications,
-            managers: RefCell::new(managers),
+            session_notifications: activated.notifications,
+            managers: RefCell::new(RenderManagerCache::new(
+                activated.entries,
+                activated.complete,
+            )),
             enumerator,
-            last_render_count: Cell::new(initial_count),
             event_tx: tx,
             event_rx: rx,
             _thread_affine: PhantomData,
@@ -354,9 +415,9 @@ impl WasapiBackend {
     }
 
     fn active_managers(&self) -> Vec<IAudioSessionManager2> {
-        // Check active endpoint count cheaply; only re-activate COM
-        // IAudioSessionManager2 proxies when endpoints are added or removed
-        // (e.g. virtual devices finishing attach or USB/BT hot-plug).
+        // Validate active endpoint identities and cache completeness before reusing
+        // COM IAudioSessionManager2 proxies. Unchanged endpoints avoid re-activation;
+        // replacements and previously failed activations are retried automatically.
         let current_collection = unsafe {
             self.enumerator
                 .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
@@ -364,25 +425,29 @@ impl WasapiBackend {
         if let Ok(collection) = current_collection
             && let Ok(count) = unsafe { collection.GetCount() }
         {
-            if count == self.last_render_count.get() && !self.managers.borrow().is_empty() {
-                return self.managers.borrow().clone();
-            }
-            let mut managers = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            let mut current_ids = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            let mut ids_complete = true;
             for i in 0..count {
-                if let Ok(device) = unsafe { collection.Item(i) }
-                    && let Ok(manager) =
-                        unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
-                {
-                    managers.push(manager);
-                }
+                let Ok(device) = (unsafe { collection.Item(i) }) else {
+                    ids_complete = false;
+                    continue;
+                };
+                let Ok(id_raw) = (unsafe { device.GetId() }) else {
+                    ids_complete = false;
+                    continue;
+                };
+                current_ids.push((i, pwstr_to_string_and_free(id_raw)));
             }
-            if !managers.is_empty() {
-                self.last_render_count.set(count);
-                self.managers.borrow_mut().clone_from(&managers);
-                return managers;
-            }
+            current_ids.sort_by(|a, b| a.1.cmp(&b.1));
+            return self
+                .managers
+                .borrow_mut()
+                .refresh(&current_ids, ids_complete, |idx, _id| {
+                    let device = unsafe { collection.Item(idx) }.ok()?;
+                    unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }.ok()
+                });
         }
-        self.managers.borrow().clone()
+        self.managers.borrow().managers()
     }
 
     fn with_session<T>(
@@ -632,24 +697,38 @@ fn process_path(pid: u32) -> Option<PathBuf> {
     found
 }
 
+struct ActivatedRenderManagers {
+    entries: Vec<(String, IAudioSessionManager2)>,
+    notifications: Vec<SessionNotificationHandle>,
+    complete: bool,
+}
+
 fn activate_all_render_managers(
     enumerator: &IMMDeviceEnumerator,
     tx: &SyncSender<SessionEvent>,
-) -> Result<(Vec<IAudioSessionManager2>, Vec<SessionNotificationHandle>), AudioError> {
+) -> Result<ActivatedRenderManagers, AudioError> {
     let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
         .map_err(|e| AudioError::Backend(format!("EnumAudioEndpoints(eRender): {e}")))?;
     let count = unsafe { collection.GetCount() }
         .map_err(|e| AudioError::Backend(format!("GetCount(render endpoints): {e}")))?;
 
-    let mut managers = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    let mut entries = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     let mut notifications = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    let mut complete = true;
     for i in 0..count {
         let Ok(device) = (unsafe { collection.Item(i) }) else {
+            complete = false;
             continue;
         };
+        let Ok(id_raw) = (unsafe { device.GetId() }) else {
+            complete = false;
+            continue;
+        };
+        let id = pwstr_to_string_and_free(id_raw);
         let manager: IAudioSessionManager2 = match unsafe { device.Activate(CLSCTX_ALL, None) } {
             Ok(m) => m,
             Err(e) => {
+                complete = false;
                 warn!(error = %e, index = i, "failed to activate IAudioSessionManager2");
                 continue;
             }
@@ -657,6 +736,7 @@ fn activate_all_render_managers(
         let callback: IAudioSessionNotification =
             SessionNotificationCallback { tx: tx.clone() }.into();
         if let Err(e) = unsafe { manager.RegisterSessionNotification(&callback) } {
+            complete = false;
             warn!(error = %e, index = i, "failed to register session notification on endpoint");
             continue;
         }
@@ -664,15 +744,20 @@ fn activate_all_render_managers(
             manager: manager.clone(),
             callback,
         });
-        managers.push(manager);
+        entries.push((id, manager));
     }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    if managers.is_empty() {
+    if entries.is_empty() {
         return Err(AudioError::Backend(
             "no active render endpoints available for WASAPI session management".to_owned(),
         ));
     }
-    Ok((managers, notifications))
+    Ok(ActivatedRenderManagers {
+        entries,
+        notifications,
+        complete,
+    })
 }
 
 fn list_endpoints(
@@ -1045,5 +1130,46 @@ mod tests {
         });
 
         handle.join().expect("STA test thread panicked");
+    }
+
+    #[test]
+    fn render_manager_cache_invalidates_same_count_replacement() {
+        let mut cache = RenderManagerCache::new(vec![("ep-a".to_owned(), "mgr-a")], true);
+
+        let unchanged = cache.refresh(&[(0, "ep-a".to_owned())], true, |_, _| {
+            panic!("should reuse cached manager for unchanged endpoint");
+        });
+        assert_eq!(unchanged, vec!["mgr-a"]);
+
+        let replaced = cache.refresh(&[(0, "ep-b".to_owned())], true, |idx, id| {
+            assert_eq!((idx, id), (0, "ep-b"));
+            Some("mgr-b")
+        });
+        assert_eq!(replaced, vec!["mgr-b"]);
+    }
+
+    #[test]
+    fn render_manager_cache_retries_partial_activation_failure() {
+        let mut cache = RenderManagerCache::new(vec![("ep-a".to_owned(), "mgr-a")], true);
+        let current = vec![(0, "ep-a".to_owned()), (1, "ep-b".to_owned())];
+
+        let partial = cache.refresh(&current, true, |idx, id| {
+            assert_eq!((idx, id), (1, "ep-b"));
+            None
+        });
+        assert_eq!(partial, vec!["mgr-a"]);
+        assert!(!cache.complete);
+
+        let recovered = cache.refresh(&current, true, |idx, id| {
+            assert_eq!((idx, id), (1, "ep-b"));
+            Some("mgr-b")
+        });
+        assert_eq!(recovered, vec!["mgr-a", "mgr-b"]);
+        assert!(cache.complete);
+
+        let reused = cache.refresh(&current, true, |_, _| {
+            panic!("complete cache should not re-activate recovered endpoint");
+        });
+        assert_eq!(reused, vec!["mgr-a", "mgr-b"]);
     }
 }

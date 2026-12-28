@@ -202,6 +202,27 @@ impl PcmRingBuffer {
         inner.stats()
     }
 
+    /// Drop oldest whole frames so at most `max_bytes` remain queued.
+    /// Returns the number of discarded bytes.
+    pub fn trim_to_max_bytes(&self, max_bytes: usize) -> usize {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let aligned_max = (max_bytes / BYTES_PER_FRAME) * BYTES_PER_FRAME;
+        if inner.len <= aligned_max {
+            return 0;
+        }
+        let drop_bytes = inner.len - aligned_max;
+        let aligned_drop = drop_bytes.div_ceil(BYTES_PER_FRAME) * BYTES_PER_FRAME;
+        let actual_drop = aligned_drop.min(inner.len);
+        let capacity = inner.buf.len();
+        inner.head = (inner.head + actual_drop) % capacity;
+        inner.len -= actual_drop;
+        inner.bytes_read = inner.bytes_read.saturating_add(actual_drop as u64);
+        actual_drop
+    }
+
     /// Current buffer telemetry snapshot.
     pub fn stats(&self) -> PcmBufferStats {
         let inner = self
@@ -302,5 +323,22 @@ mod tests {
         let mut out = vec![0u8; 80];
         assert_eq!(ring.pop(&mut out), 80);
         assert_eq!(out, b);
+    }
+
+    #[test]
+    fn trim_to_max_bytes_discards_oldest_aligned_frames() {
+        let ring = PcmRingBuffer::with_capacity_ms(40);
+        let first = vec![0x11u8; 20 * BYTES_PER_MS];
+        let second = vec![0x22u8; 20 * BYTES_PER_MS];
+        ring.push(&first);
+        ring.push(&second);
+
+        let dropped = ring.trim_to_max_bytes(20 * BYTES_PER_MS);
+        assert_eq!(dropped, 20 * BYTES_PER_MS);
+        assert_eq!(ring.stats().buffered_bytes, 20 * BYTES_PER_MS);
+
+        let mut out = vec![0u8; 20 * BYTES_PER_MS];
+        assert_eq!(ring.pop(&mut out), out.len());
+        assert!(out.iter().all(|&b| b == 0x22));
     }
 }

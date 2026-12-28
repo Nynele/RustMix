@@ -287,14 +287,67 @@ impl PcmSink for WasapiSinkAdapter {
     }
 }
 
+const CAPTURE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+
 struct WasapiSourceAdapter {
     stream: Option<AudioCaptureStream>,
     active_id: String,
     active_name: String,
+    failed_id: Option<String>,
     target: Arc<Mutex<Option<(String, String)>>>,
     target_version: Arc<AtomicU64>,
     seen_version: u64,
     last_retry: std::time::Instant,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_capture_switch<S>(
+    stream: &mut Option<S>,
+    active_id: &mut String,
+    active_name: &mut String,
+    failed_id: &mut Option<String>,
+    seen_version: &mut u64,
+    last_retry: &mut std::time::Instant,
+    ver: u64,
+    desired: Option<(String, String)>,
+    now: std::time::Instant,
+    open: impl FnOnce(&str) -> Result<S, String>,
+) {
+    let Some((id, name)) = desired else {
+        *seen_version = ver;
+        *failed_id = None;
+        return;
+    };
+    if id == *active_id && stream.is_some() {
+        *seen_version = ver;
+        *failed_id = None;
+        return;
+    }
+    // Backoff prevents hammering WASAPI + disk logging every tick if a mic fails to open.
+    if failed_id.as_deref() == Some(id.as_str())
+        && now.saturating_duration_since(*last_retry) < CAPTURE_RETRY_BACKOFF
+    {
+        return;
+    }
+    *last_retry = now;
+    match open(&id) {
+        Ok(new_stream) => {
+            bridge_log(&format!("[bridge] capture <- \"{name}\" (id={id})"));
+            *active_id = id;
+            *active_name = name;
+            *failed_id = None;
+            *seen_version = ver;
+            *stream = Some(new_stream);
+        }
+        Err(err) => {
+            // Preserve the currently open stream's identity and keep the requested target
+            // pending so later ticks retry once backoff elapses.
+            *failed_id = Some(id);
+            bridge_log(&format!(
+                "[bridge] failed to open capture \"{name}\": {err}"
+            ));
+        }
+    }
 }
 
 impl WasapiSourceAdapter {
@@ -317,37 +370,18 @@ impl WasapiSourceAdapter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        self.seen_version = ver;
-        let Some((id, name)) = desired else {
-            return;
-        };
-        if id == self.active_id && self.stream.is_some() {
-            return;
-        }
-        // Backoff prevents hammering WASAPI + disk logging every tick if a mic fails to open.
-        if self.stream.is_none()
-            && id == self.active_id
-            && self.last_retry.elapsed() < std::time::Duration::from_millis(500)
-        {
-            return;
-        }
-        self.last_retry = std::time::Instant::now();
-        match AudioCaptureStream::open(Some(&id)) {
-            Ok(stream) => {
-                bridge_log(&format!("[bridge] capture <- \"{name}\" (id={id})"));
-                self.active_id = id;
-                self.active_name = name;
-                self.stream = Some(stream);
-            }
-            Err(err) => {
-                self.active_id = id;
-                self.active_name = name;
-                bridge_log(&format!(
-                    "[bridge] failed to open capture \"{}\": {err}",
-                    self.active_name
-                ));
-            }
-        }
+        reconcile_capture_switch(
+            &mut self.stream,
+            &mut self.active_id,
+            &mut self.active_name,
+            &mut self.failed_id,
+            &mut self.seen_version,
+            &mut self.last_retry,
+            ver,
+            desired,
+            std::time::Instant::now(),
+            |id| AudioCaptureStream::open(Some(id)).map_err(|e| e.to_string()),
+        );
     }
 }
 
@@ -724,10 +758,12 @@ where
                 None
             }
         };
+        let failed_id = stream.is_none().then(|| id.clone());
         Some(Box::new(WasapiSourceAdapter {
             stream,
             active_id: id,
             active_name: name,
+            failed_id,
             target: Arc::clone(&dsp_controls.target_mic),
             target_version: Arc::clone(&dsp_controls.mic_target_version),
             seen_version: dsp_controls.mic_target_version.load(Ordering::Acquire),
@@ -949,7 +985,14 @@ where
         }
 
         // Capture raw samples while recording (auto-stops at max duration).
-        if recorder.state() == TestLoopbackState::Recording
+        let now_recording = recorder.state() == TestLoopbackState::Recording;
+        if now_recording && !is_recording {
+            // Command transitioned into Recording on this callback: copy the current
+            // pre-DSP block so stale audio from a previous recording is never pushed.
+            raw_mono.clear();
+            raw_mono.extend_from_slice(&mono_scratch);
+        }
+        if now_recording
             && recorder.push_raw_samples(&raw_mono)
             && let Ok(mut test_chain) = MicDspChain::new(DEFAULT_SAMPLE_RATE, &last_mic_cfg)
         {
@@ -1005,4 +1048,113 @@ where
     .map_err(|e| e.to_string())?;
 
     Ok((host, dsp_controls))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_capture_switch_preserves_open_stream_and_retries_after_backoff() {
+        let t0 = std::time::Instant::now();
+        let mut stream = Some("stream-a");
+        let mut active_id = "id-a".to_owned();
+        let mut active_name = "Mic A".to_owned();
+        let mut failed_id = None;
+        let mut seen_version = 0u64;
+        let mut last_retry = t0;
+
+        // First attempt to switch to B fails: A stays active and target version stays pending.
+        reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut seen_version,
+            &mut last_retry,
+            1,
+            Some(("id-b".to_owned(), "Mic B".to_owned())),
+            t0 + std::time::Duration::from_millis(10),
+            |_| Err("unavailable".to_owned()),
+        );
+        assert_eq!(stream, Some("stream-a"));
+        assert_eq!(active_id, "id-a");
+        assert_eq!(active_name, "Mic A");
+        assert_eq!(failed_id.as_deref(), Some("id-b"));
+        assert_eq!(seen_version, 0);
+
+        // Within backoff window, B is not retried.
+        let mut retried = false;
+        reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut seen_version,
+            &mut last_retry,
+            1,
+            Some(("id-b".to_owned(), "Mic B".to_owned())),
+            t0 + std::time::Duration::from_millis(200),
+            |_| {
+                retried = true;
+                Ok("stream-b")
+            },
+        );
+        assert!(!retried);
+        assert_eq!(stream, Some("stream-a"));
+        assert_eq!(seen_version, 0);
+
+        // After backoff elapses, B is retried and promoted on success.
+        reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut seen_version,
+            &mut last_retry,
+            1,
+            Some(("id-b".to_owned(), "Mic B".to_owned())),
+            t0 + std::time::Duration::from_millis(600),
+            |id| {
+                assert_eq!(id, "id-b");
+                Ok("stream-b")
+            },
+        );
+        assert_eq!(stream, Some("stream-b"));
+        assert_eq!(active_id, "id-b");
+        assert_eq!(active_name, "Mic B");
+        assert_eq!(failed_id, None);
+        assert_eq!(seen_version, 1);
+    }
+
+    #[test]
+    fn reselecting_open_stream_clears_pending_failed_switch() {
+        let t0 = std::time::Instant::now();
+        let mut stream = Some("stream-a");
+        let mut active_id = "id-a".to_owned();
+        let mut active_name = "Mic A".to_owned();
+        let mut failed_id = Some("id-b".to_owned());
+        let mut seen_version = 0u64;
+        let mut last_retry = t0;
+
+        let mut opened = false;
+        reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut seen_version,
+            &mut last_retry,
+            2,
+            Some(("id-a".to_owned(), "Mic A".to_owned())),
+            t0 + std::time::Duration::from_millis(10),
+            |_| {
+                opened = true;
+                Ok("stream-a-2")
+            },
+        );
+        assert!(!opened);
+        assert_eq!(failed_id, None);
+        assert_eq!(seen_version, 2);
+    }
 }
