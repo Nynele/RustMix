@@ -1580,18 +1580,11 @@ impl RustMixWinUi {
             };
             let inner = show_content.then(|| {
                 Grid::new()
-                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
                     .column_spacing(12.0)
                     .opacity(content_opacity)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
-                        Rectangle::new()
-                            .width(4.0)
-                            .height(24.0)
-                            .radius_x(2.0)
-                            .radius_y(2.0)
-                            .fill(accent)
-                            .vertical_alignment(VerticalAlignment::Center),
                         StackPanel::new()
                             .spacing(2.0)
                             .vertical_alignment(VerticalAlignment::Center)
@@ -1602,13 +1595,13 @@ impl RustMixWinUi {
                                     .font_size(11.5)
                                     .opacity(0.78),
                             ))
-                            .grid_column(1),
+                            .grid_column(0),
                         TextBlock::new()
                             .text(format!("{elapsed_ms} ms"))
                             .font_size(11.5)
                             .opacity(0.75)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(2),
+                            .grid_column(1),
                     ))
                     .into()
             });
@@ -1644,29 +1637,21 @@ impl RustMixWinUi {
             };
             let inner = show_content.then(|| {
                 Grid::new()
-                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
                     .column_spacing(12.0)
                     .opacity(content_opacity)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
-                        Rectangle::new()
-                            .width(4.0)
-                            .height(24.0)
-                            .radius_x(2.0)
-                            .radius_y(2.0)
-                            .fill(badge)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(0),
                         TextBlock::new()
                             .text(msg)
                             .font_size(12.5)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(1),
+                            .grid_column(0),
                         Button::new()
                             .content("Click to auto set defaults")
                             .vertical_alignment(VerticalAlignment::Center)
                             .on_click(ctx.message(Msg::AutoSetDefaults))
-                            .grid_column(2),
+                            .grid_column(1),
                     ))
                     .into()
             });
@@ -8184,35 +8169,6 @@ impl Component for RustMixWinUi {
                         b: 0,
                     }
                 };
-                let indicator = Rectangle::new()
-                    .width(3.0)
-                    .height(if selected {
-                        18.0
-                    } else if hovered {
-                        10.0
-                    } else {
-                        16.0
-                    })
-                    .radius_x(1.5)
-                    .radius_y(1.5)
-                    .fill(if selected {
-                        accent
-                    } else if hovered {
-                        Color {
-                            a: 165,
-                            r: accent.r,
-                            g: accent.g,
-                            b: accent.b,
-                        }
-                    } else {
-                        Color {
-                            a: 0,
-                            r: 0,
-                            g: 0,
-                            b: 0,
-                        }
-                    })
-                    .vertical_alignment(VerticalAlignment::Center);
                 let icon = FontIcon::new()
                     .glyph(glyph)
                     .font_size(15.0)

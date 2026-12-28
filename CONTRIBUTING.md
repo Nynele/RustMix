@@ -66,6 +66,10 @@ Every PR must meet the following before merging:
 - **Unsafe code:** Keep Win32/COM/`unsafe` isolated inside the audio adapter crate behind safe traits.
 - **No bloat:** Native Rust only; do not introduce WebView/Tauri or always-on telemetry without written justification and maintainer approval.
 
+## UI Design Rules
+
+- **No left vertical accent/indicator bars:** Never place vertical accent or semantic indicator bars along the left edge of alerts/banners, menus, navigation items, hover states, or cards anywhere in RustMix (WinUI 3 or egui). Use clean tinted surface fills, subtle full borders, typography, and icons instead.
+
 ## Running Tests
 
 From the repository root on Windows (`x86_64-pc-windows-msvc`):
