@@ -596,12 +596,14 @@ enum Msg {
         id: ChannelId,
         x: f64,
         y: f64,
+        graph_w: f64,
     },
     EqGraphPointerMove {
         id: ChannelId,
         x: f64,
         y: f64,
         pressed: bool,
+        graph_w: f64,
     },
     EqGraphPointerUp,
     ToggleMute(ChannelId),
@@ -786,6 +788,8 @@ struct RustMixWinUi {
     editing_vol_text: String,
     dragging_fader: Option<ChannelId>,
     dragging_eq: Option<(ChannelId, usize)>,
+    drag_eq_offset: (f64, f64),
+    drag_eq_graph_w: f64,
     selected_eq_band: HashMap<ChannelId, usize>,
     chat_mix: ChatMix,
     defaults: DefaultEndpointStatus,
@@ -2596,6 +2600,7 @@ impl RustMixWinUi {
             .unwrap_or_default();
         let accent = self.accent_color();
 
+        let graph_w = current_eq_graph_width(self.pane_open);
         let nodes = page.normalized_eq_nodes();
         let selected_band = self
             .selected_eq_band
@@ -2752,14 +2757,15 @@ impl RustMixWinUi {
                                         selected_band,
                                         page.eq_preamp_db,
                                         page.eq_enabled,
+                                        graph_w,
                                         accent,
                                         ctx,
                                     ),
                                     Grid::new()
                                         .columns([GridLength::Star(1.0); EQ_BAND_COUNT])
                                         .column_spacing(4.0)
-                                        .width(EQ_GRAPH_W)
-                                        .horizontal_alignment(HorizontalAlignment::Center)
+                                        .width(graph_w)
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
                                         .children(eq_band_pills),
                                 )),
                         ),
@@ -3327,6 +3333,7 @@ impl RustMixWinUi {
                     .map(|(n, _)| (*n).to_string())
                     .collect::<Vec<_>>();
                 let sel = self.config.playback_pages.get(&ch_id).and_then(|page| {
+                    let graph_w = current_eq_graph_width(self.pane_open);
                     let nodes = page.normalized_eq_nodes();
                     EQ_PRESETS.iter().position(|(_, vals)| {
                         let expected = preset_5_to_12_gains(*vals);
@@ -3350,6 +3357,7 @@ impl RustMixWinUi {
                     .unwrap_or(5)
                     .min(EQ_BAND_COUNT - 1);
                 let sel = self.config.playback_pages.get(&ch_id).and_then(|page| {
+                    let graph_w = current_eq_graph_width(self.pane_open);
                     let nodes = page.normalized_eq_nodes();
                     FilterKind::ALL
                         .iter()
@@ -6659,6 +6667,8 @@ impl Component for RustMixWinUi {
             editing_vol_text: String::new(),
             dragging_fader: None,
             dragging_eq: None,
+            drag_eq_offset: (0.0, 0.0),
+            drag_eq_graph_w: 960.0,
             selected_eq_band: HashMap::new(),
             chat_mix: ChatMix::new(config.chat_mix_balance),
             defaults: DefaultEndpointStatus::default(),
@@ -7355,44 +7365,80 @@ impl Component for RustMixWinUi {
             Msg::FaderPointerUp => {
                 self.dragging_fader = None;
             }
-            Msg::EqGraphPointerDown { id, x, y } => {
+            Msg::EqGraphPointerDown { id, x, y, graph_w } => {
                 let page = self.config.playback_pages.entry(id).or_default();
                 if page.eq_enabled {
+                    let gw = if graph_w > 0.0 {
+                        graph_w
+                    } else {
+                        current_eq_graph_width(self.pane_open)
+                    };
                     let nodes = page.ensure_eq_nodes_mut();
-                    let band = eq_find_nearest_node(nodes, x, y);
+                    let band = eq_find_nearest_node(nodes, x, y, gw);
                     self.selected_eq_band.insert(id, band);
                     self.dragging_eq = Some((id, band));
+                    self.drag_eq_graph_w = gw;
                     let node = &mut nodes[band];
-                    node.freq_hz = eq_x_to_freq(x);
-                    if node.kind.uses_gain() {
-                        node.gain_db = eq_y_to_db(y);
-                    }
-                    self.sync_channel_dsp(id);
-                    save_config = true;
-                }
-            }
-            Msg::EqGraphPointerMove { id, x, y, pressed } => {
-                if let Some((drag_id, band)) = self.dragging_eq
-                    && drag_id == id
-                    && pressed
-                {
-                    let page = self.config.playback_pages.entry(id).or_default();
-                    if page.eq_enabled {
-                        let nodes = page.ensure_eq_nodes_mut();
-                        let node = &mut nodes[band];
-                        node.freq_hz = eq_x_to_freq(x);
+                    let nx = eq_freq_to_x(node.freq_hz, gw);
+                    let ny = eq_db_to_y(if node.kind.uses_gain() {
+                        node.gain_db
+                    } else {
+                        0.0
+                    });
+                    let dist = (x - nx).hypot(y - ny);
+                    if dist <= 22.0 {
+                        // Preserve grab offset so clicking slightly off-center never jumps.
+                        self.drag_eq_offset = (nx - x, ny - y);
+                    } else {
+                        self.drag_eq_offset = (0.0, 0.0);
+                        node.freq_hz = eq_x_to_freq(x, gw);
                         if node.kind.uses_gain() {
                             node.gain_db = eq_y_to_db(y);
                         }
                         self.sync_channel_dsp(id);
                         save_config = true;
                     }
+                }
+            }
+            Msg::EqGraphPointerMove {
+                id,
+                x,
+                y,
+                pressed,
+                graph_w,
+            } => {
+                if let Some((drag_id, band)) = self.dragging_eq
+                    && drag_id == id
+                    && pressed
+                {
+                    let page = self.config.playback_pages.entry(id).or_default();
+                    if page.eq_enabled {
+                        let gw = if self.drag_eq_graph_w > 0.0 {
+                            self.drag_eq_graph_w
+                        } else if graph_w > 0.0 {
+                            graph_w
+                        } else {
+                            current_eq_graph_width(self.pane_open)
+                        };
+                        let adj_x = x + self.drag_eq_offset.0;
+                        let adj_y = y + self.drag_eq_offset.1;
+                        let nodes = page.ensure_eq_nodes_mut();
+                        let node = &mut nodes[band];
+                        node.freq_hz = eq_x_to_freq(adj_x, gw);
+                        if node.kind.uses_gain() {
+                            node.gain_db = eq_y_to_db(adj_y);
+                        }
+                        self.sync_channel_dsp(id);
+                        save_config = true;
+                    }
                 } else if !pressed {
                     self.dragging_eq = None;
+                    self.drag_eq_offset = (0.0, 0.0);
                 }
             }
             Msg::EqGraphPointerUp => {
                 self.dragging_eq = None;
+                self.drag_eq_offset = (0.0, 0.0);
             }
             Msg::ToggleMute(id) => {
                 if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
@@ -9150,14 +9196,24 @@ fn draw_logo_mark(accent: Color, size: f64) -> View {
         .into()
 }
 
-const EQ_GRAPH_W: f64 = 680.0;
-const EQ_GRAPH_H: f64 = 220.0;
-const EQ_PLOT_LEFT: f64 = 32.0;
-const EQ_PLOT_RIGHT: f64 = 12.0;
-const EQ_PAD_TOP: f64 = 16.0;
-const EQ_PAD_BOTTOM: f64 = 24.0;
+const EQ_GRAPH_H: f64 = 232.0;
+const EQ_PLOT_LEFT: f64 = 34.0;
+const EQ_PLOT_RIGHT: f64 = 18.0;
+const EQ_PAD_TOP: f64 = 18.0;
+const EQ_PAD_BOTTOM: f64 = 26.0;
 const EQ_LOG_MIN: f64 = 2.995_732_273_553_991; // 20.0_f64.ln()
 const EQ_LOG_MAX: f64 = 9.903_487_552_536_127; // 20_000.0_f64.ln()
+
+fn current_eq_graph_width(pane_open: bool) -> f64 {
+    #[cfg(target_os = "windows")]
+    let win_w = flyout_win32::main_client_size_dip().map_or(1280.0, |(w, _)| w);
+    #[cfg(not(target_os = "windows"))]
+    let win_w = 1280.0_f64;
+    let sidebar_w = if pane_open { 200.0 } else { 52.0 };
+    // Subtract sidebar, channel page outer padding (2x24), card padding+border (34),
+    // subtle_surface padding (2x14), and scrollbar safety margin (12).
+    (win_w - sidebar_w - CHANNEL_PAGE_PADDING * 2.0 - 34.0 - 28.0 - 12.0).clamp(520.0, 1800.0)
+}
 
 fn current_fader_height() -> f64 {
     #[cfg(target_os = "windows")]
@@ -9182,15 +9238,15 @@ fn fader_y_to_pct(y: f64) -> f64 {
     norm * 150.0
 }
 
-fn eq_freq_to_x(freq_hz: f64) -> f64 {
-    let plot_w = EQ_GRAPH_W - EQ_PLOT_LEFT - EQ_PLOT_RIGHT;
+fn eq_freq_to_x(freq_hz: f64, graph_w: f64) -> f64 {
+    let plot_w = (graph_w - EQ_PLOT_LEFT - EQ_PLOT_RIGHT).max(1.0);
     let t = ((freq_hz.clamp(20.0, 20_000.0).ln() - EQ_LOG_MIN) / (EQ_LOG_MAX - EQ_LOG_MIN))
         .clamp(0.0, 1.0);
     t.mul_add(plot_w, EQ_PLOT_LEFT)
 }
 
-fn eq_x_to_freq(x: f64) -> f64 {
-    let plot_w = EQ_GRAPH_W - EQ_PLOT_LEFT - EQ_PLOT_RIGHT;
+fn eq_x_to_freq(x: f64, graph_w: f64) -> f64 {
+    let plot_w = (graph_w - EQ_PLOT_LEFT - EQ_PLOT_RIGHT).max(1.0);
     let t = ((x - EQ_PLOT_LEFT) / plot_w).clamp(0.0, 1.0);
     EQ_LOG_MIN.mul_add(1.0 - t, EQ_LOG_MAX * t).exp()
 }
@@ -9210,11 +9266,11 @@ fn eq_y_to_db(y: f64) -> f64 {
     ((norm * 12.0) * 10.0).round() / 10.0
 }
 
-fn eq_find_nearest_node(nodes: &[EqNodeState], x: f64, y: f64) -> usize {
+fn eq_find_nearest_node(nodes: &[EqNodeState], x: f64, y: f64, graph_w: f64) -> usize {
     let mut best = 0usize;
     let mut best_dist_sq = f64::MAX;
     for (i, node) in nodes.iter().enumerate() {
-        let nx = eq_freq_to_x(node.freq_hz);
+        let nx = eq_freq_to_x(node.freq_hz, graph_w);
         let ny = eq_db_to_y(if node.kind.uses_gain() {
             node.gain_db
         } else {
@@ -9231,20 +9287,22 @@ fn eq_find_nearest_node(nodes: &[EqNodeState], x: f64, y: f64) -> usize {
     best
 }
 
-/// Interactive 12-node parametric EQ curve evaluated with the real RBJ biquad DSP response.
+/// Interactive full-width 12-node parametric EQ curve evaluated with the real RBJ biquad DSP response.
+#[allow(clippy::too_many_arguments)]
 fn draw_eq_bars(
     id: ChannelId,
     nodes: &[EqNodeState],
     selected_band: usize,
     preamp_db: f64,
     enabled: bool,
+    graph_w: f64,
     accent: Color,
     ctx: &ViewContext<RustMixWinUi>,
 ) -> View {
-    let w = EQ_GRAPH_W;
+    let w = graph_w;
     let h = EQ_GRAPH_H;
     let usable = h - EQ_PAD_TOP - EQ_PAD_BOTTOM;
-    let plot_w = w - EQ_PLOT_LEFT - EQ_PLOT_RIGHT;
+    let plot_w = (w - EQ_PLOT_LEFT - EQ_PLOT_RIGHT).max(1.0);
     let base_y = EQ_PAD_TOP + usable;
     let grid_line = Color {
         a: 32,
@@ -9304,8 +9362,9 @@ fn draw_eq_bars(
         );
     }
 
-    // Logarithmic vertical frequency grid lines + labels
+    // Logarithmic vertical frequency grid lines + labels across full plot width
     for (freq, lbl) in [
+        (20.0, "20"),
         (50.0, "50"),
         (100.0, "100"),
         (250.0, "250"),
@@ -9316,7 +9375,7 @@ fn draw_eq_bars(
         (10_000.0, "10k"),
         (20_000.0, "20k"),
     ] {
-        let cx = eq_freq_to_x(freq);
+        let cx = eq_freq_to_x(freq, w);
         children.push(
             Rectangle::new()
                 .width(1.0)
@@ -9326,12 +9385,13 @@ fn draw_eq_bars(
                 .canvas_top(EQ_PAD_TOP)
                 .into(),
         );
+        let lbl_left = (cx - 10.0).clamp(EQ_PLOT_LEFT - 6.0, w - 24.0);
         children.push(
             TextBlock::new()
                 .text(lbl)
                 .font_size(9.5)
                 .foreground(label_fg)
-                .canvas_left((cx - 10.0).max(EQ_PLOT_LEFT - 4.0).min(w - 22.0))
+                .canvas_left(lbl_left)
                 .canvas_top(base_y + 5.0)
                 .into(),
         );
@@ -9368,33 +9428,31 @@ fn draw_eq_bars(
         },
     );
 
-    // Layered translucent filled area under the EQ curve + crisp stroke
+    // Layered translucent filled area under the EQ curve + crisp stroke (exact freq-mapped X)
     let fill_color = Color {
         a: if enabled { 54 } else { 18 },
         r: color.r,
         g: color.g,
         b: color.b,
     };
-    #[allow(clippy::cast_precision_loss)]
-    let strip_w = plot_w / steps as f64;
-    let mut prev_x = EQ_PLOT_LEFT;
+    let mut prev_x = eq_freq_to_x(f64::from(axis[0]), w);
     let mut prev_y = eq_db_to_y(f64::from(curve_db[0]));
-    for (s, &db) in curve_db.iter().enumerate() {
-        #[allow(clippy::cast_precision_loss)]
-        let x = (s as f64).mul_add(strip_w, EQ_PLOT_LEFT);
+    for (s, (&freq, &db)) in axis.iter().zip(curve_db.iter()).enumerate() {
+        let x = eq_freq_to_x(f64::from(freq), w);
         let y = eq_db_to_y(f64::from(db));
+        let seg_w = if s > 0 { (x - prev_x).max(1.0) } else { 1.0 };
         let fill_top = y.min(base_y);
         let fill_h = (base_y - fill_top).max(1.0);
-        children.push(
-            Rectangle::new()
-                .width(strip_w + 1.0)
-                .height(fill_h)
-                .fill(fill_color)
-                .canvas_left(x - strip_w * 0.5)
-                .canvas_top(fill_top)
-                .into(),
-        );
         if s > 0 {
+            children.push(
+                Rectangle::new()
+                    .width(seg_w + 0.75)
+                    .height(fill_h)
+                    .fill(fill_color)
+                    .canvas_left(prev_x)
+                    .canvas_top(fill_top)
+                    .into(),
+            );
             children.push(
                 Line::new()
                     .x1(prev_x)
@@ -9413,7 +9471,7 @@ fn draw_eq_bars(
     // 12 draggable circular EQ nodes (selected node drawn last with accent halo)
     let draw_node = |children: &mut Vec<View>, i: usize, node: &EqNodeState| {
         let is_sel = i == selected_band;
-        let cx = eq_freq_to_x(node.freq_hz);
+        let cx = eq_freq_to_x(node.freq_hz, w);
         let node_y = eq_db_to_y(if node.kind.uses_gain() {
             node.gain_db
         } else {
@@ -9482,12 +9540,13 @@ fn draw_eq_bars(
         })
         .width(w)
         .height(h)
-        .horizontal_alignment(HorizontalAlignment::Center)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
         .on_pointer_pressed(
             ctx.callback(move |ev: PointerEventInfo| Msg::EqGraphPointerDown {
                 id,
                 x: ev.x,
                 y: ev.y,
+                graph_w: w,
             }),
         )
         .on_pointer_moved(
@@ -9496,6 +9555,7 @@ fn draw_eq_bars(
                 x: ev.x,
                 y: ev.y,
                 pressed: ev.is_left_button_pressed,
+                graph_w: w,
             }),
         )
         .on_pointer_released(ctx.callback(|_: PointerEventInfo| Msg::EqGraphPointerUp))
@@ -11510,5 +11570,50 @@ fn main() {
 
     if let Err(err) = App::run_application::<RustMixApp>(()) {
         log_line(&format!("WinUI 3 app failed: {err:?}"));
+    }
+}
+
+#[cfg(test)]
+mod eq_ui_tests {
+    use super::*;
+
+    #[test]
+    fn eq_freq_and_gain_mapping_roundtrip_across_widths() {
+        for &w in &[600.0_f64, 1_000.0, 1_500.0] {
+            for &freq in &[20.0_f64, 100.0, 1_000.0, 6_000.0, 20_000.0] {
+                let x = eq_freq_to_x(freq, w);
+                let back = eq_x_to_freq(x, w);
+                assert!(
+                    (back - freq).abs() / freq < 1e-6,
+                    "freq roundtrip failed at w={w} f={freq}: got {back}"
+                );
+            }
+            assert!((eq_x_to_freq(0.0, w) - 20.0).abs() < 1e-6);
+            assert!((eq_x_to_freq(w + 100.0, w) - 20_000.0).abs() < 1e-6);
+        }
+        for &db in &[-12.0_f64, -6.5, 0.0, 3.2, 12.0] {
+            let y = eq_db_to_y(db);
+            let back = eq_y_to_db(y);
+            assert!(
+                (back - db).abs() < 0.051,
+                "gain roundtrip failed at db={db}: got {back}"
+            );
+        }
+    }
+
+    #[test]
+    fn eq_hit_testing_matches_rendered_node_positions() {
+        let nodes = default_eq_nodes();
+        for &w in &[600.0_f64, 1_120.0, 1_560.0] {
+            for (idx, node) in nodes.iter().enumerate() {
+                let x = eq_freq_to_x(node.freq_hz, w);
+                let y = eq_db_to_y(node.gain_db);
+                assert_eq!(
+                    eq_find_nearest_node(&nodes, x, y, w),
+                    idx,
+                    "hit test mismatch for node {idx} at w={w}"
+                );
+            }
+        }
     }
 }
