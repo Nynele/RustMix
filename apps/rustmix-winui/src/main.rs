@@ -12022,4 +12022,224 @@ mod tests {
             Some("out-b".to_owned())
         );
     }
+
+    #[test]
+    fn hot_plug_empty_then_reappear_preserves_saved_selection_without_auto_switch() {
+        let out_a = dev("out-a", "Speakers (A)", true);
+        let out_b = dev("out-b", "Headphones (B)", false);
+        let mic_a = dev("mic-a", "Microphone (A)", true);
+        let mic_b = dev("mic-b", "Microphone (B)", false);
+
+        let dsp = DspHookControls::default();
+        let mut dm = device_manager::DeviceManagerState {
+            auto_switch_fallback: false,
+            ..Default::default()
+        };
+        let pb_channels = [
+            ChannelId::Master,
+            ChannelId::Game,
+            ChannelId::Chat,
+            ChannelId::Media,
+            ChannelId::Aux,
+        ];
+        let selected_devices = HashMap::from([
+            (ChannelId::Master, "out-b".to_owned()),
+            (ChannelId::Game, "out-b".to_owned()),
+            (ChannelId::Mic, "mic-b".to_owned()),
+        ]);
+        let initial_saved = selected_devices.clone();
+        let mut selected_idx = HashMap::new();
+        let mut cached_pb_names = Vec::new();
+        let mut cached_pb_devices = Vec::new();
+
+        // 1. Initial live state: saved non-default devices are selected and bound.
+        let initial_pb = vec![out_a.clone(), out_b.clone()];
+        let initial_cap = vec![mic_a.clone(), mic_b.clone()];
+        dm.sync_connected_devices(
+            &initial_pb
+                .iter()
+                .map(|d| d.name.clone())
+                .collect::<Vec<_>>(),
+            &initial_cap
+                .iter()
+                .map(|d| d.name.clone())
+                .collect::<Vec<_>>(),
+        );
+        apply_cached_device_snapshot(&initial_pb, &mut cached_pb_names, &mut cached_pb_devices);
+        sync_channel_group_and_bridge(
+            &initial_pb,
+            &pb_channels,
+            &selected_devices,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        sync_channel_group_and_bridge(
+            &initial_cap,
+            &[ChannelId::Mic],
+            &selected_devices,
+            &mut selected_idx,
+            true,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&1));
+        assert_eq!(selected_idx.get(&ChannelId::Game), Some(&1));
+        assert_eq!(selected_idx.get(&ChannelId::Mic), Some(&1));
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-b")
+        );
+        assert_eq!(
+            dsp.target_mic
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("mic-b")
+        );
+
+        // 2. Transient empty enumeration: live indices clear, cache clears in memory,
+        //    but saved selected_devices, bridge retry targets, and history entries remain intact.
+        assert!(device_list_changed(&initial_pb, &[]));
+        dm.sync_connected_devices(&[], &[]);
+        apply_cached_device_snapshot(&[], &mut cached_pb_names, &mut cached_pb_devices);
+        sync_channel_group_and_bridge(
+            &[],
+            &pb_channels,
+            &selected_devices,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        sync_channel_group_and_bridge(
+            &[],
+            &[ChannelId::Mic],
+            &selected_devices,
+            &mut selected_idx,
+            true,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), None);
+        assert_eq!(selected_idx.get(&ChannelId::Game), None);
+        assert_eq!(selected_idx.get(&ChannelId::Mic), None);
+        assert_eq!(selected_devices, initial_saved);
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-b")
+        );
+        assert_eq!(
+            dsp.target_mic
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("mic-b")
+        );
+        assert_eq!(cached_pb_names, Vec::<String>::new());
+        assert_eq!(cached_pb_devices, Vec::<CachedDevice>::new());
+        assert!(
+            dm.playback_history
+                .iter()
+                .any(|h| h.name == out_b.name && !h.connected)
+        );
+
+        // 3. Only fallback Speakers (A) appears temporarily: UI & bridge use A,
+        //    but saved selected_devices must NOT be overwritten with A.
+        let fallback_pb = std::slice::from_ref(&out_a);
+        assert!(device_list_changed(&[], fallback_pb));
+        dm.sync_connected_devices(std::slice::from_ref(&out_a.name), &[]);
+        apply_cached_device_snapshot(fallback_pb, &mut cached_pb_names, &mut cached_pb_devices);
+        sync_channel_group_and_bridge(
+            fallback_pb,
+            &pb_channels,
+            &selected_devices,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&0));
+        assert_eq!(selected_idx.get(&ChannelId::Game), Some(&0));
+        assert_eq!(selected_devices, initial_saved);
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-a")
+        );
+
+        // 4. Saved devices reappear alongside default A: both selection and bridge rebind to B,
+        //    saved selected_devices stays unchanged, and cache repopulates cleanly.
+        assert!(device_list_changed(fallback_pb, &initial_pb));
+        dm.sync_connected_devices(
+            &initial_pb
+                .iter()
+                .map(|d| d.name.clone())
+                .collect::<Vec<_>>(),
+            &initial_cap
+                .iter()
+                .map(|d| d.name.clone())
+                .collect::<Vec<_>>(),
+        );
+        apply_cached_device_snapshot(&initial_pb, &mut cached_pb_names, &mut cached_pb_devices);
+        sync_channel_group_and_bridge(
+            &initial_pb,
+            &pb_channels,
+            &selected_devices,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        sync_channel_group_and_bridge(
+            &initial_cap,
+            &[ChannelId::Mic],
+            &selected_devices,
+            &mut selected_idx,
+            true,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&1));
+        assert_eq!(selected_idx.get(&ChannelId::Game), Some(&1));
+        assert_eq!(selected_idx.get(&ChannelId::Mic), Some(&1));
+        assert_eq!(selected_devices, initial_saved);
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-b")
+        );
+        assert_eq!(
+            dsp.target_mic
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("mic-b")
+        );
+        assert_eq!(cached_pb_names, vec!["A".to_owned(), "B".to_owned()]);
+        assert_eq!(cached_pb_devices.len(), 2);
+        assert!(
+            dm.playback_history
+                .iter()
+                .any(|h| h.name == out_b.name && h.connected)
+        );
+    }
 }
