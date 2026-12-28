@@ -6787,6 +6787,8 @@ impl Component for RustMixWinUi {
                             let stage = st.stage.clone();
                             let in_prog = st.in_progress;
                             let rt = if self.audio.is_none() {
+                                st.ready_controls = None;
+                                st.ready_mic_config = None;
                                 st.ready_runtime.take()
                             } else {
                                 None
@@ -9663,6 +9665,11 @@ struct StartupProgress {
     stage: String,
     started_at: Instant,
     ready_runtime: Option<AudioRuntime>,
+    /// Live bridge controls handle exposed while `ready_runtime` awaits adoption
+    /// by the main window (so tray-only edits reach the bridge immediately).
+    ready_controls: Option<rustmix_virtual::BridgeControls>,
+    /// Live Mic DSP config handle exposed while `ready_runtime` awaits adoption.
+    ready_mic_config: Option<std::sync::Arc<std::sync::Mutex<rustmix_dsp::MicDspConfig>>>,
     /// True once all background virtual-device attachments have finished.
     attach_complete: bool,
     /// True when the UI thread still needs to apply the current canonical Master
@@ -9686,26 +9693,143 @@ fn take_pending_master_after_attach(st: &mut StartupProgress) -> bool {
     }
 }
 
-fn canonical_master_controls(config: &WinUiConfig, states: &[ChannelState]) -> (f32, bool) {
-    let master_vol = config
+fn canonical_channel_controls(
+    config: &WinUiConfig,
+    states: &[ChannelState],
+    id: ChannelId,
+) -> (f32, bool) {
+    let vol = config
         .channel_volumes
-        .get(&ChannelId::Master)
+        .get(&id)
         .copied()
-        .or_else(|| {
-            states
-                .iter()
-                .find(|s| s.id == ChannelId::Master)
-                .map(ChannelState::volume)
-        })
+        .or_else(|| states.iter().find(|s| s.id == id).map(ChannelState::volume))
         .unwrap_or(1.0_f32)
         .clamp(0.0, 1.5);
-    let master_muted = states
+    let muted = states
         .iter()
-        .find(|s| s.id == ChannelId::Master)
+        .find(|s| s.id == id)
         .map(|s| s.muted)
-        .or_else(|| config.channel_mutes.get(&ChannelId::Master).copied())
+        .or_else(|| config.channel_mutes.get(&id).copied())
         .unwrap_or(false);
-    (master_vol, master_muted)
+    (vol, muted)
+}
+
+fn canonical_master_controls(config: &WinUiConfig, states: &[ChannelState]) -> (f32, bool) {
+    canonical_channel_controls(config, states, ChannelId::Master)
+}
+
+/// Resolves the live virtual bridge controls handle across all ownership states:
+/// open main window (`live_controls`), handed-back tray runtime (`runtime`), or
+/// background runtime awaiting adoption (`startup.ready_controls`).
+fn shared_live_controls(s: &SharedAudio) -> Option<rustmix_virtual::BridgeControls> {
+    s.live_controls
+        .clone()
+        .or_else(|| {
+            s.runtime
+                .as_ref()
+                .and_then(|rt| rt.virtual_host.as_ref().map(VirtualAudioHost::controls))
+        })
+        .or_else(|| {
+            s.startup
+                .lock()
+                .ok()
+                .and_then(|st| st.ready_controls.clone())
+        })
+}
+
+/// Resolves the live Mic DSP config handle across all ownership states:
+/// open main window (`live_mic_config`), handed-back tray runtime (`runtime`), or
+/// background runtime awaiting adoption (`startup.ready_mic_config`).
+fn shared_live_mic_config(
+    s: &SharedAudio,
+) -> Option<std::sync::Arc<std::sync::Mutex<rustmix_dsp::MicDspConfig>>> {
+    s.live_mic_config
+        .clone()
+        .or_else(|| {
+            s.runtime.as_ref().and_then(|rt| {
+                rt.dsp
+                    .as_ref()
+                    .map(|d| std::sync::Arc::clone(&d.mic_config))
+            })
+        })
+        .or_else(|| {
+            s.startup
+                .lock()
+                .ok()
+                .and_then(|st| st.ready_mic_config.clone())
+        })
+}
+
+/// Replays canonical channel volumes/mutes onto live bridge controls (and Mic DSP
+/// mute when available). Leaves Master untouched when `include_master` is `false`
+/// so startup silence stays intact until background device attachment finishes.
+fn replay_channels_to_controls(
+    ctrl: &rustmix_virtual::BridgeControls,
+    mic_cfg: Option<&std::sync::Arc<std::sync::Mutex<rustmix_dsp::MicDspConfig>>>,
+    channels: &[Channel],
+    config: &WinUiConfig,
+    states: &[ChannelState],
+    include_master: bool,
+) {
+    for ch in channels {
+        if ch.id == ChannelId::Master && !include_master {
+            continue;
+        }
+        let (vol, muted) = canonical_channel_controls(config, states, ch.id);
+        match ch.id {
+            ChannelId::Master => {
+                ctrl.set_master_gain(vol);
+                ctrl.set_master_mute(muted);
+            }
+            _ => {
+                if let Some(rv) = to_virtual_channel(ch.id) {
+                    ctrl.set_channel_gain(rv, vol);
+                    ctrl.set_channel_mute(rv, muted);
+                }
+            }
+        }
+        if ch.id == ChannelId::Mic
+            && let Some(mic_cfg) = mic_cfg
+            && let Ok(mut cfg) = mic_cfg.lock()
+        {
+            cfg.muted = muted;
+        }
+    }
+}
+
+/// Handles `AppMsg::AttachComplete` (and headless `ready_runtime` arrival).
+/// Returns `(wake_window, applied_master)`.
+fn handle_headless_attach_complete(
+    shared: &Rc<RefCell<SharedAudio>>,
+) -> (bool, Option<(f32, bool)>) {
+    let s = shared.borrow();
+    if s.live_controls.is_some() {
+        let wake = s
+            .startup
+            .lock()
+            .ok()
+            .is_some_and(|st| st.attach_complete && st.apply_master_pending);
+        return (wake, None);
+    }
+    let Some(ctrl) = shared_live_controls(&s) else {
+        return (false, None);
+    };
+    let mic_cfg = shared_live_mic_config(&s);
+    let include_master = s
+        .startup
+        .lock()
+        .ok()
+        .is_some_and(|mut st| take_pending_master_after_attach(&mut st));
+    replay_channels_to_controls(
+        &ctrl,
+        mic_cfg.as_ref(),
+        &s.channels,
+        &s.config,
+        &s.states,
+        include_master,
+    );
+    let applied_master = include_master.then(|| canonical_master_controls(&s.config, &s.states));
+    (false, applied_master)
 }
 
 type SharedStartup = std::sync::Arc<std::sync::Mutex<StartupProgress>>;
@@ -9835,11 +9959,7 @@ fn apply_shared_channel_volume(
     if !s.pending_audio_sync.contains(&id) {
         s.pending_audio_sync.push(id);
     }
-    let ctrl = s.live_controls.clone().or_else(|| {
-        s.runtime
-            .as_ref()
-            .and_then(|rt| rt.virtual_host.as_ref().map(VirtualAudioHost::controls))
-    });
+    let ctrl = shared_live_controls(&s);
     if let Some(ctrl) = ctrl {
         match id {
             ChannelId::Master => ctrl.set_master_gain(vol),
@@ -9871,11 +9991,7 @@ fn toggle_shared_channel_mute(shared: &Rc<RefCell<SharedAudio>>, id: ChannelId) 
     if !s.pending_audio_sync.contains(&id) {
         s.pending_audio_sync.push(id);
     }
-    let ctrl = s.live_controls.clone().or_else(|| {
-        s.runtime
-            .as_ref()
-            .and_then(|rt| rt.virtual_host.as_ref().map(VirtualAudioHost::controls))
-    });
+    let ctrl = shared_live_controls(&s);
     if let Some(ctrl) = ctrl {
         match id {
             ChannelId::Master => ctrl.set_master_mute(new_muted),
@@ -9887,13 +10003,7 @@ fn toggle_shared_channel_mute(shared: &Rc<RefCell<SharedAudio>>, id: ChannelId) 
         }
     }
     if id == ChannelId::Mic {
-        let mic_cfg = s.live_mic_config.clone().or_else(|| {
-            s.runtime.as_ref().and_then(|rt| {
-                rt.dsp
-                    .as_ref()
-                    .map(|d| std::sync::Arc::clone(&d.mic_config))
-            })
-        });
+        let mic_cfg = shared_live_mic_config(&s);
         if let Some(mic_cfg) = mic_cfg
             && let Ok(mut cfg) = mic_cfg.lock()
         {
@@ -10650,6 +10760,8 @@ mod tray_flyout_slider_tests {
                 stage: String::new(),
                 started_at: Instant::now(),
                 ready_runtime: None,
+                ready_controls: None,
+                ready_mic_config: None,
                 attach_complete: false,
                 apply_master_pending: false,
             })),
@@ -10703,6 +10815,8 @@ mod tray_flyout_slider_tests {
                 stage: String::new(),
                 started_at: Instant::now(),
                 ready_runtime: None,
+                ready_controls: None,
+                ready_mic_config: None,
                 attach_complete: true,
                 apply_master_pending: false,
             })),
@@ -10788,6 +10902,8 @@ mod tray_flyout_slider_tests {
                 stage: String::new(),
                 started_at: Instant::now(),
                 ready_runtime: None,
+                ready_controls: None,
+                ready_mic_config: None,
                 attach_complete: false,
                 apply_master_pending: false,
             })),
@@ -10861,6 +10977,8 @@ mod tray_flyout_slider_tests {
             stage: "Attaching...".to_string(),
             started_at: Instant::now(),
             ready_runtime: None,
+            ready_controls: None,
+            ready_mic_config: None,
             attach_complete: false,
             apply_master_pending: false,
         };
@@ -10893,6 +11011,110 @@ mod tray_flyout_slider_tests {
         assert!((snap_after.master_gain - 0.45).abs() < 1e-5);
         assert!(snap_after.master_muted);
         assert!(!take_pending_master_after_attach(&mut startup));
+    }
+
+    #[test]
+    fn tray_only_pre_adoption_edits_reach_bridge_controls_and_mic_dsp() {
+        let channels = Channel::defaults();
+        let states: Vec<ChannelState> = channels.iter().map(|c| ChannelState::new(c.id)).collect();
+        let shared = Rc::new(RefCell::new(SharedAudio {
+            runtime: None,
+            live_controls: None,
+            live_mic_config: None,
+            startup: std::sync::Arc::new(std::sync::Mutex::new(StartupProgress {
+                in_progress: true,
+                stage: "Starting...".to_string(),
+                started_at: Instant::now(),
+                ready_runtime: None,
+                ready_controls: None,
+                ready_mic_config: None,
+                attach_complete: false,
+                apply_master_pending: false,
+            })),
+            channels,
+            states,
+            config: WinUiConfig::default(),
+            state_rev: 0,
+            pending_audio_sync: Vec::new(),
+        }));
+
+        // Edits made before `ready_runtime` exists are persisted and queued.
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Game, 35.0);
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Mic, 140.0);
+        let _ = toggle_shared_channel_mute(&shared, ChannelId::Mic);
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Master, 45.0);
+        let _ = toggle_shared_channel_mute(&shared, ChannelId::Master);
+
+        // Background runtime lands with startup silence while device attach is still running.
+        let controls = rustmix_virtual::BridgeControls::with_initial(BridgeControlsState {
+            master_gain: 0.0,
+            master_muted: true,
+            ..BridgeControlsState::default()
+        });
+        let mic_cfg =
+            std::sync::Arc::new(std::sync::Mutex::new(rustmix_dsp::MicDspConfig::default()));
+        {
+            let startup = std::sync::Arc::clone(&shared.borrow().startup);
+            let mut st = startup.lock().unwrap();
+            st.ready_controls = Some(controls.clone());
+            st.ready_mic_config = Some(std::sync::Arc::clone(&mic_cfg));
+        }
+
+        // Headless arrival replays non-Master channels while keeping Master startup-silent.
+        let (wake, applied_master) = handle_headless_attach_complete(&shared);
+        assert!(!wake);
+        assert_eq!(applied_master, None);
+        let snap = controls.snapshot();
+        assert!((snap.channel_gains[0] - 0.35).abs() < 1e-5); // Game
+        assert!((snap.channel_gains[4] - 1.40).abs() < 1e-5); // Mic
+        assert!(snap.channel_mutes[4]); // Mic muted on bridge
+        assert!(mic_cfg.lock().unwrap().muted); // Mic muted on DSP
+        assert!((snap.master_gain - 0.0).abs() < 1e-5); // Startup silence preserved
+        assert!(snap.master_muted);
+
+        // Pre-attach live tray edits reach the bridge immediately via `ready_controls`.
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Game, 62.0);
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Chat, 125.0);
+        let snap_live = controls.snapshot();
+        assert!((snap_live.channel_gains[0] - 0.62).abs() < 1e-5);
+        assert!((snap_live.channel_gains[1] - 1.25).abs() < 1e-5);
+
+        // Attach completes: headless replay releases Master to current canonical state.
+        {
+            let startup = std::sync::Arc::clone(&shared.borrow().startup);
+            let mut st = startup.lock().unwrap();
+            mark_attach_finished(&mut st, "Virtual devices: 5/5 attached".to_string());
+        }
+        let (wake2, applied_master2) = handle_headless_attach_complete(&shared);
+        assert!(!wake2);
+        assert!(applied_master2.is_some());
+        let snap_after = controls.snapshot();
+        assert!((snap_after.master_gain - 0.45).abs() < 1e-5);
+        assert!(snap_after.master_muted);
+        assert!((snap_after.channel_gains[0] - 0.62).abs() < 1e-5);
+        assert!((snap_after.channel_gains[1] - 1.25).abs() < 1e-5);
+        assert!((snap_after.channel_gains[4] - 1.40).abs() < 1e-5);
+        assert!(snap_after.channel_mutes[4]);
+        assert!(mic_cfg.lock().unwrap().muted);
+
+        // Post-attach live tray edits also reach the bridge immediately.
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Aux, 80.0);
+        let _ = toggle_shared_channel_mute(&shared, ChannelId::Master);
+        let snap_post = controls.snapshot();
+        assert!((snap_post.channel_gains[3] - 0.80).abs() < 1e-5);
+        assert!(!snap_post.master_muted);
+
+        // Pending WASAPI sync remains queued for when the main window eventually opens.
+        let pending = shared.borrow().pending_audio_sync.clone();
+        for ch in [
+            ChannelId::Game,
+            ChannelId::Chat,
+            ChannelId::Aux,
+            ChannelId::Mic,
+            ChannelId::Master,
+        ] {
+            assert!(pending.contains(&ch));
+        }
     }
 }
 
@@ -11534,6 +11756,8 @@ impl Application for RustMixApp {
             stage: "Starting audio engine...".to_string(),
             started_at: t0,
             ready_runtime: None,
+            ready_controls: None,
+            ready_mic_config: None,
             attach_complete: false,
             apply_master_pending: false,
         }));
@@ -11845,9 +12069,13 @@ impl Application for RustMixApp {
                     log_line(&format!(
                         "[startup] background_audio_ready={total_ms} ms ({virtual_status})"
                     ));
-                    let notify_attach = if let Ok(mut st) = startup_bg.lock() {
+                    if let Ok(mut st) = startup_bg.lock() {
                         st.stage = virtual_status.clone();
                         st.in_progress = false;
+                        st.ready_controls = virtual_host.as_ref().map(VirtualAudioHost::controls);
+                        st.ready_mic_config = dsp
+                            .as_ref()
+                            .map(|d| std::sync::Arc::clone(&d.mic_config));
                         st.ready_runtime = Some(AudioRuntime {
                             audio,
                             virtual_host,
@@ -11855,13 +12083,10 @@ impl Application for RustMixApp {
                             virtual_status,
                             status: status_text,
                         });
-                        st.attach_complete && st.apply_master_pending
-                    } else {
-                        false
-                    };
-                    if notify_attach {
-                        ATTACH_COMPLETE_PENDING.store(true, Ordering::Release);
                     }
+                    // Signal the UI thread so tray-only mode immediately replays any
+                    // pre-ready edits (leaving Master silent until `attach_complete`).
+                    ATTACH_COMPLETE_PENDING.store(true, Ordering::Release);
                 });
         }
 
@@ -11935,42 +12160,7 @@ impl Application for RustMixApp {
                 self.rev = self.rev.wrapping_add(1);
             }
             AppMsg::AttachComplete => {
-                let mut wake_window = false;
-                let mut applied_headless: Option<(f32, bool)> = None;
-                {
-                    let shared = self.shared.borrow();
-                    let (m_vol, m_muted) =
-                        canonical_master_controls(&shared.config, &shared.states);
-                    if shared.live_controls.is_none() {
-                        // In tray-only mode (no open main window), release startup
-                        // silence using current canonical Master state rather than
-                        // a stale startup snapshot.
-                        let ctrl = shared
-                            .runtime
-                            .as_ref()
-                            .and_then(|rt| rt.virtual_host.as_ref().map(VirtualAudioHost::controls))
-                            .or_else(|| {
-                                shared.startup.lock().ok().and_then(|st| {
-                                    st.ready_runtime.as_ref().and_then(|rt| {
-                                        rt.virtual_host.as_ref().map(VirtualAudioHost::controls)
-                                    })
-                                })
-                            });
-                        if let Some(ctrl) = ctrl
-                            && let Ok(mut st) = shared.startup.lock()
-                            && take_pending_master_after_attach(&mut st)
-                        {
-                            ctrl.set_master_gain(m_vol);
-                            ctrl.set_master_mute(m_muted);
-                            applied_headless = Some((m_vol, m_muted));
-                        }
-                    } else if let Ok(st) = shared.startup.lock()
-                        && st.attach_complete
-                        && st.apply_master_pending
-                    {
-                        wake_window = true;
-                    }
-                }
+                let (wake_window, applied_headless) = handle_headless_attach_complete(&self.shared);
                 if let Some((m_vol, m_muted)) = applied_headless {
                     log_line(&format!(
                         "[startup] unmuted_after_attach_headless master={:.0}% muted={m_muted}",
