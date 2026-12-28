@@ -11,6 +11,9 @@ use crate::biquad::{BiquadCoeffs, BiquadState};
 const MACRO_BASS_FREQ_HZ: f64 = 100.0;
 const MACRO_VOICE_FREQ_HZ: f64 = 1_200.0;
 const MACRO_TREBLE_FREQ_HZ: f64 = 8_000.0;
+const MACRO_BASS_SLOT: usize = usize::MAX - 2;
+const MACRO_VOICE_SLOT: usize = usize::MAX - 1;
+const MACRO_TREBLE_SLOT: usize = usize::MAX;
 
 /// Real-time multi-channel parametric equalizer.
 #[derive(Debug, Clone)]
@@ -19,6 +22,9 @@ pub struct ParametricEqProcessor {
     channels: usize,
     enabled: bool,
     filters: Vec<BiquadCoeffs>,
+    /// Logical band/macro identity for each entry in `filters` so state stays
+    /// mapped to the same channel and band when unity-gain filters are skipped.
+    slot_ids: Vec<usize>,
     /// Flat `[channel * filters.len() + filter_idx]` state buffer.
     states: Vec<BiquadState>,
 }
@@ -33,6 +39,7 @@ impl ParametricEqProcessor {
             channels: channels.max(1),
             enabled: false,
             filters: Vec::new(),
+            slot_ids: Vec::new(),
             states: Vec::new(),
         })
     }
@@ -45,9 +52,18 @@ impl ParametricEqProcessor {
         self.enabled = eq.enabled;
         let sr = f64::from(self.sample_rate);
         let mut coeffs = Vec::with_capacity(eq.bands.len() + 3);
+        let mut new_slot_ids = Vec::with_capacity(eq.bands.len() + 3);
 
-        for band in &eq.bands {
+        for (slot_id, band) in eq.bands.iter().enumerate() {
             if !band.enabled {
+                continue;
+            }
+            // Skip unity-gain shelves/peaking filters: bit-exact bypass at zero CPU cost.
+            if matches!(
+                band.kind,
+                FilterKind::LowShelf | FilterKind::Peaking | FilterKind::HighShelf
+            ) && band.gain_db.abs() < 1e-4
+            {
                 continue;
             }
             coeffs.push(BiquadCoeffs::from_spec(
@@ -57,6 +73,7 @@ impl ParametricEqProcessor {
                 f64::from(band.q),
                 f64::from(band.gain_db),
             ));
+            new_slot_ids.push(slot_id);
         }
 
         // Macro shelves/peaking filters for quick Bass / Voice / Treble tuning.
@@ -68,6 +85,7 @@ impl ParametricEqProcessor {
                 0.707,
                 f64::from(eq.macros.bass_db),
             ));
+            new_slot_ids.push(MACRO_BASS_SLOT);
         }
         if eq.macros.voice_db.abs() > 1e-4 {
             coeffs.push(BiquadCoeffs::from_spec(
@@ -77,6 +95,7 @@ impl ParametricEqProcessor {
                 0.8,
                 f64::from(eq.macros.voice_db),
             ));
+            new_slot_ids.push(MACRO_VOICE_SLOT);
         }
         if eq.macros.treble_db.abs() > 1e-4 {
             coeffs.push(BiquadCoeffs::from_spec(
@@ -86,11 +105,22 @@ impl ParametricEqProcessor {
                 0.707,
                 f64::from(eq.macros.treble_db),
             ));
+            new_slot_ids.push(MACRO_TREBLE_SLOT);
         }
 
-        let needed_states = coeffs.len() * self.channels;
-        if self.states.len() != needed_states {
-            self.states.resize(needed_states, BiquadState::default());
+        let old_len = self.slot_ids.len();
+        let new_len = new_slot_ids.len();
+        if new_slot_ids != self.slot_ids {
+            let mut new_states = vec![BiquadState::default(); new_len * self.channels];
+            for (new_idx, &slot_id) in new_slot_ids.iter().enumerate() {
+                if let Some(old_idx) = self.slot_ids.iter().position(|&id| id == slot_id) {
+                    for ch in 0..self.channels {
+                        new_states[ch * new_len + new_idx] = self.states[ch * old_len + old_idx];
+                    }
+                }
+            }
+            self.states = new_states;
+            self.slot_ids = new_slot_ids;
         }
         self.filters = coeffs;
     }
@@ -108,12 +138,39 @@ impl ParametricEqProcessor {
         }
         let num_filters = self.filters.len();
         let channels = self.channels;
+        // Fast path for the common stereo case (simple index loop avoids
+        // debug-mode iterator overhead while LLVM eliminates bounds checks in release).
+        if channels == 2 {
+            let filters = &self.filters[..num_filters];
+            let (st_l, st_r) = self.states[..num_filters * 2].split_at_mut(num_filters);
+            let mut idx = 0;
+            let end = samples.len() & !1;
+            while idx < end {
+                let mut left = samples[idx];
+                let mut right = samples[idx + 1];
+                let mut fi = 0;
+                while fi < num_filters {
+                    let coeffs = &filters[fi];
+                    left = st_l[fi].process_sample(coeffs, left);
+                    right = st_r[fi].process_sample(coeffs, right);
+                    fi += 1;
+                }
+                samples[idx] = left;
+                samples[idx + 1] = right;
+                idx += 2;
+            }
+            return;
+        }
         for frame in samples.chunks_exact_mut(channels) {
             for (ch, sample) in frame.iter_mut().enumerate() {
                 let mut x = *sample;
                 let base = ch * num_filters;
-                for (i, coeffs) in self.filters.iter().enumerate() {
-                    x = self.states[base + i].process_sample(coeffs, x);
+                for (coeffs, state) in self
+                    .filters
+                    .iter()
+                    .zip(self.states[base..base + num_filters].iter_mut())
+                {
+                    x = state.process_sample(coeffs, x);
                 }
                 *sample = x;
             }
@@ -213,5 +270,34 @@ mod tests {
     #[test]
     fn rejects_zero_sample_rate() {
         assert!(ParametricEqProcessor::new(0, 2).is_err());
+    }
+
+    #[test]
+    fn disabling_active_band_preserves_channel_and_band_state_identity() {
+        let mut proc = ParametricEqProcessor::new(48_000, 2).expect("valid sr");
+        let mut eq = ParametricEq::flat();
+        eq.enabled = true;
+        eq.set_band_gain_db(0, 12.0);
+        eq.set_band_gain_db(3, 12.0);
+        proc.update_params(&eq);
+
+        // Drive left channel only so right channel filter state stays strictly zero.
+        let mut left_only = [1.0_f32, 0.0, 0.5, 0.0, -0.5, 0.0, 0.25, 0.0];
+        proc.process_interleaved(&mut left_only);
+
+        // Bypass band 0: band 3's left state must stay on the left channel, never bleed right.
+        eq.set_band_gain_db(0, 0.0);
+        proc.update_params(&eq);
+
+        let mut silence = [0.0_f32; 8];
+        proc.process_interleaved(&mut silence);
+        let frames = silence.as_chunks::<2>().0;
+        for frame in frames {
+            assert_eq!(frame[1], 0.0, "right channel inherited left-channel state");
+        }
+        assert!(
+            frames.iter().any(|f| f[0].abs() > 1e-5),
+            "left channel band 3 state should be preserved"
+        );
     }
 }

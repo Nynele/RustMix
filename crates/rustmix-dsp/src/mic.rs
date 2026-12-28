@@ -307,10 +307,81 @@ impl NoiseSuppressor for AdaptiveNoiseSuppressor {
     }
 }
 
+/// Precomputed per-config DSP coefficients so `process_buffer` performs zero
+/// `exp()` or `powf()` calls inside the per-sample inner loop.
+#[derive(Debug, Clone, Copy)]
+struct MicDspCoeffs {
+    input_gain: f32,
+    ceiling: f32,
+    bg_env_c: f32,
+    floor_down_c: f32,
+    floor_up_c: f32,
+    floor_min: f32,
+    floor_max: f32,
+    bg_att_c: f32,
+    bg_rel_c: f32,
+    bg_open_low: f32,
+    bg_min_gain: f32,
+    impact_fast_c: f32,
+    impact_slow_c: f32,
+    impact_att_c: f32,
+    impact_rel_c: f32,
+    impact_crest_threshold: f32,
+    gate_env_att_c: f32,
+    gate_env_rel_c: f32,
+    gate_att_c: f32,
+    gate_rel_c: f32,
+    gate_floor_gain: f32,
+    gate_hold_samples: u32,
+    comp_att_c: f32,
+    comp_rel_c: f32,
+    comp_makeup_db: f32,
+}
+
+impl MicDspCoeffs {
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn from_config(sample_rate: u32, cfg: &MicDspConfig) -> Self {
+        let sr = sample_rate as f32;
+        let bg_amt = cfg.background_reduction.amount;
+        Self {
+            input_gain: db_to_linear(cfg.input_gain_db),
+            ceiling: db_to_linear(SAFETY_CEILING_DB),
+            bg_env_c: time_coeff(12.0, sr),
+            floor_down_c: time_coeff(40.0, sr),
+            floor_up_c: time_coeff(900.0, sr),
+            floor_min: db_to_linear(-80.0),
+            floor_max: db_to_linear(-20.0),
+            bg_att_c: time_coeff(6.0, sr),
+            bg_rel_c: time_coeff(45.0, sr),
+            bg_open_low: bg_amt.mul_add(1.3, 1.15),
+            bg_min_gain: 0.94_f32.mul_add(-bg_amt, 1.0),
+            impact_fast_c: time_coeff(0.8, sr),
+            impact_slow_c: time_coeff(35.0, sr),
+            impact_att_c: time_coeff(0.5, sr),
+            impact_rel_c: time_coeff(30.0, sr),
+            impact_crest_threshold: 2.5_f32.mul_add(-cfg.impact_reduction.sensitivity, 4.5),
+            gate_env_att_c: time_coeff(1.0, sr),
+            gate_env_rel_c: time_coeff(45.0, sr),
+            gate_att_c: time_coeff(cfg.noise_gate.attack_ms, sr),
+            gate_rel_c: time_coeff(cfg.noise_gate.release_ms, sr),
+            gate_floor_gain: db_to_linear(cfg.noise_gate.range_db),
+            gate_hold_samples: (cfg.noise_gate.hold_ms * sr / 1000.0) as u32,
+            comp_att_c: time_coeff(cfg.compressor.attack_ms, sr),
+            comp_rel_c: time_coeff(cfg.compressor.release_ms, sr),
+            comp_makeup_db: cfg.compressor.makeup_gain_db,
+        }
+    }
+}
+
 /// Stateful mono microphone DSP processing chain.
 pub struct MicDspChain {
     sample_rate: u32,
     config: MicDspConfig,
+    coeffs: MicDspCoeffs,
     noise_suppressor: Box<dyn NoiseSuppressor>,
     bg_env: f32,
     noise_floor: f32,
@@ -347,9 +418,12 @@ impl MicDspChain {
             return Err(DspError::InvalidSampleRate(sample_rate));
         }
 
+        let sanitized = config.sanitized();
+        let coeffs = MicDspCoeffs::from_config(sample_rate, &sanitized);
         Ok(Self {
             sample_rate,
-            config: config.sanitized(),
+            config: sanitized,
+            coeffs,
             noise_suppressor,
             bg_env: 0.0,
             noise_floor: db_to_linear(-60.0),
@@ -377,6 +451,7 @@ impl MicDspChain {
 
     pub fn set_config(&mut self, config: &MicDspConfig) {
         self.config = config.sanitized();
+        self.coeffs = MicDspCoeffs::from_config(self.sample_rate, &self.config);
     }
 
     pub const fn meters(&self) -> MicMeters {
@@ -401,7 +476,8 @@ impl MicDspChain {
         self.meters = MicMeters::default();
     }
 
-    fn apply_background_reduction(&mut self, x: f32, sr: f32) -> f32 {
+    #[inline]
+    fn apply_background_reduction(&mut self, x: f32) -> f32 {
         if !self.config.background_reduction.enabled
             || self.config.background_reduction.amount <= 0.0
         {
@@ -409,31 +485,28 @@ impl MicDspChain {
         }
         let floor = self.noise_floor.max(1e-5);
         let ratio = self.bg_env / floor;
-        let amt = self.config.background_reduction.amount;
-        let open_low = amt.mul_add(1.3, 1.15);
-        let open_factor = ((ratio - open_low) / 2.6).clamp(0.0, 1.0);
-        let min_gain = 0.94_f32.mul_add(-amt, 1.0);
+        let open_factor = ((ratio - self.coeffs.bg_open_low) / 2.6).clamp(0.0, 1.0);
+        let min_gain = self.coeffs.bg_min_gain;
         let target = (1.0 - min_gain).mul_add(open_factor, min_gain);
         let c = if target > self.bg_gain {
-            time_coeff(6.0, sr)
+            self.coeffs.bg_att_c
         } else {
-            time_coeff(45.0, sr)
+            self.coeffs.bg_rel_c
         };
         self.bg_gain = smooth(self.bg_gain, target, c);
         x * self.bg_gain
     }
 
-    fn apply_impact_reduction(&mut self, x: f32, sr: f32) -> f32 {
+    #[inline]
+    fn apply_impact_reduction(&mut self, x: f32) -> f32 {
         if !self.config.impact_reduction.enabled || self.config.impact_reduction.amount <= 0.0 {
             return x;
         }
-        let fast_c = time_coeff(0.8, sr);
-        let slow_c = time_coeff(35.0, sr);
         let abs_post_bg = x.abs();
-        self.impact_fast_env = smooth(self.impact_fast_env, abs_post_bg, fast_c);
-        self.impact_slow_env = smooth(self.impact_slow_env, abs_post_bg, slow_c);
+        self.impact_fast_env = smooth(self.impact_fast_env, abs_post_bg, self.coeffs.impact_fast_c);
+        self.impact_slow_env = smooth(self.impact_slow_env, abs_post_bg, self.coeffs.impact_slow_c);
 
-        let crest_threshold = 2.5_f32.mul_add(-self.config.impact_reduction.sensitivity, 4.5);
+        let crest_threshold = self.coeffs.impact_crest_threshold;
         let crest = self.impact_fast_env / self.impact_slow_env.max(1e-4);
         let target = if crest > crest_threshold && self.impact_fast_env > 0.05 {
             let excess = ((crest - crest_threshold) / crest_threshold).clamp(0.0, 1.0);
@@ -442,21 +515,16 @@ impl MicDspChain {
             1.0
         };
         let c = if target < self.impact_gain {
-            time_coeff(0.5, sr)
+            self.coeffs.impact_att_c
         } else {
-            time_coeff(30.0, sr)
+            self.coeffs.impact_rel_c
         };
         self.impact_gain = smooth(self.impact_gain, target, c);
         x * self.impact_gain
     }
 
-    fn apply_noise_gate(
-        &mut self,
-        x: f32,
-        detect_abs: f32,
-        sr: f32,
-        effective_threshold_db: f32,
-    ) -> f32 {
+    #[inline]
+    fn apply_noise_gate(&mut self, x: f32, detect_abs: f32, effective_threshold_db: f32) -> f32 {
         if !self.config.noise_gate.enabled {
             self.gate_open = true;
             self.gate_gain = 1.0;
@@ -465,9 +533,9 @@ impl MicDspChain {
         // Peak-responsive envelope driven by pre-suppression input so speech
         // always opens the gate reliably even when NC is at 100%.
         let gate_env_c = if detect_abs > self.gate_env {
-            time_coeff(1.0, sr)
+            self.coeffs.gate_env_att_c
         } else {
-            time_coeff(45.0, sr)
+            self.coeffs.gate_env_rel_c
         };
         self.gate_env = smooth(self.gate_env, detect_abs, gate_env_c);
         let level_db = linear_to_db(self.gate_env);
@@ -475,9 +543,7 @@ impl MicDspChain {
 
         if level_db >= effective_threshold_db {
             self.gate_open = true;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let hold_samples = (self.config.noise_gate.hold_ms * sr / 1000.0) as u32;
-            self.gate_hold_remaining = hold_samples;
+            self.gate_hold_remaining = self.coeffs.gate_hold_samples;
         } else if self.gate_open && level_db < close_db {
             if self.gate_hold_remaining > 0 {
                 self.gate_hold_remaining -= 1;
@@ -486,27 +552,31 @@ impl MicDspChain {
             }
         }
 
-        let floor_gain = db_to_linear(self.config.noise_gate.range_db);
-        let target_gain = if self.gate_open { 1.0 } else { floor_gain };
-        let c = if target_gain > self.gate_gain {
-            time_coeff(self.config.noise_gate.attack_ms, sr)
+        let target_gain = if self.gate_open {
+            1.0
         } else {
-            time_coeff(self.config.noise_gate.release_ms, sr)
+            self.coeffs.gate_floor_gain
+        };
+        let c = if target_gain > self.gate_gain {
+            self.coeffs.gate_att_c
+        } else {
+            self.coeffs.gate_rel_c
         };
         self.gate_gain = smooth(self.gate_gain, target_gain, c);
         x * self.gate_gain
     }
 
-    fn apply_compressor(&mut self, x: f32, sr: f32) -> (f32, f32) {
+    #[inline]
+    fn apply_compressor(&mut self, x: f32) -> (f32, f32) {
         if !self.config.compressor.enabled {
             self.comp_gain_db = 0.0;
             return (x, 0.0);
         }
         let env_abs = x.abs();
         let c = if env_abs > self.comp_env {
-            time_coeff(self.config.compressor.attack_ms, sr)
+            self.coeffs.comp_att_c
         } else {
-            time_coeff(self.config.compressor.release_ms, sr)
+            self.coeffs.comp_rel_c
         };
         self.comp_env = smooth(self.comp_env, env_abs, c);
 
@@ -518,7 +588,7 @@ impl MicDspChain {
             self.config.compressor.knee_db,
         );
         self.comp_gain_db = target_gr_db;
-        let total_gain = db_to_linear(target_gr_db + self.config.compressor.makeup_gain_db);
+        let total_gain = db_to_linear(target_gr_db + self.coeffs.comp_makeup_db);
         (x * total_gain, target_gr_db)
     }
 
@@ -529,9 +599,16 @@ impl MicDspChain {
             return;
         }
 
-        let sr = self.sample_rate as f32;
-        let input_gain = db_to_linear(self.config.input_gain_db);
-        let ceiling = db_to_linear(SAFETY_CEILING_DB);
+        let input_gain = self.coeffs.input_gain;
+        let ceiling = self.coeffs.ceiling;
+        let bg_env_c = self.coeffs.bg_env_c;
+        let floor_down_c = self.coeffs.floor_down_c;
+        let floor_up_c = self.coeffs.floor_up_c;
+        let floor_min = self.coeffs.floor_min;
+        let floor_max = self.coeffs.floor_max;
+        let nc_on = self.config.noise_cancellation.enabled
+            && self.config.noise_cancellation.intensity > 0.0;
+        let nc_intensity = self.config.noise_cancellation.intensity;
 
         let mut in_peak = 0.0_f32;
         let mut in_sq_sum = 0.0_f32;
@@ -546,47 +623,47 @@ impl MicDspChain {
             self.config.noise_gate.threshold_db
         };
 
-        for sample in samples.iter_mut() {
-            let raw = *sample;
-            in_peak = in_peak.max(raw.abs());
-            in_sq_sum = raw.mul_add(raw, in_sq_sum);
-
-            if self.config.muted {
+        if self.config.muted {
+            for sample in samples.iter_mut() {
+                let raw = *sample;
+                in_peak = in_peak.max(raw.abs());
+                in_sq_sum = raw.mul_add(raw, in_sq_sum);
                 *sample = 0.0;
-                continue;
             }
+        } else {
+            for sample in samples.iter_mut() {
+                let raw = *sample;
+                in_peak = in_peak.max(raw.abs());
+                in_sq_sum = raw.mul_add(raw, in_sq_sum);
 
-            let mut x = raw * input_gain;
-            let pre_suppression_abs = x.abs();
-            self.bg_env = smooth(self.bg_env, pre_suppression_abs, time_coeff(12.0, sr));
-            let floor_c = if self.bg_env < self.noise_floor {
-                time_coeff(40.0, sr)
-            } else {
-                time_coeff(900.0, sr)
-            };
-            self.noise_floor = smooth(self.noise_floor, self.bg_env, floor_c)
-                .clamp(db_to_linear(-80.0), db_to_linear(-20.0));
+                let mut x = raw * input_gain;
+                let pre_suppression_abs = x.abs();
+                self.bg_env = smooth(self.bg_env, pre_suppression_abs, bg_env_c);
+                let floor_c = if self.bg_env < self.noise_floor {
+                    floor_down_c
+                } else {
+                    floor_up_c
+                };
+                self.noise_floor =
+                    smooth(self.noise_floor, self.bg_env, floor_c).clamp(floor_min, floor_max);
 
-            if self.config.noise_cancellation.enabled
-                && self.config.noise_cancellation.intensity > 0.0
-            {
-                x = self.noise_suppressor.process_sample(
-                    x,
-                    self.config.noise_cancellation.intensity,
-                    self.noise_floor,
-                );
+                if nc_on {
+                    x = self
+                        .noise_suppressor
+                        .process_sample(x, nc_intensity, self.noise_floor);
+                }
+
+                x = self.apply_background_reduction(x);
+                x = self.apply_impact_reduction(x);
+                x = self.apply_noise_gate(x, pre_suppression_abs, effective_threshold_db);
+                let (compressed, gr_db) = self.apply_compressor(x);
+                worst_gr_db = worst_gr_db.min(gr_db);
+                x = compressed.clamp(-ceiling, ceiling);
+
+                out_peak = out_peak.max(x.abs());
+                out_sq_sum = x.mul_add(x, out_sq_sum);
+                *sample = x;
             }
-
-            x = self.apply_background_reduction(x, sr);
-            x = self.apply_impact_reduction(x, sr);
-            x = self.apply_noise_gate(x, pre_suppression_abs, sr, effective_threshold_db);
-            let (compressed, gr_db) = self.apply_compressor(x, sr);
-            worst_gr_db = worst_gr_db.min(gr_db);
-            x = compressed.clamp(-ceiling, ceiling);
-
-            out_peak = out_peak.max(x.abs());
-            out_sq_sum = x.mul_add(x, out_sq_sum);
-            *sample = x;
         }
 
         let len = samples.len() as f32;
