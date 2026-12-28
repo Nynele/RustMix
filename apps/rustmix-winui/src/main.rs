@@ -509,6 +509,67 @@ fn slider_key_step(
     Some(next.clamp(min, max))
 }
 
+fn slider_pointer_pressed(
+    slot: &mut Option<SliderDragState>,
+    slider_id: u64,
+    pointer_id: u32,
+    enabled: bool,
+    is_right_button_pressed: bool,
+    is_middle_button_pressed: bool,
+) -> bool {
+    if !enabled || is_right_button_pressed || is_middle_button_pressed {
+        if !enabled && slot.is_some_and(|d| d.slider_id == slider_id) {
+            *slot = None;
+        }
+        return false;
+    }
+    *slot = Some(SliderDragState {
+        slider_id,
+        pointer_id,
+    });
+    true
+}
+
+fn slider_pointer_moved(
+    slot: &mut Option<SliderDragState>,
+    slider_id: u64,
+    pointer_id: u32,
+    enabled: bool,
+    is_left_button_pressed: bool,
+) -> bool {
+    if *slot
+        != Some(SliderDragState {
+            slider_id,
+            pointer_id,
+        })
+    {
+        return false;
+    }
+    if !enabled || !is_left_button_pressed {
+        *slot = None;
+        return false;
+    }
+    true
+}
+
+fn slider_pointer_released(
+    slot: &mut Option<SliderDragState>,
+    slider_id: u64,
+    pointer_id: u32,
+    enabled: bool,
+) -> bool {
+    if *slot
+        == Some(SliderDragState {
+            slider_id,
+            pointer_id,
+        })
+    {
+        *slot = None;
+        return enabled;
+    }
+    false
+}
+
 #[cfg(test)]
 mod slider_tests {
     use super::*;
@@ -581,6 +642,53 @@ mod slider_tests {
             slider_key_step(VirtualKey::TAB, none, 50.0, 0.0, 100.0),
             None
         );
+    }
+
+    #[test]
+    fn slider_pointer_transitions_skip_idle_hover_and_commit_release() {
+        let id = slider_drag_id("Distance: 20", 0.0, 100.0, 340.0);
+        let other_id = slider_drag_id("Gain: 3.0 dB", 0.0, 12.0, 420.0);
+        let mut slot = None;
+
+        // Idle hover over the track does not trigger an update.
+        assert!(!slider_pointer_moved(&mut slot, id, 1, true, false));
+        assert!(!slider_pointer_moved(&mut slot, id, 1, true, true));
+        assert_eq!(slot, None);
+
+        // Right/middle presses do not start a drag.
+        assert!(!slider_pointer_pressed(&mut slot, id, 1, true, true, false));
+        assert!(!slider_pointer_pressed(&mut slot, id, 1, true, false, true));
+        assert_eq!(slot, None);
+
+        // Valid press starts drag; matching move updates; other slider/pointer ignored.
+        assert!(slider_pointer_pressed(&mut slot, id, 7, true, false, false));
+        assert_eq!(
+            slot,
+            Some(SliderDragState {
+                slider_id: id,
+                pointer_id: 7,
+            })
+        );
+        assert!(!slider_pointer_moved(&mut slot, other_id, 7, true, true));
+        assert!(!slider_pointer_moved(&mut slot, id, 8, true, true));
+        assert!(slider_pointer_moved(&mut slot, id, 7, true, true));
+
+        // Release clears state and commits the final value; duplicate release is ignored.
+        assert!(slider_pointer_released(&mut slot, id, 7, true));
+        assert_eq!(slot, None);
+        assert!(!slider_pointer_released(&mut slot, id, 7, true));
+
+        // Move after button was released clears stale state without emitting an update.
+        assert!(slider_pointer_pressed(&mut slot, id, 7, true, false, false));
+        assert!(!slider_pointer_moved(&mut slot, id, 7, true, false));
+        assert_eq!(slot, None);
+
+        // Disabled slider clears any stale active drag for that slider.
+        assert!(slider_pointer_pressed(&mut slot, id, 7, true, false, false));
+        assert!(!slider_pointer_pressed(
+            &mut slot, id, 7, false, false, false
+        ));
+        assert_eq!(slot, None);
     }
 }
 
@@ -3634,7 +3742,11 @@ impl RustMixWinUi {
         let drag_up = Rc::clone(&self.slider_drag);
         let drag_lost = Rc::clone(&self.slider_drag);
         let drag_cancel = Rc::clone(&self.slider_drag);
-        let key_cb = ctx.callback(move |v: f64| on_change(v));
+        let value_cb = ctx.callback(move |v: f64| on_change(v));
+        let press_cb = value_cb.clone();
+        let move_cb = value_cb.clone();
+        let release_cb = value_cb.clone();
+        let key_cb = value_cb;
 
         let bar = Border::new()
             .width(track_w)
@@ -3650,51 +3762,51 @@ impl RustMixWinUi {
             .is_tab_stop(enabled)
             .allow_focus_on_interaction(enabled)
             .focus_on_pointer_release(enabled)
-            .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
-                if !enabled || ev.is_right_button_pressed || ev.is_middle_button_pressed {
-                    if !enabled {
-                        let mut slot = drag_down.borrow_mut();
-                        if slot.is_some_and(|d| d.slider_id == slider_id) {
-                            *slot = None;
-                        }
-                    }
-                    return Msg::Noop;
-                }
-                *drag_down.borrow_mut() = Some(SliderDragState {
-                    slider_id,
-                    pointer_id: ev.pointer_id,
-                });
-                on_change(slider_x_to_value(ev.x, track_w, min, max))
-            }))
-            .on_pointer_moved(ctx.callback(move |ev: PointerEventInfo| {
-                let is_active = *drag_move.borrow()
-                    == Some(SliderDragState {
+            // Use routed callbacks so idle pointer hover never queues `Msg::Noop`
+            // (which triggers a full view rebuild) and so release runs synchronously
+            // before any queued `PointerCaptureLost` raised by `ReleasePointerCapture`.
+            .on_pointer_pressed(RoutedCallback::new(move |ev: PointerEventInfo| {
+                let accepted = {
+                    let mut slot = drag_down.borrow_mut();
+                    slider_pointer_pressed(
+                        &mut slot,
                         slider_id,
-                        pointer_id: ev.pointer_id,
-                    });
-                if !is_active {
-                    return Msg::Noop;
+                        ev.pointer_id,
+                        enabled,
+                        ev.is_right_button_pressed,
+                        ev.is_middle_button_pressed,
+                    )
+                };
+                if accepted {
+                    press_cb.call(slider_x_to_value(ev.x, track_w, min, max));
                 }
-                if !enabled || !ev.is_left_button_pressed {
-                    *drag_move.borrow_mut() = None;
-                    return Msg::Noop;
-                }
-                on_change(slider_x_to_value(ev.x, track_w, min, max))
+                accepted
             }))
-            .on_pointer_released(ctx.callback(move |ev: PointerEventInfo| {
-                let mut slot = drag_up.borrow_mut();
-                if *slot
-                    == Some(SliderDragState {
+            .on_pointer_moved(RoutedCallback::new(move |ev: PointerEventInfo| {
+                let accepted = {
+                    let mut slot = drag_move.borrow_mut();
+                    slider_pointer_moved(
+                        &mut slot,
                         slider_id,
-                        pointer_id: ev.pointer_id,
-                    })
-                {
-                    *slot = None;
-                    if enabled {
-                        return on_change(slider_x_to_value(ev.x, track_w, min, max));
-                    }
+                        ev.pointer_id,
+                        enabled,
+                        ev.is_left_button_pressed,
+                    )
+                };
+                if accepted {
+                    move_cb.call(slider_x_to_value(ev.x, track_w, min, max));
                 }
-                Msg::Noop
+                accepted
+            }))
+            .on_pointer_released(RoutedCallback::new(move |ev: PointerEventInfo| {
+                let accepted = {
+                    let mut slot = drag_up.borrow_mut();
+                    slider_pointer_released(&mut slot, slider_id, ev.pointer_id, enabled)
+                };
+                if accepted {
+                    release_cb.call(slider_x_to_value(ev.x, track_w, min, max));
+                }
+                accepted
             }))
             .on_pointer_capture_lost(ctx.callback(move |()| {
                 let mut slot = drag_lost.borrow_mut();
@@ -6981,6 +7093,7 @@ impl Component for RustMixWinUi {
             Msg::OpenChannel(id) => {
                 if id != ChannelId::Master {
                     self.page = Page::Channel(id);
+                    *self.slider_drag.borrow_mut() = None;
                 }
             }
             Msg::StartDrag {
@@ -7096,6 +7209,7 @@ impl Component for RustMixWinUi {
                     };
                     if self.page != prev_page {
                         self.page_opacity = 1.0;
+                        *self.slider_drag.borrow_mut() = None;
                     }
                 }
             }
