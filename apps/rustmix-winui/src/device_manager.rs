@@ -301,7 +301,9 @@ impl DeviceManagerState {
         playback: &[(String, bool, String)],
         capture: &[(String, bool, String)],
     ) {
-        for (name, connected, bus_hint) in playback {
+        let dedup_pb = dedup_endpoint_batch(playback);
+        let dedup_cap = dedup_endpoint_batch(capture);
+        for (name, connected, bus_hint) in &dedup_pb {
             merge_history_entry(
                 &mut self.playback_history,
                 name,
@@ -310,7 +312,7 @@ impl DeviceManagerState {
                 bus_hint,
             );
         }
-        for (name, connected, bus_hint) in capture {
+        for (name, connected, bus_hint) in &dedup_cap {
             merge_history_entry(&mut self.capture_history, name, true, *connected, bus_hint);
         }
         let playback_channels = [
@@ -561,6 +563,33 @@ fn merge_history_entry(
     }
 }
 
+fn dedup_endpoint_batch(entries: &[(String, bool, String)]) -> Vec<(String, bool, String)> {
+    let mut out: Vec<(String, bool, String)> = Vec::with_capacity(entries.len());
+    for (name, connected, bus_hint) in entries {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || is_virtual_rustmix_device(trimmed) {
+            continue;
+        }
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(trimmed))
+        {
+            if *connected {
+                if !existing.1 && !bus_hint.trim().is_empty() {
+                    existing.2 = bus_hint.clone();
+                }
+                existing.1 = true;
+            }
+            if existing.2.trim().is_empty() && !bus_hint.trim().is_empty() {
+                existing.2 = bus_hint.clone();
+            }
+        } else {
+            out.push((trimmed.to_owned(), *connected, bus_hint.clone()));
+        }
+    }
+    out
+}
+
 fn append_missing_unique(list: &mut Vec<String>, history: &[DeviceHistoryEntry]) {
     for entry in history {
         if !is_virtual_rustmix_device(&entry.name)
@@ -774,5 +803,46 @@ mod tests {
             names_after_nudge,
             vec!["Display A", "Headphones B", "Display C"]
         );
+    }
+
+    #[test]
+    fn multi_state_duplicates_keep_connected_and_unique() {
+        let mut dm = DeviceManagerState::default();
+        dm.merge_all_endpoints_with_bus(
+            &[
+                (
+                    "Headphones (Nothing Headphone (a))".to_owned(),
+                    true,
+                    "BTHENUM".to_owned(),
+                ),
+                (
+                    "headphones (nothing headphone (a))".to_owned(),
+                    false,
+                    "OLD".to_owned(),
+                ),
+            ],
+            &[
+                ("RustMix Mic 300".to_owned(), false, String::new()),
+                ("RustMix Mic 300".to_owned(), true, "USB".to_owned()),
+            ],
+        );
+        // Physical headphones appear once and remain connected despite trailing NOTPRESENT entry.
+        assert_eq!(dm.playback_history.len(), 1);
+        assert!(dm.playback_history[0].connected);
+        assert_eq!(dm.playback_history[0].connector, DeviceConnector::Bluetooth);
+        // Virtual RustMix Mic 300 is auto-excluded and never duplicated in history.
+        assert_eq!(dm.capture_history, []);
+
+        // When no ACTIVE record exists in the next batch, connected flips to false.
+        dm.merge_all_endpoints_with_bus(
+            &[(
+                "Headphones (Nothing Headphone (a))".to_owned(),
+                false,
+                "BTHENUM".to_owned(),
+            )],
+            &[],
+        );
+        assert_eq!(dm.playback_history.len(), 1);
+        assert!(!dm.playback_history[0].connected);
     }
 }

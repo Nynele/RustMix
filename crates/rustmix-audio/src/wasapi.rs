@@ -699,6 +699,7 @@ fn list_endpoints(
         .map_err(|e| AudioError::Backend(format!("GetCount(devices): {e}")))?;
 
     let mut devices = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    let mut seen_ids = HashSet::new();
     for i in 0..count {
         let Ok(device) = (unsafe { collection.Item(i) }) else {
             continue;
@@ -707,6 +708,9 @@ fn list_endpoints(
             continue;
         };
         let id = pwstr_to_string_and_free(id_raw);
+        if !seen_ids.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
         let name = unsafe { device.OpenPropertyStore(STGM_READ) }
             .ok()
             .and_then(|store| unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }.ok())
@@ -811,7 +815,32 @@ pub fn enumerate_all_endpoints_with_bus(
             .to_owned();
         out.push((name, is_active, bus_hint));
     }
-    Ok(out)
+    Ok(dedup_endpoints_with_bus(out))
+}
+
+fn dedup_endpoints_with_bus(raw: Vec<(String, bool, String)>) -> Vec<(String, bool, String)> {
+    let mut out: Vec<(String, bool, String)> = Vec::with_capacity(raw.len());
+    for (name, is_active, bus_hint) in raw {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(trimmed))
+        {
+            let was_inactive = !existing.1;
+            if is_active {
+                existing.1 = true;
+            }
+            if !bus_hint.is_empty() && ((is_active && was_inactive) || existing.2.is_empty()) {
+                existing.2 = bus_hint;
+            }
+        } else {
+            out.push((trimmed.to_owned(), is_active, bus_hint));
+        }
+    }
+    out
 }
 
 fn device_name_matches(actual: &str, expected: &str) -> bool {
@@ -1012,6 +1041,36 @@ mod tests {
             ..DefaultEndpointStatus::default()
         };
         assert!(!status.all_configured());
+    }
+
+    #[test]
+    fn dedup_endpoints_merges_multi_state_duplicates_preferring_active() {
+        let raw = vec![
+            (
+                "Headphones (Test)".to_owned(),
+                true,
+                "BTHENUM active".to_owned(),
+            ),
+            (
+                "headphones (test)".to_owned(),
+                false,
+                "OLD stale".to_owned(),
+            ),
+            ("Microphone (USB)".to_owned(), false, String::new()),
+            (
+                "Microphone (USB)".to_owned(),
+                true,
+                "USB\\VID_1234".to_owned(),
+            ),
+        ];
+        let deduped = dedup_endpoints_with_bus(raw);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].0, "Headphones (Test)");
+        assert!(deduped[0].1);
+        assert_eq!(deduped[0].2, "BTHENUM active");
+        assert_eq!(deduped[1].0, "Microphone (USB)");
+        assert!(deduped[1].1);
+        assert_eq!(deduped[1].2, "USB\\VID_1234");
     }
 
     #[test]
