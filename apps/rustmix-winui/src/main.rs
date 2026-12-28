@@ -1233,6 +1233,7 @@ struct RustMixWinUi {
     last_hovered_dropdown_item: Option<usize>,
     slider_drag: Rc<RefCell<Option<SliderDragState>>>,
     slider_drag_gen: Rc<Cell<u64>>,
+    synced_state_rev: u64,
     config: WinUiConfig,
     updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
 }
@@ -6898,6 +6899,9 @@ fn encode_rgba_png(width: u32, height: u32, raw_scanlines: &[u8]) -> Vec<u8> {
 }
 impl Drop for RustMixWinUi {
     fn drop(&mut self) {
+        self.dragging_fader = None;
+        self.pull_shared_channel_state();
+        self.apply_pending_master_after_attach();
         self.config.capture_states(&self.states);
         self.config.chat_mix_balance = self.chat_mix.balance();
         self.config.save();
@@ -6905,6 +6909,8 @@ impl Drop for RustMixWinUi {
         let mut shared = self.shared.borrow_mut();
         shared.config = self.config.clone();
         shared.states.clone_from(&self.states);
+        shared.live_controls = None;
+        shared.live_mic_config = None;
         if self.audio.is_some() || self.virtual_host.is_some() {
             shared.runtime = Some(AudioRuntime {
                 audio: self.audio.take(),
@@ -6918,6 +6924,92 @@ impl Drop for RustMixWinUi {
     }
 }
 
+impl RustMixWinUi {
+    /// Pulls canonical channel volumes/mutes from `SharedAudio` into the main window
+    /// without fighting an actively dragged main-window fader or emitting feedback loops.
+    /// Keeps updates pending whenever audio isn't ready yet or a channel matches `dragging_fader`.
+    fn pull_shared_channel_state(&mut self) -> bool {
+        let audio_ready = self.audio.is_some() || self.virtual_host.is_some() || self.dsp.is_some();
+        let Some(ready_ids) = ({
+            let mut shared = self.shared.borrow_mut();
+            pull_shared_state_into(
+                &mut self.config,
+                &mut self.states,
+                &mut shared,
+                &mut self.synced_state_rev,
+                self.dragging_fader,
+                audio_ready,
+            )
+        }) else {
+            return false;
+        };
+        for id in ready_ids {
+            self.apply_channel_audio(id);
+        }
+        true
+    }
+
+    /// Replays every channel's current canonical controls after runtime adoption
+    /// (skipping Master until background attach finishes, and skipping any channel
+    /// whose tray update is still deferred behind an active main-window drag).
+    fn replay_channel_controls_after_adopt(&mut self) {
+        let attach_ready = {
+            let startup = std::sync::Arc::clone(&self.shared.borrow().startup);
+            startup.lock().ok().is_some_and(|st| st.attach_complete)
+        };
+        let deferred_drag = {
+            let shared = self.shared.borrow();
+            self.dragging_fader
+                .filter(|id| shared.pending_audio_sync.contains(id))
+        };
+        let channel_ids: Vec<ChannelId> = self.channels.iter().map(|c| c.id).collect();
+        for id in channel_ids {
+            if deferred_drag == Some(id) {
+                continue;
+            }
+            if id == ChannelId::Master && !attach_ready {
+                continue;
+            }
+            self.apply_channel_audio(id);
+        }
+        if attach_ready && deferred_drag != Some(ChannelId::Master) {
+            let startup = std::sync::Arc::clone(&self.shared.borrow().startup);
+            if let Ok(mut st) = startup.lock() {
+                st.apply_master_pending = false;
+            }
+        }
+    }
+
+    /// Handles the background attach-completion signal by applying the current
+    /// canonical Master gain/mute instead of letting the attach thread restore a
+    /// stale startup snapshot over live user edits.
+    fn apply_pending_master_after_attach(&mut self) {
+        if self.virtual_host.is_none() && self.audio.is_none() {
+            return;
+        }
+        let should_apply = {
+            let shared = self.shared.borrow();
+            let deferred_master = self.dragging_fader == Some(ChannelId::Master)
+                && shared.pending_audio_sync.contains(&ChannelId::Master);
+            if deferred_master {
+                false
+            } else if let Ok(mut st) = shared.startup.lock() {
+                take_pending_master_after_attach(&mut st)
+            } else {
+                false
+            }
+        };
+        if should_apply {
+            let (m_vol, m_muted) = canonical_master_controls(&self.config, &self.states);
+            self.apply_channel_audio(ChannelId::Master);
+            log_line(&format!(
+                "[startup] unmuted_after_attach master={:.0}% muted={m_muted}",
+                m_vol * 100.0
+            ));
+        }
+    }
+}
+
 impl Component for RustMixWinUi {
     type Input = SharedWindowInput;
     type Message = Msg;
@@ -6925,9 +7017,14 @@ impl Component for RustMixWinUi {
     fn create(input: &SharedWindowInput, context: &ComponentContext<Self>) -> Self {
         let t_win = Instant::now();
         log_line("RustMix WinUI 3 main window opening");
-        let (runtime, config, channels, states, cached_pb, cached_cap) = {
+        let (runtime, config, channels, states, cached_pb, cached_cap, synced_state_rev) = {
             let mut shared = input.shared.borrow_mut();
             let rt = shared.runtime.take();
+            if let Some(ref r) = rt {
+                shared.live_controls = r.virtual_host.as_ref().map(VirtualAudioHost::controls);
+                shared.live_mic_config =
+                    r.dsp.as_ref().map(|d| std::sync::Arc::clone(&d.mic_config));
+            }
             let cpb = shared.config.cached_playback_names.clone();
             let ccap = shared.config.cached_capture_names.clone();
             (
@@ -6937,6 +7034,7 @@ impl Component for RustMixWinUi {
                 shared.states.clone(),
                 cpb,
                 ccap,
+                shared.state_rev,
             )
         };
 
@@ -7022,6 +7120,7 @@ impl Component for RustMixWinUi {
             last_hovered_dropdown_item: None,
             slider_drag: Rc::new(RefCell::new(None)),
             slider_drag_gen: Rc::new(Cell::new(0)),
+            synced_state_rev,
             config,
             updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
         };
@@ -7045,10 +7144,19 @@ impl Component for RustMixWinUi {
         app
     }
 
+    fn input_changed(&mut self, _input: &SharedWindowInput, _context: &ComponentContext<Self>) {
+        self.pull_shared_channel_state();
+        self.apply_pending_master_after_attach();
+    }
+
     #[allow(clippy::too_many_lines)]
     fn update(&mut self, msg: Msg, context: &ComponentContext<Self>) {
+        if !matches!(msg, Msg::Noop) {
+            self.pull_shared_channel_state();
+        }
         let mut save_config = false;
         let mut sync_app = false;
+        let mut fader_edited: Option<ChannelId> = None;
         match msg {
             Msg::Noop => {}
             Msg::Tick => {
@@ -7114,6 +7222,7 @@ impl Component for RustMixWinUi {
                             }
                             self.config.channel_volumes.insert(edit_id, vol);
                             self.apply_channel_audio(edit_id);
+                            fader_edited = Some(edit_id);
                             save_config = true;
                             sync_app = true;
                         }
@@ -7131,6 +7240,8 @@ impl Component for RustMixWinUi {
                             let stage = st.stage.clone();
                             let in_prog = st.in_progress;
                             let rt = if self.audio.is_none() {
+                                st.ready_controls = None;
+                                st.ready_mic_config = None;
                                 st.ready_runtime.take()
                             } else {
                                 None
@@ -7150,13 +7261,24 @@ impl Component for RustMixWinUi {
                     self.audio = rt.audio;
                     self.virtual_host = rt.virtual_host;
                     self.dsp = rt.dsp;
+                    {
+                        let mut shared = self.shared.borrow_mut();
+                        shared.live_controls =
+                            self.virtual_host.as_ref().map(VirtualAudioHost::controls);
+                        shared.live_mic_config = self
+                            .dsp
+                            .as_ref()
+                            .map(|d| std::sync::Arc::clone(&d.mic_config));
+                    }
                     if !startup_in_progress && !startup_stage.is_empty() {
                         self.virtual_status = startup_stage;
                     } else if !self.virtual_status.contains("attached") {
                         self.virtual_status = rt.virtual_status;
                     }
                     self.status = rt.status;
+                    self.pull_shared_channel_state();
                     self.sync_all_dsp();
+                    self.replay_channel_controls_after_adopt();
                     self.refresh_audio();
                     self.config
                         .cached_playback_names
@@ -7171,6 +7293,7 @@ impl Component for RustMixWinUi {
                         self.virtual_status
                     ));
                 }
+                self.apply_pending_master_after_attach();
                 // Live hot-plug check: detect disconnected/reconnected headphones & mics every ~3s
                 // and auto-switch ALL channels + physical WASAPI bridge immediately.
                 if self.last_device_auto_check.elapsed() >= Duration::from_millis(3000)
@@ -7275,24 +7398,6 @@ impl Component for RustMixWinUi {
                                 .to_string(),
                         );
                     }
-                }
-                // Apply any quick-volume/mute changes made from the system tray flyout
-                let pending = self
-                    .shared
-                    .borrow_mut()
-                    .pending_flyout_changes
-                    .drain(..)
-                    .collect::<Vec<_>>();
-                for (id, vol, muted) in pending {
-                    if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
-                        if let Some(v) = vol {
-                            state.set_volume(v);
-                        }
-                        if let Some(m) = muted {
-                            state.muted = m;
-                        }
-                    }
-                    self.apply_channel_audio(id);
                 }
                 let now = Instant::now();
                 let dt_s = now
@@ -7658,6 +7763,7 @@ impl Component for RustMixWinUi {
                         }
                         self.config.channel_volumes.insert(id, vol);
                         self.apply_channel_audio(id);
+                        fader_edited = Some(id);
                         save_config = true;
                         sync_app = true;
                     }
@@ -7675,6 +7781,7 @@ impl Component for RustMixWinUi {
                 }
                 self.config.channel_volumes.insert(id, vol);
                 self.apply_channel_audio(id);
+                fader_edited = Some(id);
                 save_config = true;
                 sync_app = true;
             }
@@ -7688,14 +7795,19 @@ impl Component for RustMixWinUi {
                     }
                     self.config.channel_volumes.insert(id, vol);
                     self.apply_channel_audio(id);
+                    fader_edited = Some(id);
                     save_config = true;
                     sync_app = true;
                 } else if !pressed && self.dragging_fader == Some(id) {
                     self.dragging_fader = None;
+                    self.pull_shared_channel_state();
+                    self.apply_pending_master_after_attach();
                 }
             }
             Msg::FaderPointerUp => {
                 self.dragging_fader = None;
+                self.pull_shared_channel_state();
+                self.apply_pending_master_after_attach();
             }
             Msg::EqGraphPointerDown { id, x, y } => {
                 let page = self.config.playback_pages.entry(id).or_default();
@@ -8400,8 +8512,39 @@ impl Component for RustMixWinUi {
         if sync_app {
             {
                 let mut shared = self.shared.borrow_mut();
+                let preserved_drag = self.dragging_fader.filter(|id| {
+                    fader_edited != Some(*id) && shared.pending_audio_sync.contains(id)
+                });
+                if let Some(edited_id) = fader_edited {
+                    shared.pending_audio_sync.retain(|&ch| ch != edited_id);
+                }
+                let preserved_vol =
+                    preserved_drag.and_then(|id| shared.config.channel_volumes.get(&id).copied());
+                let preserved_state_vol = preserved_drag.and_then(|id| {
+                    shared
+                        .states
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(ChannelState::volume)
+                });
                 shared.config = self.config.clone();
                 shared.states.clone_from(&self.states);
+                if let Some(drag_id) = preserved_drag {
+                    if let Some(v) = preserved_vol {
+                        shared.config.channel_volumes.insert(drag_id, v);
+                    } else {
+                        shared.config.channel_volumes.remove(&drag_id);
+                    }
+                    if let Some(sv) = preserved_state_vol
+                        && let Some(st) = shared.states.iter_mut().find(|s| s.id == drag_id)
+                    {
+                        st.set_volume(sv);
+                    }
+                }
+                shared.state_rev = shared.state_rev.wrapping_add(1);
+                if preserved_drag.is_none() {
+                    self.synced_state_rev = shared.state_rev;
+                }
             }
             let _ = self.app_sender.send(AppMsg::SyncFromWindow);
         }
@@ -9997,17 +10140,356 @@ struct StartupProgress {
     stage: String,
     started_at: Instant,
     ready_runtime: Option<AudioRuntime>,
+    /// Live bridge controls handle exposed while `ready_runtime` awaits adoption
+    /// by the main window (so tray-only edits reach the bridge immediately).
+    ready_controls: Option<rustmix_virtual::BridgeControls>,
+    /// Live Mic DSP config handle exposed while `ready_runtime` awaits adoption.
+    ready_mic_config: Option<std::sync::Arc<std::sync::Mutex<rustmix_dsp::MicDspConfig>>>,
+    /// True once all background virtual-device attachments have finished.
+    attach_complete: bool,
+    /// True when the UI thread still needs to apply the current canonical Master
+    /// gain/mute after attach completion (never a stale startup snapshot).
+    apply_master_pending: bool,
+}
+
+fn mark_attach_finished(st: &mut StartupProgress, stage: String) {
+    st.stage = stage;
+    st.in_progress = false;
+    st.attach_complete = true;
+    st.apply_master_pending = true;
+}
+
+fn take_pending_master_after_attach(st: &mut StartupProgress) -> bool {
+    if st.attach_complete && st.apply_master_pending {
+        st.apply_master_pending = false;
+        true
+    } else {
+        false
+    }
+}
+
+fn canonical_channel_controls(
+    config: &WinUiConfig,
+    states: &[ChannelState],
+    id: ChannelId,
+) -> (f32, bool) {
+    let vol = config
+        .channel_volumes
+        .get(&id)
+        .copied()
+        .or_else(|| states.iter().find(|s| s.id == id).map(ChannelState::volume))
+        .unwrap_or(1.0_f32)
+        .clamp(0.0, 1.5);
+    let muted = states
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| s.muted)
+        .or_else(|| config.channel_mutes.get(&id).copied())
+        .unwrap_or(false);
+    (vol, muted)
+}
+
+fn canonical_master_controls(config: &WinUiConfig, states: &[ChannelState]) -> (f32, bool) {
+    canonical_channel_controls(config, states, ChannelId::Master)
+}
+
+/// Resolves the live virtual bridge controls handle across all ownership states:
+/// open main window (`live_controls`), handed-back tray runtime (`runtime`), or
+/// background runtime awaiting adoption (`startup.ready_controls`).
+fn shared_live_controls(s: &SharedAudio) -> Option<rustmix_virtual::BridgeControls> {
+    s.live_controls
+        .clone()
+        .or_else(|| {
+            s.runtime
+                .as_ref()
+                .and_then(|rt| rt.virtual_host.as_ref().map(VirtualAudioHost::controls))
+        })
+        .or_else(|| {
+            s.startup
+                .lock()
+                .ok()
+                .and_then(|st| st.ready_controls.clone())
+        })
+}
+
+/// Resolves the live Mic DSP config handle across all ownership states:
+/// open main window (`live_mic_config`), handed-back tray runtime (`runtime`), or
+/// background runtime awaiting adoption (`startup.ready_mic_config`).
+fn shared_live_mic_config(
+    s: &SharedAudio,
+) -> Option<std::sync::Arc<std::sync::Mutex<rustmix_dsp::MicDspConfig>>> {
+    s.live_mic_config
+        .clone()
+        .or_else(|| {
+            s.runtime.as_ref().and_then(|rt| {
+                rt.dsp
+                    .as_ref()
+                    .map(|d| std::sync::Arc::clone(&d.mic_config))
+            })
+        })
+        .or_else(|| {
+            s.startup
+                .lock()
+                .ok()
+                .and_then(|st| st.ready_mic_config.clone())
+        })
+}
+
+/// Replays canonical channel volumes/mutes onto live bridge controls (and Mic DSP
+/// mute when available). Leaves Master untouched when `include_master` is `false`
+/// so startup silence stays intact until background device attachment finishes.
+fn replay_channels_to_controls(
+    ctrl: &rustmix_virtual::BridgeControls,
+    mic_cfg: Option<&std::sync::Arc<std::sync::Mutex<rustmix_dsp::MicDspConfig>>>,
+    channels: &[Channel],
+    config: &WinUiConfig,
+    states: &[ChannelState],
+    include_master: bool,
+) {
+    for ch in channels {
+        if ch.id == ChannelId::Master && !include_master {
+            continue;
+        }
+        let (vol, muted) = canonical_channel_controls(config, states, ch.id);
+        match ch.id {
+            ChannelId::Master => {
+                ctrl.set_master_gain(vol);
+                ctrl.set_master_mute(muted);
+            }
+            _ => {
+                if let Some(rv) = to_virtual_channel(ch.id) {
+                    ctrl.set_channel_gain(rv, vol);
+                    ctrl.set_channel_mute(rv, muted);
+                }
+            }
+        }
+        if ch.id == ChannelId::Mic
+            && let Some(mic_cfg) = mic_cfg
+            && let Ok(mut cfg) = mic_cfg.lock()
+        {
+            cfg.muted = muted;
+        }
+    }
+}
+
+/// Handles `AppMsg::AttachComplete` (and headless `ready_runtime` arrival).
+/// Returns `(wake_window, applied_master)`.
+fn handle_headless_attach_complete(
+    shared: &Rc<RefCell<SharedAudio>>,
+) -> (bool, Option<(f32, bool)>) {
+    let s = shared.borrow();
+    if s.live_controls.is_some() {
+        let wake = s
+            .startup
+            .lock()
+            .ok()
+            .is_some_and(|st| st.attach_complete && st.apply_master_pending);
+        return (wake, None);
+    }
+    let Some(ctrl) = shared_live_controls(&s) else {
+        return (false, None);
+    };
+    let mic_cfg = shared_live_mic_config(&s);
+    let include_master = s
+        .startup
+        .lock()
+        .ok()
+        .is_some_and(|mut st| take_pending_master_after_attach(&mut st));
+    replay_channels_to_controls(
+        &ctrl,
+        mic_cfg.as_ref(),
+        &s.channels,
+        &s.config,
+        &s.states,
+        include_master,
+    );
+    let applied_master = include_master.then(|| canonical_master_controls(&s.config, &s.states));
+    (false, applied_master)
 }
 
 type SharedStartup = std::sync::Arc<std::sync::Mutex<StartupProgress>>;
 
 struct SharedAudio {
     runtime: Option<AudioRuntime>,
+    /// Live virtual bridge controls handle while `RustMixWinUi` owns `virtual_host`,
+    /// so tray quick panel drags apply audio gain/mute synchronously without waiting
+    /// for a main-window tick.
+    live_controls: Option<rustmix_virtual::BridgeControls>,
+    live_mic_config: Option<std::sync::Arc<std::sync::Mutex<rustmix_dsp::MicDspConfig>>>,
     startup: SharedStartup,
     channels: Vec<Channel>,
     states: Vec<ChannelState>,
     config: WinUiConfig,
-    pending_flyout_changes: Vec<(ChannelId, Option<f32>, Option<bool>)>,
+    /// Monotonic revision bumped whenever canonical channel volumes/mutes change
+    /// from either the main window or the tray quick panel.
+    state_rev: u64,
+    /// Channels whose WASAPI session volume/mute need syncing in `RustMixWinUi`.
+    pending_audio_sync: Vec<ChannelId>,
+}
+
+/// Copies canonical channel volumes and mute states from `src` into `dst`,
+/// skipping volume overwrite for `skip_vol_id` so an active drag never fights.
+/// Returns `true` if `skip_vol_id` prevented a differing volume update from merging.
+fn sync_channel_volumes_and_mutes(
+    dst_config: &mut WinUiConfig,
+    dst_states: &mut [ChannelState],
+    src_config: &WinUiConfig,
+    src_states: &[ChannelState],
+    skip_vol_id: Option<ChannelId>,
+) -> bool {
+    let mut skipped_vol = false;
+    for (&id, &vol) in &src_config.channel_volumes {
+        let clamped = vol.clamp(0.0, 1.5);
+        if skip_vol_id == Some(id) {
+            let dst_vol = dst_config.channel_volumes.get(&id).copied();
+            if dst_vol.is_none_or(|d| (d - clamped).abs() > 1e-6) {
+                skipped_vol = true;
+            }
+            continue;
+        }
+        dst_config.channel_volumes.insert(id, clamped);
+        if let Some(st) = dst_states.iter_mut().find(|s| s.id == id) {
+            st.set_volume(clamped.min(1.0));
+        }
+    }
+    for (&id, &muted) in &src_config.channel_mutes {
+        dst_config.channel_mutes.insert(id, muted);
+        if let Some(st) = dst_states.iter_mut().find(|s| s.id == id) {
+            st.muted = muted;
+        }
+    }
+    for src in src_states {
+        if let Some(dst) = dst_states.iter_mut().find(|s| s.id == src.id) {
+            dst.muted = src.muted;
+            if !src_config.channel_volumes.contains_key(&src.id) {
+                if skip_vol_id == Some(src.id) {
+                    if (dst.volume() - src.volume()).abs() > 1e-6 {
+                        skipped_vol = true;
+                    }
+                } else {
+                    dst.set_volume(src.volume());
+                }
+            }
+        }
+    }
+    skipped_vol
+}
+
+/// Pulls canonical volumes/mutes from `shared` into destination state while
+/// keeping updates pending when `audio_ready` is false or a channel matches
+/// `dragging_fader`. Returns `None` when nothing was pending.
+fn pull_shared_state_into(
+    dst_config: &mut WinUiConfig,
+    dst_states: &mut [ChannelState],
+    shared: &mut SharedAudio,
+    synced_state_rev: &mut u64,
+    dragging_fader: Option<ChannelId>,
+    audio_ready: bool,
+) -> Option<Vec<ChannelId>> {
+    if shared.state_rev == *synced_state_rev && shared.pending_audio_sync.is_empty() {
+        return None;
+    }
+    let skipped_drag = sync_channel_volumes_and_mutes(
+        dst_config,
+        dst_states,
+        &shared.config,
+        &shared.states,
+        dragging_fader,
+    );
+    let mut ready_ids = Vec::new();
+    let mut deferred_ids = Vec::new();
+    if audio_ready {
+        for id in std::mem::take(&mut shared.pending_audio_sync) {
+            if dragging_fader == Some(id) {
+                deferred_ids.push(id);
+            } else {
+                ready_ids.push(id);
+            }
+        }
+    } else {
+        deferred_ids = std::mem::take(&mut shared.pending_audio_sync);
+    }
+    shared.pending_audio_sync = deferred_ids;
+    if audio_ready && !skipped_drag && shared.pending_audio_sync.is_empty() {
+        *synced_state_rev = shared.state_rev;
+    }
+    Some(ready_ids)
+}
+
+/// Writes a channel volume (`0..=150%`) to the single shared source of truth,
+/// bumps `state_rev`, marks the channel for WASAPI session sync, and pushes the
+/// new gain immediately to the live virtual audio host.
+fn apply_shared_channel_volume(
+    shared: &Rc<RefCell<SharedAudio>>,
+    id: ChannelId,
+    value_pct: f64,
+) -> (f32, u64) {
+    #[allow(clippy::cast_possible_truncation)]
+    let vol = (value_pct / 100.0).clamp(0.0, 1.5) as f32;
+    let mut s = shared.borrow_mut();
+    if let Some(state) = s.states.iter_mut().find(|st| st.id == id) {
+        state.set_volume(vol.min(1.0));
+    }
+    s.config.channel_volumes.insert(id, vol);
+    if !s.pending_audio_sync.contains(&id) {
+        s.pending_audio_sync.push(id);
+    }
+    let ctrl = shared_live_controls(&s);
+    if let Some(ctrl) = ctrl {
+        match id {
+            ChannelId::Master => ctrl.set_master_gain(vol),
+            _ => {
+                if let Some(rv) = to_virtual_channel(id) {
+                    ctrl.set_channel_gain(rv, vol);
+                }
+            }
+        }
+    }
+    s.state_rev = s.state_rev.wrapping_add(1);
+    let rev = s.state_rev;
+    drop(s);
+    mark_config_dirty();
+    (vol, rev)
+}
+
+/// Toggles a channel mute in the single shared source of truth, bumps `state_rev`,
+/// marks the channel for WASAPI session sync, and pushes the mute immediately to
+/// the live virtual audio host / Mic DSP.
+fn toggle_shared_channel_mute(shared: &Rc<RefCell<SharedAudio>>, id: ChannelId) -> (bool, u64) {
+    let mut s = shared.borrow_mut();
+    let mut new_muted = false;
+    if let Some(state) = s.states.iter_mut().find(|st| st.id == id) {
+        state.muted = !state.muted;
+        new_muted = state.muted;
+    }
+    s.config.channel_mutes.insert(id, new_muted);
+    if !s.pending_audio_sync.contains(&id) {
+        s.pending_audio_sync.push(id);
+    }
+    let ctrl = shared_live_controls(&s);
+    if let Some(ctrl) = ctrl {
+        match id {
+            ChannelId::Master => ctrl.set_master_mute(new_muted),
+            _ => {
+                if let Some(rv) = to_virtual_channel(id) {
+                    ctrl.set_channel_mute(rv, new_muted);
+                }
+            }
+        }
+    }
+    if id == ChannelId::Mic {
+        let mic_cfg = shared_live_mic_config(&s);
+        if let Some(mic_cfg) = mic_cfg
+            && let Ok(mut cfg) = mic_cfg.lock()
+        {
+            cfg.muted = new_muted;
+        }
+    }
+    s.state_rev = s.state_rev.wrapping_add(1);
+    let rev = s.state_rev;
+    drop(s);
+    mark_config_dirty();
+    (new_muted, rev)
 }
 
 #[derive(Clone)]
@@ -10031,6 +10513,7 @@ enum AppMsg {
     TrayActivate(ScreenPoint),
     TrayMenu(Key),
     SyncFromWindow,
+    AttachComplete,
     FlushConfig,
     FlyoutVolume { id: ChannelId, value: f64 },
     FlyoutToggleMute(ChannelId),
@@ -10559,35 +11042,613 @@ mod flyout_win32 {
     }
 }
 
+const FLYOUT_CLIENT_W: f64 = 348.0;
+const FLYOUT_CLIENT_H: f64 = 356.0;
+const FLYOUT_PADDING: f64 = 14.0;
+const FLYOUT_LABEL_W: f64 = 56.0;
+const FLYOUT_TRACK_W: f64 = 160.0;
+const FLYOUT_VALUE_W: f64 = 48.0;
+const FLYOUT_MUTE_W: f64 = 32.0;
+const FLYOUT_COL_GAP: f64 = 8.0;
+const FLYOUT_VOL_MIN: f64 = 0.0;
+const FLYOUT_VOL_MAX: f64 = 150.0;
+const FLYOUT_THUMB_D: f64 = 12.0;
+
+#[cfg(test)]
+mod tray_flyout_slider_tests {
+    use super::*;
+
+    #[test]
+    fn tray_flyout_layout_fits_without_clipping() {
+        let inner_w = FLYOUT_CLIENT_W - 2.0 * FLYOUT_PADDING;
+        let row_w =
+            FLYOUT_LABEL_W + FLYOUT_TRACK_W + FLYOUT_VALUE_W + FLYOUT_MUTE_W + 3.0 * FLYOUT_COL_GAP;
+        assert!(
+            row_w <= inner_w + 1e-9,
+            "row width {row_w} exceeds flyout inner width {inner_w}"
+        );
+        // Track at 138% leaves a clearly visible unfilled segment up to 150%.
+        let frac_138 = (138.0 / FLYOUT_VOL_MAX).clamp(0.0, 1.0);
+        let left_138 = frac_138 * FLYOUT_TRACK_W;
+        let right_138 = FLYOUT_TRACK_W - left_138;
+        let thumb_138 =
+            (left_138 - FLYOUT_THUMB_D / 2.0).clamp(0.0, FLYOUT_TRACK_W - FLYOUT_THUMB_D);
+        assert!((frac_138 - 0.92).abs() < 1e-9);
+        assert!(right_138 > 12.0);
+        assert!(thumb_138 + FLYOUT_THUMB_D <= FLYOUT_TRACK_W);
+        // Track at 150% keeps thumb fully inside [0, FLYOUT_TRACK_W].
+        let thumb_150 =
+            (FLYOUT_TRACK_W - FLYOUT_THUMB_D / 2.0).clamp(0.0, FLYOUT_TRACK_W - FLYOUT_THUMB_D);
+        assert!((thumb_150 + FLYOUT_THUMB_D - FLYOUT_TRACK_W).abs() < 1e-9);
+        // Value column fits "138%", "150%", and "Mute".
+        const { assert!(FLYOUT_VALUE_W >= 44.0) };
+    }
+
+    #[test]
+    fn tray_flyout_slider_drag_ids_are_unique_per_channel() {
+        let channels = Channel::defaults();
+        let mut ids = Vec::new();
+        for ch in &channels {
+            let id = slider_drag_id(
+                &format!("tray-{}", ch.label),
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX,
+                FLYOUT_TRACK_W,
+            );
+            assert!(!ids.contains(&id), "duplicate slider id for {}", ch.label);
+            ids.push(id);
+        }
+    }
+
+    #[test]
+    fn tray_flyout_slider_maps_and_steps_full_0_to_150_range() {
+        assert!(
+            (slider_x_to_value(-20.0, FLYOUT_TRACK_W, FLYOUT_VOL_MIN, FLYOUT_VOL_MAX) - 0.0).abs()
+                < 1e-9
+        );
+        assert!(
+            (slider_x_to_value(147.2, FLYOUT_TRACK_W, FLYOUT_VOL_MIN, FLYOUT_VOL_MAX) - 138.0)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (slider_x_to_value(
+                FLYOUT_TRACK_W,
+                FLYOUT_TRACK_W,
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX
+            ) - 150.0)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (slider_x_to_value(300.0, FLYOUT_TRACK_W, FLYOUT_VOL_MIN, FLYOUT_VOL_MAX) - 150.0)
+                .abs()
+                < 1e-9
+        );
+
+        let none = InputModifiers::NONE;
+        let shift = InputModifiers::SHIFT;
+        assert_eq!(
+            slider_key_step(
+                VirtualKey::RIGHT,
+                none,
+                138.0,
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX
+            ),
+            Some(145.5)
+        );
+        assert_eq!(
+            slider_key_step(
+                VirtualKey::RIGHT,
+                shift,
+                138.0,
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX
+            ),
+            Some(139.5)
+        );
+        assert_eq!(
+            slider_key_step(
+                VirtualKey::PAGE_UP,
+                none,
+                140.0,
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX
+            ),
+            Some(150.0)
+        );
+        assert_eq!(
+            slider_key_step(
+                VirtualKey::HOME,
+                none,
+                138.0,
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX
+            ),
+            Some(0.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::END, none, 138.0, FLYOUT_VOL_MIN, FLYOUT_VOL_MAX),
+            Some(150.0)
+        );
+    }
+
+    #[test]
+    fn shared_state_sync_preserves_boost_and_skips_active_drag() {
+        let channels = Channel::defaults();
+        let mut src_states: Vec<ChannelState> =
+            channels.iter().map(|c| ChannelState::new(c.id)).collect();
+        let mut dst_states = src_states.clone();
+        let mut src_cfg = WinUiConfig::default();
+        let mut dst_cfg = WinUiConfig::default();
+        src_cfg.channel_volumes.insert(ChannelId::Mic, 1.38);
+        src_cfg.channel_volumes.insert(ChannelId::Game, 0.42);
+        src_cfg.channel_mutes.insert(ChannelId::Mic, true);
+        if let Some(st) = src_states.iter_mut().find(|s| s.id == ChannelId::Mic) {
+            st.muted = true;
+        }
+        dst_cfg.channel_volumes.insert(ChannelId::Game, 0.77);
+
+        // Skip Game because it is actively being dragged in the destination view.
+        let skipped = sync_channel_volumes_and_mutes(
+            &mut dst_cfg,
+            &mut dst_states,
+            &src_cfg,
+            &src_states,
+            Some(ChannelId::Game),
+        );
+        assert!(skipped);
+        assert!((dst_cfg.channel_volumes[&ChannelId::Mic] - 1.38).abs() < 1e-6);
+        assert!((dst_cfg.channel_volumes[&ChannelId::Game] - 0.77).abs() < 1e-6);
+        assert!(dst_cfg.channel_mutes[&ChannelId::Mic]);
+        assert!(
+            dst_states
+                .iter()
+                .find(|s| s.id == ChannelId::Mic)
+                .unwrap()
+                .muted
+        );
+        assert!(
+            (dst_states
+                .iter()
+                .find(|s| s.id == ChannelId::Mic)
+                .unwrap()
+                .volume()
+                - 1.0)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn apply_shared_volume_and_mute_update_shared_source_without_clamping_boost() {
+        let channels = Channel::defaults();
+        let states: Vec<ChannelState> = channels.iter().map(|c| ChannelState::new(c.id)).collect();
+        let shared = Rc::new(RefCell::new(SharedAudio {
+            runtime: None,
+            live_controls: None,
+            live_mic_config: None,
+            startup: std::sync::Arc::new(std::sync::Mutex::new(StartupProgress {
+                in_progress: false,
+                stage: String::new(),
+                started_at: Instant::now(),
+                ready_runtime: None,
+                ready_controls: None,
+                ready_mic_config: None,
+                attach_complete: false,
+                apply_master_pending: false,
+            })),
+            channels,
+            states,
+            config: WinUiConfig::default(),
+            state_rev: 0,
+            pending_audio_sync: Vec::new(),
+        }));
+
+        let (vol1, rev1) = apply_shared_channel_volume(&shared, ChannelId::Mic, 138.0);
+        let (vol2, rev2) = apply_shared_channel_volume(&shared, ChannelId::Mic, 150.0);
+        assert!((vol1 - 1.38).abs() < 1e-5);
+        assert!((vol2 - 1.50).abs() < 1e-5);
+        assert_eq!(rev1, 1);
+        assert_eq!(rev2, 2);
+        {
+            let s = shared.borrow();
+            assert!((s.config.channel_volumes[&ChannelId::Mic] - 1.50).abs() < 1e-5);
+            assert_eq!(s.pending_audio_sync, vec![ChannelId::Mic]);
+        }
+
+        let (muted, rev3) = toggle_shared_channel_mute(&shared, ChannelId::Mic);
+        assert!(muted);
+        assert_eq!(rev3, 3);
+        let s = shared.borrow();
+        assert!(s.config.channel_mutes[&ChannelId::Mic]);
+        assert!(
+            s.states
+                .iter()
+                .find(|st| st.id == ChannelId::Mic)
+                .unwrap()
+                .muted
+        );
+    }
+
+    #[test]
+    fn pull_shared_state_defers_active_drag_until_release() {
+        let channels = Channel::defaults();
+        let states: Vec<ChannelState> = channels.iter().map(|c| ChannelState::new(c.id)).collect();
+        let mut dst_cfg = WinUiConfig::default();
+        dst_cfg.channel_volumes.insert(ChannelId::Game, 0.80);
+        dst_cfg.channel_volumes.insert(ChannelId::Mic, 0.50);
+        let mut dst_states = states.clone();
+        let shared = Rc::new(RefCell::new(SharedAudio {
+            runtime: None,
+            live_controls: None,
+            live_mic_config: None,
+            startup: std::sync::Arc::new(std::sync::Mutex::new(StartupProgress {
+                in_progress: false,
+                stage: String::new(),
+                started_at: Instant::now(),
+                ready_runtime: None,
+                ready_controls: None,
+                ready_mic_config: None,
+                attach_complete: true,
+                apply_master_pending: false,
+            })),
+            channels,
+            states,
+            config: WinUiConfig::default(),
+            state_rev: 0,
+            pending_audio_sync: Vec::new(),
+        }));
+        let mut synced_rev = 0;
+
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Game, 0.0);
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Mic, 130.0);
+
+        // While dragging Game, Mic syncs immediately but Game stays pending and unacknowledged.
+        let ready = {
+            let mut s = shared.borrow_mut();
+            pull_shared_state_into(
+                &mut dst_cfg,
+                &mut dst_states,
+                &mut s,
+                &mut synced_rev,
+                Some(ChannelId::Game),
+                true,
+            )
+            .unwrap()
+        };
+        assert_eq!(ready, vec![ChannelId::Mic]);
+        assert!((dst_cfg.channel_volumes[&ChannelId::Mic] - 1.30).abs() < 1e-5);
+        assert!((dst_cfg.channel_volumes[&ChannelId::Game] - 0.80).abs() < 1e-5);
+        assert_eq!(synced_rev, 0);
+        assert_eq!(shared.borrow().pending_audio_sync, vec![ChannelId::Game]);
+
+        // Re-pulling during the same drag keeps Game deferred.
+        let ready_again = {
+            let mut s = shared.borrow_mut();
+            pull_shared_state_into(
+                &mut dst_cfg,
+                &mut dst_states,
+                &mut s,
+                &mut synced_rev,
+                Some(ChannelId::Game),
+                true,
+            )
+            .unwrap()
+        };
+        assert_eq!(ready_again, Vec::<ChannelId>::new());
+        assert_eq!(synced_rev, 0);
+        assert_eq!(shared.borrow().pending_audio_sync, vec![ChannelId::Game]);
+
+        // After drag cleanup clears dragging_fader, Game reconciles and rev advances.
+        let after_release = {
+            let mut s = shared.borrow_mut();
+            pull_shared_state_into(
+                &mut dst_cfg,
+                &mut dst_states,
+                &mut s,
+                &mut synced_rev,
+                None,
+                true,
+            )
+            .unwrap()
+        };
+        assert_eq!(after_release, vec![ChannelId::Game]);
+        assert!((dst_cfg.channel_volumes[&ChannelId::Game] - 0.0).abs() < 1e-5);
+        assert_eq!(shared.borrow().pending_audio_sync, Vec::<ChannelId>::new());
+        assert_eq!(synced_rev, shared.borrow().state_rev);
+    }
+
+    #[test]
+    fn pull_shared_state_retains_pending_sync_before_audio_ready() {
+        let channels = Channel::defaults();
+        let states: Vec<ChannelState> = channels.iter().map(|c| ChannelState::new(c.id)).collect();
+        let mut dst_cfg = WinUiConfig::default();
+        dst_cfg.channel_volumes.insert(ChannelId::Mic, 0.80);
+        let mut dst_states = states.clone();
+        let shared = Rc::new(RefCell::new(SharedAudio {
+            runtime: None,
+            live_controls: None,
+            live_mic_config: None,
+            startup: std::sync::Arc::new(std::sync::Mutex::new(StartupProgress {
+                in_progress: false,
+                stage: String::new(),
+                started_at: Instant::now(),
+                ready_runtime: None,
+                ready_controls: None,
+                ready_mic_config: None,
+                attach_complete: false,
+                apply_master_pending: false,
+            })),
+            channels,
+            states,
+            config: WinUiConfig::default(),
+            state_rev: 0,
+            pending_audio_sync: Vec::new(),
+        }));
+        let mut synced_rev = 0;
+
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Mic, 0.0);
+        let _ = toggle_shared_channel_mute(&shared, ChannelId::Master);
+
+        // Before runtime adoption, UI state merges but pending_audio_sync and rev stay open.
+        let ready = {
+            let mut s = shared.borrow_mut();
+            pull_shared_state_into(
+                &mut dst_cfg,
+                &mut dst_states,
+                &mut s,
+                &mut synced_rev,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(ready, Vec::<ChannelId>::new());
+        assert!((dst_cfg.channel_volumes[&ChannelId::Mic] - 0.0).abs() < 1e-5);
+        assert!(
+            dst_states
+                .iter()
+                .find(|st| st.id == ChannelId::Master)
+                .unwrap()
+                .muted
+        );
+        assert_eq!(synced_rev, 0);
+        assert_eq!(
+            shared.borrow().pending_audio_sync,
+            vec![ChannelId::Mic, ChannelId::Master]
+        );
+
+        // Once audio is ready, deferred updates replay and rev advances.
+        let adopted = {
+            let mut s = shared.borrow_mut();
+            pull_shared_state_into(
+                &mut dst_cfg,
+                &mut dst_states,
+                &mut s,
+                &mut synced_rev,
+                None,
+                true,
+            )
+            .unwrap()
+        };
+        assert_eq!(adopted, vec![ChannelId::Mic, ChannelId::Master]);
+        assert_eq!(shared.borrow().pending_audio_sync, Vec::<ChannelId>::new());
+        assert_eq!(synced_rev, shared.borrow().state_rev);
+    }
+
+    #[test]
+    fn attach_completion_preserves_live_master_edits_over_startup_snapshot() {
+        let initial = BridgeControlsState {
+            master_gain: 0.0,
+            master_muted: true,
+            ..BridgeControlsState::default()
+        };
+        let controls = rustmix_virtual::BridgeControls::with_initial(initial);
+        let mut startup = StartupProgress {
+            in_progress: true,
+            stage: "Attaching...".to_string(),
+            started_at: Instant::now(),
+            ready_runtime: None,
+            ready_controls: None,
+            ready_mic_config: None,
+            attach_complete: false,
+            apply_master_pending: false,
+        };
+        let mut config = WinUiConfig::default();
+        config.channel_volumes.insert(ChannelId::Master, 0.85);
+        let mut states = vec![ChannelState::new(ChannelId::Master)];
+
+        // User mutes Master and lowers gain to 45% before attach completes.
+        config.channel_volumes.insert(ChannelId::Master, 0.45);
+        config.channel_mutes.insert(ChannelId::Master, true);
+        states[0].set_volume(0.45);
+        states[0].muted = true;
+        controls.set_master_gain(0.45);
+        controls.set_master_mute(true);
+
+        // Attach completion only signals the UI thread; it does not touch `controls`.
+        mark_attach_finished(&mut startup, "Virtual devices: 5/5 attached".to_string());
+        assert!(startup.attach_complete);
+        assert!(startup.apply_master_pending);
+        let snap = controls.snapshot();
+        assert!((snap.master_gain - 0.45).abs() < 1e-5);
+        assert!(snap.master_muted);
+
+        // UI thread consumes the signal once and applies canonical Master state.
+        assert!(take_pending_master_after_attach(&mut startup));
+        let (m_vol, m_muted) = canonical_master_controls(&config, &states);
+        controls.set_master_gain(m_vol);
+        controls.set_master_mute(m_muted);
+        let snap_after = controls.snapshot();
+        assert!((snap_after.master_gain - 0.45).abs() < 1e-5);
+        assert!(snap_after.master_muted);
+        assert!(!take_pending_master_after_attach(&mut startup));
+    }
+
+    #[test]
+    fn tray_only_pre_adoption_edits_reach_bridge_controls_and_mic_dsp() {
+        let channels = Channel::defaults();
+        let states: Vec<ChannelState> = channels.iter().map(|c| ChannelState::new(c.id)).collect();
+        let shared = Rc::new(RefCell::new(SharedAudio {
+            runtime: None,
+            live_controls: None,
+            live_mic_config: None,
+            startup: std::sync::Arc::new(std::sync::Mutex::new(StartupProgress {
+                in_progress: true,
+                stage: "Starting...".to_string(),
+                started_at: Instant::now(),
+                ready_runtime: None,
+                ready_controls: None,
+                ready_mic_config: None,
+                attach_complete: false,
+                apply_master_pending: false,
+            })),
+            channels,
+            states,
+            config: WinUiConfig::default(),
+            state_rev: 0,
+            pending_audio_sync: Vec::new(),
+        }));
+
+        // Edits made before `ready_runtime` exists are persisted and queued.
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Game, 35.0);
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Mic, 140.0);
+        let _ = toggle_shared_channel_mute(&shared, ChannelId::Mic);
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Master, 45.0);
+        let _ = toggle_shared_channel_mute(&shared, ChannelId::Master);
+
+        // Background runtime lands with startup silence while device attach is still running.
+        let controls = rustmix_virtual::BridgeControls::with_initial(BridgeControlsState {
+            master_gain: 0.0,
+            master_muted: true,
+            ..BridgeControlsState::default()
+        });
+        let mic_cfg =
+            std::sync::Arc::new(std::sync::Mutex::new(rustmix_dsp::MicDspConfig::default()));
+        {
+            let startup = std::sync::Arc::clone(&shared.borrow().startup);
+            let mut st = startup.lock().unwrap();
+            st.ready_controls = Some(controls.clone());
+            st.ready_mic_config = Some(std::sync::Arc::clone(&mic_cfg));
+        }
+
+        // Headless arrival replays non-Master channels while keeping Master startup-silent.
+        let (wake, applied_master) = handle_headless_attach_complete(&shared);
+        assert!(!wake);
+        assert_eq!(applied_master, None);
+        let snap = controls.snapshot();
+        assert!((snap.channel_gains[0] - 0.35).abs() < 1e-5); // Game
+        assert!((snap.channel_gains[4] - 1.40).abs() < 1e-5); // Mic
+        assert!(snap.channel_mutes[4]); // Mic muted on bridge
+        assert!(mic_cfg.lock().unwrap().muted); // Mic muted on DSP
+        assert!((snap.master_gain - 0.0).abs() < 1e-5); // Startup silence preserved
+        assert!(snap.master_muted);
+
+        // Pre-attach live tray edits reach the bridge immediately via `ready_controls`.
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Game, 62.0);
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Chat, 125.0);
+        let snap_live = controls.snapshot();
+        assert!((snap_live.channel_gains[0] - 0.62).abs() < 1e-5);
+        assert!((snap_live.channel_gains[1] - 1.25).abs() < 1e-5);
+
+        // Attach completes: headless replay releases Master to current canonical state.
+        {
+            let startup = std::sync::Arc::clone(&shared.borrow().startup);
+            let mut st = startup.lock().unwrap();
+            mark_attach_finished(&mut st, "Virtual devices: 5/5 attached".to_string());
+        }
+        let (wake2, applied_master2) = handle_headless_attach_complete(&shared);
+        assert!(!wake2);
+        assert!(applied_master2.is_some());
+        let snap_after = controls.snapshot();
+        assert!((snap_after.master_gain - 0.45).abs() < 1e-5);
+        assert!(snap_after.master_muted);
+        assert!((snap_after.channel_gains[0] - 0.62).abs() < 1e-5);
+        assert!((snap_after.channel_gains[1] - 1.25).abs() < 1e-5);
+        assert!((snap_after.channel_gains[4] - 1.40).abs() < 1e-5);
+        assert!(snap_after.channel_mutes[4]);
+        assert!(mic_cfg.lock().unwrap().muted);
+
+        // Post-attach live tray edits also reach the bridge immediately.
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Aux, 80.0);
+        let _ = toggle_shared_channel_mute(&shared, ChannelId::Master);
+        let snap_post = controls.snapshot();
+        assert!((snap_post.channel_gains[3] - 0.80).abs() < 1e-5);
+        assert!(!snap_post.master_muted);
+
+        // Pending WASAPI sync remains queued for when the main window eventually opens.
+        let pending = shared.borrow().pending_audio_sync.clone();
+        for ch in [
+            ChannelId::Game,
+            ChannelId::Chat,
+            ChannelId::Aux,
+            ChannelId::Mic,
+            ChannelId::Master,
+        ] {
+            assert!(pending.contains(&ch));
+        }
+    }
+}
+
 struct TrayFlyout {
+    shared: Rc<RefCell<SharedAudio>>,
+    app_sender: LocalSender<AppMsg>,
     opened_at: Instant,
     hwnd: isize,
     styled: bool,
+    slider_drag: Rc<RefCell<Option<SliderDragState>>>,
+    synced_state_rev: u64,
 }
 
 #[derive(Clone, Debug)]
 enum FlyoutMsg {
     CheckDismiss,
+    SetVolume { id: ChannelId, value: f64 },
+    ToggleMute(ChannelId),
+    Noop,
 }
 
 impl Component for TrayFlyout {
     type Input = SharedWindowInput;
     type Message = FlyoutMsg;
 
-    fn create(_input: &SharedWindowInput, ctx: &ComponentContext<Self>) -> Self {
+    fn create(input: &SharedWindowInput, ctx: &ComponentContext<Self>) -> Self {
+        let synced_state_rev = input.shared.borrow().state_rev;
         ctx.spawn_background(|_token| {
             std::thread::sleep(Duration::from_millis(40));
             FlyoutMsg::CheckDismiss
         });
         Self {
+            shared: Rc::clone(&input.shared),
+            app_sender: input.app_sender.clone(),
             opened_at: Instant::now(),
             hwnd: 0,
             styled: false,
+            slider_drag: Rc::new(RefCell::new(None)),
+            synced_state_rev,
         }
+    }
+
+    fn input_changed(&mut self, _input: &SharedWindowInput, _ctx: &ComponentContext<Self>) {
+        self.synced_state_rev = self.shared.borrow().state_rev;
     }
 
     fn update(&mut self, msg: FlyoutMsg, ctx: &ComponentContext<Self>) {
         match msg {
+            FlyoutMsg::Noop => {}
+            FlyoutMsg::SetVolume { id, value } => {
+                let (_vol, rev) = apply_shared_channel_volume(&self.shared, id, value);
+                self.synced_state_rev = rev;
+                let _ = self.app_sender.send(AppMsg::SyncFromWindow);
+            }
+            FlyoutMsg::ToggleMute(id) => {
+                let (_muted, rev) = toggle_shared_channel_mute(&self.shared, id);
+                self.synced_state_rev = rev;
+                let _ = self.app_sender.send(AppMsg::SyncFromWindow);
+            }
             FlyoutMsg::CheckDismiss => {
                 #[cfg(target_os = "windows")]
                 {
@@ -10724,183 +11785,328 @@ impl Component for TrayFlyout {
             b: 86,
         };
 
-        let rows: Vec<View> =
-            channels
-                .iter()
-                .map(|ch| {
-                    let id = ch.id;
-                    let state = states.iter().find(|s| s.id == id);
-                    let vol_pct = config
-                        .channel_volumes
-                        .get(&id)
-                        .copied()
-                        .or_else(|| state.map(ChannelState::volume))
-                        .map_or(100.0, |v| f64::from(v.clamp(0.0, 1.5)) * 100.0);
-                    let muted = state.is_some_and(|s| s.muted);
-                    let app_tx_vol = input.app_sender.clone();
-                    let app_tx_mute = input.app_sender.clone();
-                    let pct_text = if muted {
-                        "Mute".to_string()
-                    } else {
-                        format!("{vol_pct:.0}%")
-                    };
-                    Grid::new()
-                        .columns([
-                            GridLength::Pixel(54.0),
-                            GridLength::Star(1.0),
-                            GridLength::Pixel(38.0),
-                            GridLength::Pixel(32.0),
-                        ])
-                        .column_spacing(8.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .children((
-                            TextBlock::new()
-                                .text(ch.label.clone())
-                                .font_size(12.5)
-                                .foreground(label_fg)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(0),
-                            {
-                                let track_w: f64 = 160.0;
-                                let frac = (vol_pct / 150.0).clamp(0.0, 1.0);
-                                let left_w = (frac * track_w).clamp(0.0, track_w);
-                                let right_w = (track_w - left_w).max(0.0);
-                                let thumb_x = (left_w - 6.0).clamp(0.0, (track_w - 12.0).max(0.0));
-                                let fill_col = if muted {
-                                    Color {
-                                        a: 72,
-                                        r: 255,
-                                        g: 255,
-                                        b: 255,
-                                    }
-                                } else {
-                                    accent
-                                };
-                                let track_col = if is_dark {
-                                    Color {
-                                        a: 52,
-                                        r: 255,
-                                        g: 255,
-                                        b: 255,
-                                    }
-                                } else {
-                                    Color {
-                                        a: 42,
-                                        r: 0,
-                                        g: 0,
-                                        b: 0,
-                                    }
-                                };
-                                let app_tx_click = app_tx_vol.clone();
-                                Border::new()
-                                    .width(track_w)
-                                    .height(20.0)
-                                    .background(Color {
-                                        a: 1,
-                                        r: 0,
-                                        g: 0,
-                                        b: 0,
-                                    })
-                                    .opacity(if muted { 0.5 } else { 1.0 })
-                                    .pointer_cursor(InputSystemCursorShape::Arrow)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .on_pointer_pressed(app_tx_click.callback(
-                                        move |ev: PointerEventInfo| {
-                                            let v = ((ev.x / track_w).clamp(0.0, 1.0)) * 150.0;
-                                            AppMsg::FlyoutVolume { id, value: v }
-                                        },
-                                    ))
-                                    .content(
-                                        Canvas::new()
-                                            .width(track_w)
-                                            .height(20.0)
-                                            .is_hit_test_visible(false)
-                                            .children((
-                                                Rectangle::new()
-                                                    .width(left_w)
-                                                    .height(4.0)
-                                                    .radius_x(2.0)
-                                                    .radius_y(2.0)
-                                                    .fill(fill_col)
-                                                    .canvas_left(0.0)
-                                                    .canvas_top(8.0),
-                                                Rectangle::new()
-                                                    .width(right_w)
-                                                    .height(4.0)
-                                                    .radius_x(2.0)
-                                                    .radius_y(2.0)
-                                                    .fill(track_col)
-                                                    .canvas_left(left_w)
-                                                    .canvas_top(8.0),
-                                                Border::new()
-                                                    .width(12.0)
-                                                    .height(12.0)
-                                                    .corner_radius(6.0)
-                                                    .background(if muted {
-                                                        Color {
-                                                            a: 180,
-                                                            r: 150,
-                                                            g: 154,
-                                                            b: 162,
-                                                        }
-                                                    } else {
-                                                        accent
-                                                    })
-                                                    .border_brush(Color {
-                                                        a: 255,
-                                                        r: 240,
-                                                        g: 242,
-                                                        b: 246,
-                                                    })
-                                                    .border_thickness(1.5)
-                                                    .canvas_left(thumb_x)
-                                                    .canvas_top(4.0),
-                                            )),
-                                    )
-                                    .grid_column(1)
-                            },
-                            TextBlock::new()
-                                .text(pct_text)
-                                .font_size(11.5)
-                                .foreground(if muted { muted_fg } else { value_fg })
-                                .horizontal_alignment(HorizontalAlignment::Right)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(2),
+        let tick_100_x = FLYOUT_TRACK_W * (100.0 / FLYOUT_VOL_MAX);
+        let rows: Vec<View> = channels
+            .iter()
+            .map(|ch| {
+                let id = ch.id;
+                let state = states.iter().find(|s| s.id == id);
+                let vol_pct = config
+                    .channel_volumes
+                    .get(&id)
+                    .copied()
+                    .or_else(|| state.map(ChannelState::volume))
+                    .map_or(100.0, |v| f64::from(v.clamp(0.0, 1.5)) * 100.0);
+                let muted = state.is_some_and(|s| s.muted);
+                let pct_text = if muted {
+                    "Mute".to_string()
+                } else {
+                    format!("{vol_pct:.0}%")
+                };
+                Grid::new()
+                    .columns([
+                        GridLength::Pixel(FLYOUT_LABEL_W),
+                        GridLength::Pixel(FLYOUT_TRACK_W),
+                        GridLength::Pixel(FLYOUT_VALUE_W),
+                        GridLength::Pixel(FLYOUT_MUTE_W),
+                    ])
+                    .column_spacing(FLYOUT_COL_GAP)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        TextBlock::new()
+                            .text(ch.label.clone())
+                            .font_size(12.5)
+                            .foreground(label_fg)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(0),
+                        {
+                            let track_w = FLYOUT_TRACK_W;
+                            let frac = (vol_pct / FLYOUT_VOL_MAX).clamp(0.0, 1.0);
+                            let left_w = (frac * track_w).clamp(0.0, track_w);
+                            let right_w = (track_w - left_w).max(0.0);
+                            let thumb_x = (left_w - FLYOUT_THUMB_D / 2.0)
+                                .clamp(0.0, (track_w - FLYOUT_THUMB_D).max(0.0));
+                            let fill_col = if muted {
+                                Color {
+                                    a: 72,
+                                    r: 255,
+                                    g: 255,
+                                    b: 255,
+                                }
+                            } else {
+                                accent
+                            };
+                            let track_col = if is_dark {
+                                Color {
+                                    a: 52,
+                                    r: 255,
+                                    g: 255,
+                                    b: 255,
+                                }
+                            } else {
+                                Color {
+                                    a: 42,
+                                    r: 0,
+                                    g: 0,
+                                    b: 0,
+                                }
+                            };
+                            let slider_id = slider_drag_id(
+                                &format!("tray-{}", ch.label),
+                                FLYOUT_VOL_MIN,
+                                FLYOUT_VOL_MAX,
+                                track_w,
+                            );
+                            let drag_down = Rc::clone(&self.slider_drag);
+                            let drag_move = Rc::clone(&self.slider_drag);
+                            let drag_up = Rc::clone(&self.slider_drag);
+                            let drag_lost = Rc::clone(&self.slider_drag);
+                            let drag_cancel = Rc::clone(&self.slider_drag);
+                            let key_cb =
+                                ctx.callback(move |v: f64| FlyoutMsg::SetVolume { id, value: v });
                             Border::new()
-                                .background(if muted {
-                                    Color {
-                                        a: 42,
-                                        r: 236,
-                                        g: 83,
-                                        b: 86,
-                                    }
-                                } else {
-                                    Color {
-                                        a: 0,
-                                        r: 0,
-                                        g: 0,
-                                        b: 0,
-                                    }
+                                .width(track_w)
+                                .height(20.0)
+                                .background(Color {
+                                    a: 1,
+                                    r: 0,
+                                    g: 0,
+                                    b: 0,
                                 })
-                                .corner_radius(6.0)
-                                .padding(4.0)
-                                .pointer_cursor(InputSystemCursorShape::Hand)
-                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .opacity(if muted { 0.5 } else { 1.0 })
+                                .pointer_cursor(InputSystemCursorShape::Arrow)
                                 .vertical_alignment(VerticalAlignment::Center)
-                                .on_pointer_pressed(app_tx_mute.callback(
-                                    move |_: PointerEventInfo| AppMsg::FlyoutToggleMute(id),
+                                .capture_pointer_on_press(true)
+                                .is_tab_stop(true)
+                                .allow_focus_on_interaction(true)
+                                .focus_on_pointer_release(true)
+                                .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
+                                    if ev.is_right_button_pressed || ev.is_middle_button_pressed {
+                                        return FlyoutMsg::Noop;
+                                    }
+                                    *drag_down.borrow_mut() = Some(SliderDragState {
+                                        slider_id,
+                                        pointer_id: ev.pointer_id,
+                                    });
+                                    FlyoutMsg::SetVolume {
+                                        id,
+                                        value: slider_x_to_value(
+                                            ev.x,
+                                            track_w,
+                                            FLYOUT_VOL_MIN,
+                                            FLYOUT_VOL_MAX,
+                                        ),
+                                    }
+                                }))
+                                .on_pointer_moved(ctx.callback(move |ev: PointerEventInfo| {
+                                    let is_active = *drag_move.borrow()
+                                        == Some(SliderDragState {
+                                            slider_id,
+                                            pointer_id: ev.pointer_id,
+                                        });
+                                    if !is_active {
+                                        return FlyoutMsg::Noop;
+                                    }
+                                    if !ev.is_left_button_pressed && !ev.is_captured {
+                                        *drag_move.borrow_mut() = None;
+                                        return FlyoutMsg::Noop;
+                                    }
+                                    FlyoutMsg::SetVolume {
+                                        id,
+                                        value: slider_x_to_value(
+                                            ev.x,
+                                            track_w,
+                                            FLYOUT_VOL_MIN,
+                                            FLYOUT_VOL_MAX,
+                                        ),
+                                    }
+                                }))
+                                .on_pointer_released(ctx.callback(move |ev: PointerEventInfo| {
+                                    let mut slot = drag_up.borrow_mut();
+                                    if *slot
+                                        == Some(SliderDragState {
+                                            slider_id,
+                                            pointer_id: ev.pointer_id,
+                                        })
+                                    {
+                                        *slot = None;
+                                        return FlyoutMsg::SetVolume {
+                                            id,
+                                            value: slider_x_to_value(
+                                                ev.x,
+                                                track_w,
+                                                FLYOUT_VOL_MIN,
+                                                FLYOUT_VOL_MAX,
+                                            ),
+                                        };
+                                    }
+                                    FlyoutMsg::Noop
+                                }))
+                                .on_pointer_capture_lost(ctx.callback(move |()| {
+                                    let mut slot = drag_lost.borrow_mut();
+                                    if slot.is_some_and(|d| d.slider_id == slider_id) {
+                                        *slot = None;
+                                    }
+                                    FlyoutMsg::Noop
+                                }))
+                                .on_pointer_canceled(ctx.callback(move |()| {
+                                    let mut slot = drag_cancel.borrow_mut();
+                                    if slot.is_some_and(|d| d.slider_id == slider_id) {
+                                        *slot = None;
+                                    }
+                                    FlyoutMsg::Noop
+                                }))
+                                .on_preview_key_down(RoutedCallback::new(
+                                    move |ev: KeyEventInfo| {
+                                        if let Some(next) = slider_key_step(
+                                            ev.key,
+                                            ev.modifiers,
+                                            vol_pct,
+                                            FLYOUT_VOL_MIN,
+                                            FLYOUT_VOL_MAX,
+                                        ) {
+                                            key_cb.call(next);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
                                 ))
                                 .content(
-                                    FontIcon::new()
-                                        .glyph(if muted { "\u{E74F}" } else { "\u{E767}" })
-                                        .font_size(14.0)
-                                        .foreground(if muted { muted_fg } else { label_fg }),
+                                    Canvas::new()
+                                        .width(track_w)
+                                        .height(20.0)
+                                        .is_hit_test_visible(false)
+                                        .children((
+                                            Rectangle::new()
+                                                .width(left_w)
+                                                .height(4.0)
+                                                .radius_x(2.0)
+                                                .radius_y(2.0)
+                                                .fill(fill_col)
+                                                .canvas_left(0.0)
+                                                .canvas_top(8.0),
+                                            Rectangle::new()
+                                                .width(right_w)
+                                                .height(4.0)
+                                                .radius_x(2.0)
+                                                .radius_y(2.0)
+                                                .fill(track_col)
+                                                .canvas_left(left_w)
+                                                .canvas_top(8.0),
+                                            Rectangle::new()
+                                                .width(1.0)
+                                                .height(8.0)
+                                                .fill(divider_bg)
+                                                .canvas_left(tick_100_x - 0.5)
+                                                .canvas_top(6.0),
+                                            Border::new()
+                                                .width(FLYOUT_THUMB_D)
+                                                .height(FLYOUT_THUMB_D)
+                                                .corner_radius(FLYOUT_THUMB_D / 2.0)
+                                                .background(if muted {
+                                                    Color {
+                                                        a: 180,
+                                                        r: 150,
+                                                        g: 154,
+                                                        b: 162,
+                                                    }
+                                                } else {
+                                                    accent
+                                                })
+                                                .border_brush(Color {
+                                                    a: 255,
+                                                    r: 240,
+                                                    g: 242,
+                                                    b: 246,
+                                                })
+                                                .border_thickness(1.5)
+                                                .canvas_left(thumb_x)
+                                                .canvas_top(4.0),
+                                        )),
                                 )
-                                .grid_column(3),
-                        ))
-                        .into()
-                })
-                .collect();
+                                .grid_column(1)
+                        },
+                        TextBlock::new()
+                            .text(pct_text)
+                            .font_size(11.5)
+                            .foreground(if muted { muted_fg } else { value_fg })
+                            .horizontal_alignment(HorizontalAlignment::Right)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(2),
+                        Border::new()
+                            .background(if muted {
+                                Color {
+                                    a: 42,
+                                    r: 236,
+                                    g: 83,
+                                    b: 86,
+                                }
+                            } else {
+                                Color {
+                                    a: 0,
+                                    r: 0,
+                                    g: 0,
+                                    b: 0,
+                                }
+                            })
+                            .corner_radius(6.0)
+                            .padding(4.0)
+                            .pointer_cursor(InputSystemCursorShape::Hand)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .on_pointer_pressed(
+                                ctx.callback(move |_: PointerEventInfo| FlyoutMsg::ToggleMute(id)),
+                            )
+                            .content(
+                                FontIcon::new()
+                                    .glyph(if muted { "\u{E74F}" } else { "\u{E767}" })
+                                    .font_size(14.0)
+                                    .foreground(if muted { muted_fg } else { label_fg }),
+                            )
+                            .grid_column(3),
+                    ))
+                    .into()
+            })
+            .collect();
+
+        let scale_row = Grid::new()
+            .columns([
+                GridLength::Pixel(FLYOUT_LABEL_W),
+                GridLength::Pixel(FLYOUT_TRACK_W),
+                GridLength::Pixel(FLYOUT_VALUE_W),
+                GridLength::Pixel(FLYOUT_MUTE_W),
+            ])
+            .column_spacing(FLYOUT_COL_GAP)
+            .children((Canvas::new()
+                .width(FLYOUT_TRACK_W)
+                .height(14.0)
+                .is_hit_test_visible(false)
+                .children((
+                    TextBlock::new()
+                        .text("0")
+                        .font_size(10.0)
+                        .foreground(label_fg)
+                        .canvas_left(0.0)
+                        .canvas_top(0.0),
+                    TextBlock::new()
+                        .text("100%")
+                        .font_size(10.0)
+                        .foreground(label_fg)
+                        .width(32.0)
+                        .text_alignment(TextAlignment::Center)
+                        .canvas_left((tick_100_x - 16.0).max(0.0))
+                        .canvas_top(0.0),
+                    TextBlock::new()
+                        .text("150%")
+                        .font_size(10.0)
+                        .foreground(label_fg)
+                        .width(34.0)
+                        .text_alignment(TextAlignment::Right)
+                        .canvas_left(FLYOUT_TRACK_W - 34.0)
+                        .canvas_top(0.0),
+                ))
+                .grid_column(1),));
 
         let header = Grid::new()
             .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
@@ -10941,7 +12147,7 @@ impl Component for TrayFlyout {
                     .grid_column(2),
             ));
 
-        let _ = (panel_bg, divider_bg);
+        let _ = panel_bg;
         let footer = StackPanel::new().spacing(2.0).children((
             TextBlock::new()
                 .text("Click: quick panel · Double-click: open window")
@@ -10953,13 +12159,14 @@ impl Component for TrayFlyout {
                 .foreground(label_fg),
         ));
         let body = Border::new()
-            .padding(14.0)
+            .padding(FLYOUT_PADDING)
             .pointer_cursor(InputSystemCursorShape::Arrow)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
             .content(StackPanel::new().spacing(8.0).children((
                 header,
                 StackPanel::new().spacing(4.0).children(rows),
+                scale_row,
                 footer,
             )));
 
@@ -10971,13 +12178,13 @@ impl Component for TrayFlyout {
         let mut visuals = WindowVisuals::new()
             .backdrop(SystemBackdrop::Acrylic)
             .theme(theme)
-            .client_size(324.0, 348.0)
+            .client_size(FLYOUT_CLIENT_W, FLYOUT_CLIENT_H)
             .always_on_top(true)
             .minimizable(false)
             .maximizable(false);
         if let Some(pt) = input.flyout_anchor {
             visuals = visuals
-                .initial_position(ScreenPoint::new((pt.x - 288).max(16), (pt.y - 372).max(16)));
+                .initial_position(ScreenPoint::new((pt.x - 312).max(16), (pt.y - 380).max(16)));
         }
         if let Some(icon_path) = ensure_accent_ico(config.accent_rgb) {
             visuals = visuals.icon(icon_path);
@@ -11052,6 +12259,10 @@ impl Application for RustMixApp {
             stage: "Starting audio engine...".to_string(),
             started_at: t0,
             ready_runtime: None,
+            ready_controls: None,
+            ready_mic_config: None,
+            attach_complete: false,
+            apply_master_pending: false,
         }));
 
         // Spawn WASAPI + device enumeration + parallel 5-device USB/IP attach
@@ -11316,32 +12527,31 @@ impl Application for RustMixApp {
                             Ok((mut host, controls)) => {
                                 let virt_ms = t_virt.elapsed().as_millis();
                                 let startup_cb = std::sync::Arc::clone(&startup_bg);
-                                let ctrl_cb = host.controls();
                                 let t_attach_all = Instant::now();
                                 host.attach_all_in_background(move |done, total, name| {
                                     let wall_ms = t_attach_all.elapsed().as_millis();
                                     log_line(&format!(
                                         "[startup] attach {done}/{total}: {name} [wall={wall_ms} ms]"
                                     ));
-                                    if done >= total {
-                                        ctrl_cb.set_master_gain(target_master_gain);
-                                        ctrl_cb.set_master_mute(target_master_muted);
-                                        log_line(&format!(
-                                            "[startup] unmuted_after_attach master={:.0}% muted={target_master_muted} [wall={wall_ms} ms]",
-                                            target_master_gain * 100.0
-                                        ));
-                                    }
                                     if let Ok(mut st) = startup_cb.lock() {
                                         if done >= total {
-                                            st.stage = format!(
-                                                "Virtual devices: {done}/{total} attached ({wall_ms} ms)"
+                                            mark_attach_finished(
+                                                &mut st,
+                                                format!(
+                                                    "Virtual devices: {done}/{total} attached ({wall_ms} ms)"
+                                                ),
                                             );
-                                            st.in_progress = false;
                                         } else {
                                             st.stage = format!(
                                                 "Attaching virtual devices ({done}/{total}): {name}"
                                             );
                                         }
+                                    }
+                                    if done >= total {
+                                        ATTACH_COMPLETE_PENDING.store(true, Ordering::Release);
+                                        log_line(&format!(
+                                            "[startup] attach_complete_signal_sent [wall={wall_ms} ms]"
+                                        ));
                                     }
                                 });
                                 let msg = format!(
@@ -11417,6 +12627,10 @@ impl Application for RustMixApp {
                     if let Ok(mut st) = startup_bg.lock() {
                         st.stage = virtual_status.clone();
                         st.in_progress = false;
+                        st.ready_controls = virtual_host.as_ref().map(VirtualAudioHost::controls);
+                        st.ready_mic_config = dsp
+                            .as_ref()
+                            .map(|d| std::sync::Arc::clone(&d.mic_config));
                         st.ready_runtime = Some(AudioRuntime {
                             audio,
                             virtual_host,
@@ -11425,6 +12639,9 @@ impl Application for RustMixApp {
                             status: status_text,
                         });
                     }
+                    // Signal the UI thread so tray-only mode immediately replays any
+                    // pre-ready edits (leaving Master silent until `attach_complete`).
+                    ATTACH_COMPLETE_PENDING.store(true, Ordering::Release);
                 });
         }
 
@@ -11433,11 +12650,14 @@ impl Application for RustMixApp {
             config.start_in_background || std::env::args().any(|a| a == "--background");
         let shared = Rc::new(RefCell::new(SharedAudio {
             runtime: None,
+            live_controls: None,
+            live_mic_config: None,
             startup,
             channels,
             states,
             config,
-            pending_flyout_changes: Vec::new(),
+            state_rev: 0,
+            pending_audio_sync: Vec::new(),
         }));
 
         // Register UI-thread poll timer for single-instance focus requests
@@ -11529,71 +12749,27 @@ impl Application for RustMixApp {
             AppMsg::SyncFromWindow => {
                 self.rev = self.rev.wrapping_add(1);
             }
+            AppMsg::AttachComplete => {
+                let (wake_window, applied_headless) = handle_headless_attach_complete(&self.shared);
+                if let Some((m_vol, m_muted)) = applied_headless {
+                    log_line(&format!(
+                        "[startup] unmuted_after_attach_headless master={:.0}% muted={m_muted}",
+                        m_vol * 100.0
+                    ));
+                }
+                if wake_window {
+                    self.rev = self.rev.wrapping_add(1);
+                }
+            }
             AppMsg::FlushConfig => {
                 self.flush_config_now();
             }
             AppMsg::FlyoutVolume { id, value } => {
-                #[allow(clippy::cast_possible_truncation)]
-                let vol = (value / 100.0).clamp(0.0, 1.5) as f32;
-                let mut shared = self.shared.borrow_mut();
-                if let Some(state) = shared.states.iter_mut().find(|s| s.id == id) {
-                    state.set_volume(vol.min(1.0));
-                }
-                shared.config.channel_volumes.insert(id, vol);
-                if let Some(rt) = shared.runtime.as_ref() {
-                    if let Some(host) = rt.virtual_host.as_ref() {
-                        let ctrl = host.controls();
-                        match id {
-                            ChannelId::Master => ctrl.set_master_gain(vol),
-                            _ => {
-                                if let Some(rv) = to_virtual_channel(id) {
-                                    ctrl.set_channel_gain(rv, vol);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    shared
-                        .pending_flyout_changes
-                        .push((id, Some(vol.min(1.0)), None));
-                }
-                mark_config_dirty();
+                let _ = apply_shared_channel_volume(&self.shared, id, value);
                 self.rev = self.rev.wrapping_add(1);
             }
             AppMsg::FlyoutToggleMute(id) => {
-                let mut shared = self.shared.borrow_mut();
-                let mut new_muted = false;
-                if let Some(state) = shared.states.iter_mut().find(|s| s.id == id) {
-                    state.muted = !state.muted;
-                    new_muted = state.muted;
-                }
-                shared.config.channel_mutes.insert(id, new_muted);
-                if let Some(rt) = shared.runtime.as_ref() {
-                    if let Some(host) = rt.virtual_host.as_ref() {
-                        let ctrl = host.controls();
-                        match id {
-                            ChannelId::Master => ctrl.set_master_mute(new_muted),
-                            _ => {
-                                if let Some(rv) = to_virtual_channel(id) {
-                                    ctrl.set_channel_mute(rv, new_muted);
-                                }
-                            }
-                        }
-                    }
-                    if id == ChannelId::Mic
-                        && let Some(dsp) = rt.dsp.as_ref()
-                        && let Ok(mut cfg) = dsp.mic_config.lock()
-                    {
-                        cfg.muted = new_muted;
-                        drop(cfg);
-                        dsp.mark_mic_dirty();
-                    }
-                } else {
-                    shared
-                        .pending_flyout_changes
-                        .push((id, None, Some(new_muted)));
-                }
-                mark_config_dirty();
+                let _ = toggle_shared_channel_mute(&self.shared, id);
                 self.rev = self.rev.wrapping_add(1);
             }
             AppMsg::OpenMain => context.show_window("main"),
@@ -11644,6 +12820,7 @@ impl RustMixApp {
 const CONFIG_DEBOUNCE_MS: u64 = 350;
 static SHOW_MAIN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ATTACH_COMPLETE_PENDING: AtomicBool = AtomicBool::new(false);
 static CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
 static KEEPALIVE_HIDDEN: AtomicBool = AtomicBool::new(false);
 
@@ -12333,6 +13510,13 @@ fn register_app_poll_timer(sender: LocalSender<AppMsg>) {
             APP_SENDER.with(|slot| {
                 if let Some(tx) = slot.borrow().as_ref() {
                     let _ = tx.send(AppMsg::Quit);
+                }
+            });
+        }
+        if ATTACH_COMPLETE_PENDING.swap(false, Ordering::AcqRel) {
+            APP_SENDER.with(|slot| {
+                if let Some(tx) = slot.borrow().as_ref() {
+                    let _ = tx.send(AppMsg::AttachComplete);
                 }
             });
         }
