@@ -8366,20 +8366,14 @@ impl Component for RustMixWinUi {
                 .children(layers)
                 .into()
         };
-        let final_root: View = if dev_bar::IS_DEV_BUILD {
+        if dev_bar::IS_DEV_BUILD {
+            ctx.window_title("");
             Grid::new()
-                .rows([
-                    GridLength::Pixel(dev_bar::DEV_BAR_HEIGHT),
-                    GridLength::Star(1.0),
-                ])
+                .rows([GridLength::Auto, GridLength::Star(1.0)])
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .vertical_alignment(VerticalAlignment::Stretch)
                 .children((
-                    Border::new()
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .vertical_alignment(VerticalAlignment::Stretch)
-                        .grid_row(0)
-                        .content(self.build_dev_bar(ctx)),
+                    self.build_dev_titlebar(ctx).grid_row(0),
                     Border::new()
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .vertical_alignment(VerticalAlignment::Stretch)
@@ -8388,102 +8382,233 @@ impl Component for RustMixWinUi {
                 ))
                 .into()
         } else {
-            app_root
-        };
-        ctx.window_frame("", final_root)
+            ctx.window_frame("", app_root)
+        }
     }
 }
 
 impl RustMixWinUi {
-    fn build_dev_bar(&self, ctx: &ViewContext<Self>) -> View {
+    fn build_dev_titlebar(&self, ctx: &ViewContext<Self>) -> TitleBar {
         let info = dev_bar::build_info();
         let accent = self.accent_color();
         let is_dark = self.config.effective_theme() != ThemeMode::Light;
-        let bar_bg = if is_dark {
-            Color {
-                a: 255,
-                r: 26,
-                g: 27,
-                b: 33,
-            }
-        } else {
-            Color {
-                a: 255,
-                r: 243,
-                g: 241,
-                b: 237,
-            }
-        };
-        let bottom_border = Color {
-            a: if is_dark { 85 } else { 72 },
-            r: accent.r,
-            g: accent.g,
-            b: accent.b,
-        };
+
         let badge_bg = Color {
-            a: if is_dark { 48 } else { 32 },
+            a: if is_dark { 36 } else { 24 },
             r: accent.r,
             g: accent.g,
             b: accent.b,
         };
         let badge_border = Color {
-            a: if is_dark { 170 } else { 150 },
+            a: if is_dark { 130 } else { 115 },
             r: accent.r,
             g: accent.g,
             b: accent.b,
         };
-        let meta_fg = if is_dark {
+        let chip_bg = if is_dark {
             Color {
-                a: 215,
-                r: 216,
-                g: 220,
-                b: 228,
+                a: 18,
+                r: 255,
+                g: 255,
+                b: 255,
             }
         } else {
             Color {
-                a: 225,
-                r: 58,
-                g: 62,
-                b: 72,
+                a: 12,
+                r: 0,
+                g: 0,
+                b: 0,
+            }
+        };
+        let chip_border = if is_dark {
+            Color {
+                a: 28,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
+        } else {
+            Color {
+                a: 22,
+                r: 0,
+                g: 0,
+                b: 0,
+            }
+        };
+        let primary_fg = if is_dark {
+            Color {
+                a: 235,
+                r: 238,
+                g: 240,
+                b: 246,
+            }
+        } else {
+            Color {
+                a: 235,
+                r: 28,
+                g: 32,
+                b: 40,
+            }
+        };
+        let muted_fg = if is_dark {
+            Color {
+                a: 175,
+                r: 196,
+                g: 202,
+                b: 214,
+            }
+        } else {
+            Color {
+                a: 185,
+                r: 72,
+                g: 78,
+                b: 90,
             }
         };
 
-        let identity = dev_bar::format_bar_identity(info);
-        let feedback = self.dev_copy_feedback;
-        let (btn_glyph, btn_label, btn_bg, btn_border, btn_fg) = match feedback {
+        let make_chip = |glyph: Option<&'static str>, text: String, fg: Color| -> View {
+            let mut items: Vec<View> = Vec::with_capacity(2);
+            if let Some(g) = glyph {
+                items.push(
+                    FontIcon::new()
+                        .glyph(g)
+                        .font_size(10.5)
+                        .foreground(muted_fg)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .into(),
+                );
+            }
+            items.push(
+                TextBlock::new()
+                    .text(text)
+                    .font_size(11.0)
+                    .foreground(fg)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .into(),
+            );
+            Border::new()
+                .height(22.0)
+                .corner_radius(5.0)
+                .background(chip_bg)
+                .border_brush(chip_border)
+                .border_thickness(1.0)
+                .padding(windows_reactor::Thickness::new(7.0, 0.0, 7.0, 0.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(5.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children(items),
+                )
+                .into()
+        };
+
+        let branch = if info.branch.trim().is_empty() {
+            "local"
+        } else {
+            info.branch.trim()
+        };
+        let commit = if info.commit.trim().is_empty() {
+            "unknown"
+        } else {
+            info.commit.trim()
+        };
+
+        let mut left_items: Vec<View> = vec![
+            Border::new()
+                .height(22.0)
+                .corner_radius(5.0)
+                .background(badge_bg)
+                .border_brush(badge_border)
+                .border_thickness(1.0)
+                .padding(windows_reactor::Thickness::new(8.0, 0.0, 8.0, 0.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(6.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            Ellipse::new()
+                                .width(6.0)
+                                .height(6.0)
+                                .fill(accent)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            TextBlock::new()
+                                .text("Test build")
+                                .font_size(11.0)
+                                .foreground(accent)
+                                .vertical_alignment(VerticalAlignment::Center),
+                        )),
+                )
+                .into(),
+        ];
+        if !info.pr.trim().is_empty() {
+            let pr_label = format!("PR #{}", info.pr.trim().trim_start_matches('#'));
+            left_items.push(
+                Border::new()
+                    .height(22.0)
+                    .corner_radius(5.0)
+                    .background(chip_bg)
+                    .border_brush(chip_border)
+                    .border_thickness(1.0)
+                    .padding(windows_reactor::Thickness::new(7.0, 0.0, 7.0, 0.0))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(
+                        TextBlock::new()
+                            .text(pr_label)
+                            .font_size(11.0)
+                            .foreground(primary_fg)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )
+                    .into(),
+            );
+        }
+        left_items.push(make_chip(Some("\u{E943}"), branch.to_owned(), primary_fg));
+        left_items.push(make_chip(None, commit.to_owned(), muted_fg));
+
+        let left_header = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(6.0)
+            .margin(windows_reactor::Thickness::new(10.0, 0.0, 0.0, 0.0))
+            .vertical_alignment(VerticalAlignment::Center)
+            .children(left_items);
+
+        let (btn_glyph, btn_label, btn_bg, btn_border, btn_fg) = match self.dev_copy_feedback {
             Some((true, _)) => (
                 "\u{E73E}",
                 "Copied!",
                 Color {
-                    a: if is_dark { 48 } else { 34 },
+                    a: if is_dark { 46 } else { 30 },
                     r: 56,
                     g: 178,
                     b: 104,
                 },
                 Color {
-                    a: 180,
+                    a: 175,
                     r: 56,
                     g: 178,
                     b: 104,
                 },
                 Color {
                     a: 255,
-                    r: if is_dark { 132 } else { 28 },
-                    g: if is_dark { 224 } else { 126 },
-                    b: if is_dark { 164 } else { 66 },
+                    r: if is_dark { 118 } else { 28 },
+                    g: if is_dark { 222 } else { 126 },
+                    b: if is_dark { 154 } else { 66 },
                 },
             ),
             Some((false, _)) => (
                 "\u{E783}",
                 "Copy failed",
                 Color {
-                    a: if is_dark { 52 } else { 34 },
+                    a: if is_dark { 48 } else { 30 },
                     r: 236,
                     g: 83,
                     b: 86,
                 },
                 Color {
-                    a: 185,
+                    a: 175,
                     r: 236,
                     g: 83,
                     b: 86,
@@ -8508,88 +8633,32 @@ impl RustMixWinUi {
                         }
                     } else {
                         Color {
-                            a: 22,
+                            a: 24,
                             r: 0,
                             g: 0,
                             b: 0,
                         }
                     }
-                } else if is_dark {
-                    Color {
-                        a: 18,
-                        r: 255,
-                        g: 255,
-                        b: 255,
-                    }
                 } else {
-                    Color {
-                        a: 12,
-                        r: 0,
-                        g: 0,
-                        b: 0,
-                    }
+                    chip_bg
                 },
                 if self.hovered_dev_copy {
                     badge_border
-                } else if is_dark {
-                    Color {
-                        a: 48,
-                        r: 255,
-                        g: 255,
-                        b: 255,
-                    }
                 } else {
-                    Color {
-                        a: 36,
-                        r: 0,
-                        g: 0,
-                        b: 0,
-                    }
+                    chip_border
                 },
-                meta_fg,
+                primary_fg,
             ),
         };
 
-        let left_group = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(10.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(0)
-            .children((
-                Border::new()
-                    .background(badge_bg)
-                    .border_brush(badge_border)
-                    .border_thickness(1.0)
-                    .corner_radius(4.0)
-                    .padding(windows_reactor::Thickness::new(6.0, 1.0, 6.0, 1.0))
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .content(
-                        TextBlock::new()
-                            .text("TEST BUILD")
-                            .font_size(10.0)
-                            .foreground(accent)
-                            .vertical_alignment(VerticalAlignment::Center),
-                    ),
-                TextBlock::new()
-                    .text(identity)
-                    .font_size(11.5)
-                    .foreground(meta_fg)
-                    .vertical_alignment(VerticalAlignment::Center),
-            ));
-
-        let copy_btn = Border::new()
-            .height(20.0)
-            .corner_radius(4.0)
+        let copy_pill = Border::new()
+            .height(22.0)
+            .corner_radius(5.0)
             .background(btn_bg)
             .border_brush(btn_border)
             .border_thickness(1.0)
             .padding(windows_reactor::Thickness::new(8.0, 0.0, 8.0, 0.0))
             .vertical_alignment(VerticalAlignment::Center)
-            .pointer_cursor(InputSystemCursorShape::Arrow)
-            .on_pointer_entered(ctx.callback(|_: PointerEventInfo| Msg::HoverDevCopy(true)))
-            .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Msg::HoverDevCopy(false)))
-            .on_pointer_pressed(ctx.callback(|_: PointerEventInfo| Msg::CopyDevLogs))
-            .grid_column(1)
             .content(
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
@@ -8598,7 +8667,7 @@ impl RustMixWinUi {
                     .children((
                         FontIcon::new()
                             .glyph(btn_glyph)
-                            .font_size(11.0)
+                            .font_size(10.5)
                             .foreground(btn_fg)
                             .vertical_alignment(VerticalAlignment::Center),
                         TextBlock::new()
@@ -8609,34 +8678,24 @@ impl RustMixWinUi {
                     )),
             );
 
-        Grid::new()
-            .rows([GridLength::Star(1.0), GridLength::Pixel(1.0)])
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .vertical_alignment(VerticalAlignment::Stretch)
-            .children((
-                Border::new()
-                    .background(bar_bg)
-                    .padding(windows_reactor::Thickness::new(12.0, 0.0, 12.0, 0.0))
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .vertical_alignment(VerticalAlignment::Stretch)
-                    .grid_row(0)
-                    .content(
-                        Grid::new()
-                            .columns([GridLength::Star(1.0), GridLength::Auto])
-                            .column_spacing(12.0)
-                            .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .children((left_group, copy_btn)),
-                    ),
-                Rectangle::new()
-                    .height(1.0)
-                    .fill(bottom_border)
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .vertical_alignment(VerticalAlignment::Bottom)
-                    .is_hit_test_visible(false)
-                    .grid_row(1),
-            ))
-            .into()
+        let right_header = Button::new()
+            .height(22.0)
+            .padding(0.0)
+            .margin(windows_reactor::Thickness::new(0.0, 0.0, 4.0, 0.0))
+            .background(Color {
+                a: 0,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
+            .vertical_alignment(VerticalAlignment::Center)
+            .on_click(ctx.message(Msg::CopyDevLogs))
+            .content(copy_pill);
+
+        TitleBar::new()
+            .preferred_height(WindowTitleBarHeight::Tall)
+            .left_header(left_header)
+            .right_header(right_header)
     }
 }
 

@@ -5,18 +5,15 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Fixed height reserved by the slim dev top bar when visible (in DIPs).
-pub const DEV_BAR_HEIGHT: f64 = 28.0;
-
 /// Maximum amount of trailing log bytes copied to the clipboard.
 pub const MAX_CLIPBOARD_LOG_BYTES: usize = 256 * 1024;
 
 /// True only for development/test builds (disabled in production/main builds).
 pub const IS_DEV_BUILD: bool = cfg!(dev_build);
 
-/// Layout height reserved at the top of the main window (`0.0` in production builds).
+/// Extra layout height added below the native titlebar (`0.0` because the dev bar lives inside it).
 pub const fn reserved_height() -> f64 {
-    if IS_DEV_BUILD { DEV_BAR_HEIGHT } else { 0.0 }
+    0.0
 }
 
 /// Compile-time build identity emitted by `build.rs`.
