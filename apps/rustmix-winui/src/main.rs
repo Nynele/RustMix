@@ -8557,7 +8557,7 @@ impl RustMixWinUi {
     fn build_copy_logs_caption_control(&self, ctx: &ViewContext<Self>, height: f64) -> View {
         let is_dark = self.config.effective_theme() != ThemeMode::Light;
         let expanded = self.hovered_copy_logs || self.dev_copy_feedback.is_some();
-        let (glyph, label, fg, shift_x, hit_w) = match self.dev_copy_feedback {
+        let (glyph, label, fg) = match self.dev_copy_feedback {
             Some((true, _)) => (
                 "\u{E73E}",
                 "Logs copied",
@@ -8567,8 +8567,6 @@ impl RustMixWinUi {
                     g: if is_dark { 222 } else { 126 },
                     b: if is_dark { 154 } else { 66 },
                 },
-                -82.0,
-                128.0,
             ),
             Some((false, _)) => (
                 "\u{E783}",
@@ -8579,8 +8577,6 @@ impl RustMixWinUi {
                     g: if is_dark { 142 } else { 42 },
                     b: if is_dark { 144 } else { 44 },
                 },
-                -76.0,
-                122.0,
             ),
             None => (
                 "\u{E8C8}",
@@ -8600,44 +8596,56 @@ impl RustMixWinUi {
                         b: 36,
                     }
                 },
-                if self.hovered_copy_logs { -68.0 } else { 0.0 },
-                if self.hovered_copy_logs { 116.0 } else { 48.0 },
             ),
         };
 
-        let icon = Border::new()
+        // Single rigid group: icon + label translate together with zero overlap or clipping.
+        const LABEL_SLOT_W: f64 = 74.0;
+        const GROUP_GAP: f64 = 6.0;
+        const CLOSED_SHIFT_X: f64 = LABEL_SLOT_W + GROUP_GAP; // keeps icon centered at fromRight = 168px
+        let hit_w = if expanded { 122.0 } else { 48.0 };
+
+        let visual_group = Border::new()
+            .height(height)
+            .margin(windows_reactor::Thickness::new(0.0, 0.0, 162.0, 0.0))
             .horizontal_alignment(HorizontalAlignment::Right)
             .vertical_alignment(VerticalAlignment::Center)
-            .margin(windows_reactor::Thickness::new(0.0, 0.0, 18.0, 0.0))
             .is_hit_test_visible(false)
-            .translation(shift_x, 0.0)
-            .translation_transition(Duration::from_millis(200))
+            .translation(if expanded { 0.0 } else { CLOSED_SHIFT_X }, 0.0)
+            .translation_transition(Duration::from_millis(210))
             .content(
-                FontIcon::new()
-                    .glyph(glyph)
-                    .font_size(12.0)
-                    .foreground(fg)
-                    .vertical_alignment(VerticalAlignment::Center),
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(GROUP_GAP)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        FontIcon::new()
+                            .glyph(glyph)
+                            .font_size(12.0)
+                            .foreground(fg)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        Border::new()
+                            .width(LABEL_SLOT_W)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .opacity(if expanded { 1.0 } else { 0.0 })
+                            .opacity_transition(Duration::from_millis(if expanded {
+                                180
+                            } else {
+                                70
+                            }))
+                            .content(
+                                TextBlock::new()
+                                    .text(label)
+                                    .font_size(11.5)
+                                    .foreground(fg)
+                                    .horizontal_alignment(HorizontalAlignment::Left)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                            ),
+                    )),
             );
 
-        let label_view = Border::new()
-            .horizontal_alignment(HorizontalAlignment::Right)
-            .vertical_alignment(VerticalAlignment::Center)
-            .margin(windows_reactor::Thickness::new(0.0, 0.0, 16.0, 0.0))
-            .is_hit_test_visible(false)
-            .translation(if expanded { 0.0 } else { 14.0 }, 0.0)
-            .translation_transition(Duration::from_millis(200))
-            .opacity(if expanded { 1.0 } else { 0.0 })
-            .opacity_transition(Duration::from_millis(if expanded { 170 } else { 85 }))
-            .content(
-                TextBlock::new()
-                    .text(label)
-                    .font_size(11.5)
-                    .foreground(fg)
-                    .vertical_alignment(VerticalAlignment::Center),
-            );
-
-        Border::new()
+        // Separate hit target so resizing it never clips the animated label.
+        let hit_box = Border::new()
             .width(hit_w)
             .height(height)
             .margin(windows_reactor::Thickness::new(0.0, 0.0, 144.0, 0.0))
@@ -8652,13 +8660,12 @@ impl RustMixWinUi {
             .pointer_cursor(InputSystemCursorShape::Arrow)
             .on_pointer_entered(ctx.callback(|_: PointerEventInfo| Msg::HoverCopyLogs(true)))
             .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Msg::HoverCopyLogs(false)))
-            .on_pointer_pressed(ctx.callback(|_: PointerEventInfo| Msg::CopyDevLogs))
-            .content(
-                Grid::new()
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .vertical_alignment(VerticalAlignment::Stretch)
-                    .children((label_view, icon)),
-            )
+            .on_pointer_pressed(ctx.callback(|_: PointerEventInfo| Msg::CopyDevLogs));
+
+        Grid::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .children((visual_group, hit_box))
             .into()
     }
 }
