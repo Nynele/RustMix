@@ -15976,7 +15976,10 @@ mod fader_drag_tests {
                 .iter()
                 .any(|h| h.name == out_b.name && h.connected)
         );
+    }
+}
 
+#[cfg(test)]
 mod device_notification_tests {
     use super::*;
 
@@ -16002,4 +16005,5 @@ mod device_notification_tests {
         );
         assert!(t_es.contains("Micrófono"));
         assert!(b_es.contains("Headset"));
-        assert!(b_es.contains("USB"));
+        assert!(b_es.contains("USB"));    }
+}
