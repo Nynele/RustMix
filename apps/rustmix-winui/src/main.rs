@@ -2220,8 +2220,9 @@ impl RustMixWinUi {
                     &self.defaults,
                 ));
         let (bar_bg, badge, inner_opt): (Color, Color, Option<View>) = if show_startup {
-            let (stage, elapsed_ms) =
+            let (raw_stage, elapsed_ms) =
                 startup_info.unwrap_or_else(|| ("Virtual devices ready".to_owned(), 0));
+            let stage = localize_startup_stage(&raw_stage, self.config.language);
             let accent = self.accent_color();
             let bar_bg = Color {
                 a: if self.config.dark_mode { 40 } else { 26 },
@@ -5432,7 +5433,7 @@ impl RustMixWinUi {
                 };
                 (
                     info.tag.clone(),
-                    self.config.update_channel.label().to_owned(),
+                    localize_update_channel(self.config.update_channel, lang).to_owned(),
                     if info.setup_size > 0 {
                         format!("{mb:.1} MB")
                     } else {
@@ -5444,7 +5445,7 @@ impl RustMixWinUi {
             } else {
                 (
                     format!("v{}", env!("CARGO_PKG_VERSION")),
-                    self.config.update_channel.label().to_owned(),
+                    localize_update_channel(self.config.update_channel, lang).to_owned(),
                     lang.tr("Up to date", "Actualizado").to_owned(),
                     installed_changelog_notes(lang).to_owned(),
                     false,
@@ -9214,95 +9215,98 @@ impl Component for RustMixWinUi {
                 b: 0,
             }
         };
-        let make_nav_row =
-            |tag: &'static str, label: &'static str, glyph: &'static str, target: Page| -> View {
-                let selected = self.page == target;
-                let hovered = self.hovered_nav == Some(tag);
-                let hover_bg = if is_dark {
+        let make_nav_row = |tag: &'static str,
+                            label: &'static str,
+                            glyph: &'static str,
+                            target: Page|
+         -> View {
+            let selected = self.page == target;
+            let hovered = self.hovered_nav == Some(tag);
+            let hover_bg = if is_dark {
+                Color {
+                    a: 15,
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                }
+            } else {
+                Color {
+                    a: 11,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                }
+            };
+            let icon = FontIcon::new()
+                .glyph(glyph)
+                .font_size(15.0)
+                .foreground(if selected {
+                    accent
+                } else if hovered {
                     Color {
-                        a: 15,
-                        r: 255,
-                        g: 255,
-                        b: 255,
+                        a: 235,
+                        r: accent.r,
+                        g: accent.g,
+                        b: accent.b,
                     }
                 } else {
-                    Color {
-                        a: 11,
-                        r: 0,
-                        g: 0,
-                        b: 0,
-                    }
-                };
-                let icon = FontIcon::new()
-                    .glyph(glyph)
-                    .font_size(15.0)
-                    .foreground(if selected {
-                        accent
-                    } else if hovered {
+                    nav_fg
+                })
+                .opacity(if selected || hovered { 1.0 } else { 0.85 })
+                .vertical_alignment(VerticalAlignment::Center);
+            let label_node = Border::new()
+                .opacity(if self.pane_open {
+                    if selected || hovered { 1.0 } else { 0.84 }
+                } else {
+                    0.0
+                })
+                .opacity_transition(Duration::from_millis(90))
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(
+                    TextBlock::new()
+                        .text(label)
+                        .font_size(13.5)
+                        .foreground(nav_fg)
+                        .vertical_alignment(VerticalAlignment::Center),
+                );
+            Border::new()
+                .height(38.0)
+                .corner_radius(6.0)
+                .padding(windows_reactor::Thickness::new(10.0, 0.0, 10.0, 0.0))
+                .background(
+                    if matches!(tag, "tutorial" | "changelog" | "settings" | "update") && selected {
+                        nav_selected_bg
+                    } else if matches!(tag, "tutorial" | "changelog" | "settings" | "update")
+                        && hovered
+                    {
+                        hover_bg
+                    } else {
                         Color {
-                            a: 235,
-                            r: accent.r,
-                            g: accent.g,
-                            b: accent.b,
+                            a: 1,
+                            r: 0,
+                            g: 0,
+                            b: 0,
                         }
-                    } else {
-                        nav_fg
-                    })
-                    .opacity(if selected || hovered { 1.0 } else { 0.85 })
-                    .vertical_alignment(VerticalAlignment::Center);
-                let label_node = Border::new()
-                    .opacity(if self.pane_open {
-                        if selected || hovered { 1.0 } else { 0.84 }
-                    } else {
-                        0.0
-                    })
-                    .opacity_transition(Duration::from_millis(90))
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .content(
-                        TextBlock::new()
-                            .text(label)
-                            .font_size(13.5)
-                            .foreground(nav_fg)
-                            .vertical_alignment(VerticalAlignment::Center),
-                    );
-                Border::new()
-                    .height(38.0)
-                    .corner_radius(6.0)
-                    .padding(windows_reactor::Thickness::new(10.0, 0.0, 10.0, 0.0))
-                    .background(
-                        if matches!(tag, "tutorial" | "settings" | "update") && selected {
-                            nav_selected_bg
-                        } else if matches!(tag, "tutorial" | "settings" | "update") && hovered {
-                            hover_bg
-                        } else {
-                            Color {
-                                a: 1,
-                                r: 0,
-                                g: 0,
-                                b: 0,
-                            }
-                        },
-                    )
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .on_pointer_entered(
-                        ctx.callback(move |_: PointerEventInfo| Msg::HoverNav(Some(tag))),
-                    )
-                    .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Msg::HoverNav(None)))
-                    .on_pointer_pressed(
-                        ctx.callback(move |_: PointerEventInfo| {
-                            Msg::Navigate(Some(tag.to_owned()))
-                        }),
-                    )
-                    .content(
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(11.0)
-                            .horizontal_alignment(HorizontalAlignment::Left)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .children((icon, label_node)),
-                    )
-                    .into()
-            };
+                    },
+                )
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .on_pointer_entered(
+                    ctx.callback(move |_: PointerEventInfo| Msg::HoverNav(Some(tag))),
+                )
+                .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Msg::HoverNav(None)))
+                .on_pointer_pressed(
+                    ctx.callback(move |_: PointerEventInfo| Msg::Navigate(Some(tag.to_owned()))),
+                )
+                .content(
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(11.0)
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((icon, label_node)),
+                )
+                .into()
+        };
 
         let logo_toggle = Border::new()
             .height(40.0)
@@ -14805,6 +14809,49 @@ mod native_tray {
     pub fn remove() {}
 }
 
+fn localize_update_channel(channel: updater::UpdateChannel, lang: AppLanguage) -> &'static str {
+    match channel {
+        updater::UpdateChannel::Stable => lang.tr("Stable", "Estable"),
+        updater::UpdateChannel::Beta => lang.tr("Beta", "Beta"),
+        updater::UpdateChannel::Development => lang.tr("Development", "Desarrollo"),
+    }
+}
+
+fn localize_startup_stage(stage: &str, lang: AppLanguage) -> String {
+    if lang.resolve() != AppLanguage::Spanish {
+        return stage.to_owned();
+    }
+    match stage {
+        "Starting..." => return "Iniciando...".to_owned(),
+        "Starting audio engine..." => return "Iniciando motor de audio...".to_owned(),
+        "Starting virtual audio devices..." => {
+            return "Iniciando dispositivos de audio virtuales...".to_owned();
+        }
+        "Enumerating audio devices..." => return "Enumerando dispositivos de audio...".to_owned(),
+        "Attaching virtual audio devices (5 parallel)..." => {
+            return "Conectando dispositivos de audio virtuales (5 en paralelo)...".to_owned();
+        }
+        "Virtual devices ready" => return "Dispositivos virtuales listos".to_owned(),
+        "Virtual host waiting for WASAPI" => {
+            return "Host virtual esperando a WASAPI".to_owned();
+        }
+        _ => {}
+    }
+    if let Some(rest) = stage.strip_prefix("Virtual devices: ") {
+        let translated = rest.replace(" attached", " conectados");
+        return format!("Dispositivos virtuales: {translated}");
+    }
+    if let Some(rest) = stage.strip_prefix("Virtual host ready (") {
+        if let Some((ms, _)) = rest.split_once("); attaching ") {
+            return format!("Host virtual listo ({ms}); conectando 5/5 dispositivos...");
+        }
+    }
+    if let Some(err) = stage.strip_prefix("Virtual host unavailable: ") {
+        return format!("Host virtual no disponible: {err}");
+    }
+    stage.to_owned()
+}
+
 fn installed_changelog_notes(lang: AppLanguage) -> &'static str {
     if lang.resolve() == AppLanguage::Spanish {
         r"## RustMix v0.2.0-beta.3
@@ -16166,6 +16213,55 @@ mod device_notification_tests {
         let en = installed_changelog_notes(AppLanguage::English);
         assert!(en.contains("What's new"));
         assert!(en.contains("Mixer"));
+    }
+
+    #[test]
+    fn localizes_update_channel_and_startup_stages() {
+        assert_eq!(
+            localize_update_channel(updater::UpdateChannel::Stable, AppLanguage::Spanish),
+            "Estable"
+        );
+        assert_eq!(
+            localize_update_channel(updater::UpdateChannel::Beta, AppLanguage::Spanish),
+            "Beta"
+        );
+        assert_eq!(
+            localize_update_channel(updater::UpdateChannel::Development, AppLanguage::Spanish),
+            "Desarrollo"
+        );
+        assert_eq!(
+            localize_update_channel(updater::UpdateChannel::Stable, AppLanguage::English),
+            "Stable"
+        );
+        assert_eq!(
+            localize_startup_stage("Virtual devices ready", AppLanguage::Spanish),
+            "Dispositivos virtuales listos"
+        );
+        assert_eq!(
+            localize_startup_stage(
+                "Attaching virtual audio devices (5 parallel)...",
+                AppLanguage::Spanish
+            ),
+            "Conectando dispositivos de audio virtuales (5 en paralelo)..."
+        );
+        assert_eq!(
+            localize_startup_stage(
+                "Virtual devices: 5/5 attached (66 ms)",
+                AppLanguage::Spanish
+            ),
+            "Dispositivos virtuales: 5/5 conectados (66 ms)"
+        );
+        assert_eq!(
+            localize_startup_stage(
+                "Virtual host ready (42 ms); attaching 5/5 devices...",
+                AppLanguage::Spanish
+            ),
+            "Host virtual listo (42 ms); conectando 5/5 dispositivos..."
+        );
+        assert_eq!(
+            localize_startup_stage("Virtual devices ready", AppLanguage::English),
+            "Virtual devices ready"
+        );
     }
 
     #[test]
