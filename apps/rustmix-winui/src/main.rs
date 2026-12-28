@@ -486,10 +486,12 @@ enum Msg {
     FaderPointerDown {
         id: ChannelId,
         y: f64,
+        height: f64,
     },
     FaderPointerMove {
         id: ChannelId,
         y: f64,
+        height: f64,
         pressed: bool,
     },
     FaderPointerUp,
@@ -1973,12 +1975,17 @@ impl RustMixWinUi {
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
                     .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
-                        Msg::FaderPointerDown { id: ch_id, y: ev.y }
+                        Msg::FaderPointerDown {
+                            id: ch_id,
+                            y: ev.y,
+                            height: meter_h,
+                        }
                     }))
                     .on_pointer_moved(ctx.callback(move |ev: PointerEventInfo| {
                         Msg::FaderPointerMove {
                             id: ch_id,
                             y: ev.y,
+                            height: meter_h,
                             pressed: ev.is_left_button_pressed,
                         }
                     }))
@@ -6977,11 +6984,9 @@ impl Component for RustMixWinUi {
                     self.editing_vol_text.clear();
                 }
             }
-            Msg::FaderPointerDown { id, y } => {
+            Msg::FaderPointerDown { id, y, height } => {
                 self.dragging_fader = Some(id);
-                let val = fader_y_to_pct_with_height(y, self.current_mixer_fader_height());
-                #[allow(clippy::cast_possible_truncation)]
-                let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
+                let vol = fader_volume_from_pointer(y, height);
                 if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
                     state.set_volume(vol.min(1.0));
                 }
@@ -6990,11 +6995,14 @@ impl Component for RustMixWinUi {
                 save_config = true;
                 sync_app = true;
             }
-            Msg::FaderPointerMove { id, y, pressed } => {
+            Msg::FaderPointerMove {
+                id,
+                y,
+                height,
+                pressed,
+            } => {
                 if self.dragging_fader == Some(id) && pressed {
-                    let val = fader_y_to_pct_with_height(y, self.current_mixer_fader_height());
-                    #[allow(clippy::cast_possible_truncation)]
-                    let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
+                    let vol = fader_volume_from_pointer(y, height);
                     if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
                         state.set_volume(vol.min(1.0));
                     }
@@ -8970,6 +8978,14 @@ fn fader_y_from_pct(pct: f64) -> f64 {
 fn fader_y_to_pct_with_height(y: f64, h: f64) -> f64 {
     let norm = (1.0 - y / h.max(1.0)).clamp(0.0, 1.0);
     norm * 150.0
+}
+
+fn fader_volume_from_pointer(y: f64, rendered_height: f64) -> f32 {
+    let val = fader_y_to_pct_with_height(y, rendered_height);
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        (val / 100.0).clamp(0.0, 1.5) as f32
+    }
 }
 
 fn fader_y_to_pct(y: f64) -> f64 {
@@ -11393,5 +11409,34 @@ mod tests {
             );
             assert_inside_capsule(f_full, MIXER_FADER_TRACK_WIDTH, h);
         }
+    }
+
+    #[test]
+    fn fader_pointer_mapping_uses_rendered_height_when_banner_state_changes() {
+        let banner_h = 260.0;
+        let no_banner_h = banner_h + 76.0;
+        let expected_vol = 0.75_f32;
+        let y_on_banner_rail =
+            fader_y_from_pct_with_height(f64::from(expected_vol) * 100.0, banner_h);
+
+        // Using the captured render-time height preserves the rendered volume without a jump.
+        let mapped_with_rendered_h = fader_volume_from_pointer(y_on_banner_rail, banner_h);
+        assert!(
+            (mapped_with_rendered_h - expected_vol).abs() < 1e-5,
+            "expected {expected_vol}, got {mapped_with_rendered_h}"
+        );
+
+        // Recomputing with the post-transition height would mis-map the pointer event.
+        let mapped_with_live_h = fader_volume_from_pointer(y_on_banner_rail, no_banner_h);
+        assert!(
+            (mapped_with_live_h - expected_vol).abs() > 0.1,
+            "expected banner height mismatch to produce a visible jump, got {mapped_with_live_h}"
+        );
+
+        // Both ends remain clamped to [0.0, 1.5] even if y falls outside the rendered rail.
+        assert_eq!(fader_volume_from_pointer(-10.0, banner_h), 1.5);
+        assert_eq!(fader_volume_from_pointer(banner_h + 10.0, banner_h), 0.0);
+        // Guard against degenerate zero/negative rendered heights.
+        assert_eq!(fader_volume_from_pointer(0.0, 0.0), 1.5);
     }
 }
