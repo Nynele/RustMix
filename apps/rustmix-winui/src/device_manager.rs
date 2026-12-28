@@ -617,12 +617,9 @@ impl DeviceManagerState {
         }
         let list = self.channel_priority.entry(channel).or_default();
         if let Some(pos) = list.iter().position(|n| n.eq_ignore_ascii_case(trimmed)) {
-<<<<<<< HEAD
-=======
             if pos == 0 {
                 return;
             }
->>>>>>> origin/fix/unplug-ui-priority-sync
             let item = list.remove(pos);
             list.insert(0, item);
         } else {
@@ -1164,7 +1161,9 @@ mod tests {
                 .iter()
                 .any(|e| e.name == "Headphones" && e.connected)
         );
+    }
 
+    #[test]
     fn multi_state_duplicates_keep_connected_and_unique() {
         let mut dm = DeviceManagerState::default();
         dm.merge_all_endpoints_with_bus(

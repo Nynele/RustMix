@@ -1453,6 +1453,29 @@ impl RustMixWinUi {
     ///
     /// Runs whenever a device disconnects, reconnects, is excluded/restored, or priority changes.
     /// Keeps `selected_device_idx`, `config.selected_devices`, and the live bridge unified.
+    fn update_cached_device_lists(&mut self, update_playback: bool, update_capture: bool) {
+        if update_playback {
+            apply_cached_device_snapshot(
+                &self.devices,
+                &mut self.cached_playback_names,
+                &mut self.config.cached_playback_devices,
+            );
+            self.config
+                .cached_playback_names
+                .clone_from(&self.cached_playback_names);
+        }
+        if update_capture {
+            apply_cached_device_snapshot(
+                &self.capture_devices,
+                &mut self.cached_capture_names,
+                &mut self.config.cached_capture_devices,
+            );
+            self.config
+                .cached_capture_names
+                .clone_from(&self.cached_capture_names);
+        }
+    }
+
     fn apply_device_manager_priority_all_channels(&mut self) {
         if !self.config.device_manager.auto_switch_fallback {
             return;
@@ -1570,14 +1593,12 @@ impl RustMixWinUi {
         let capture_res = audio.list_capture_devices();
         let defaults_res = audio.check_rustmix_defaults();
 
-        let mut pb_updated = false;
-        let mut cap_updated = false;
         match devices_res {
             Ok(all_devices) => {
                 // Keep only unique real physical outputs in ComboBoxes so virtual RustMix devices
                 // never cause routing loops or bloated/duplicate flyout entries.
                 self.devices = dedup_physical_devices(all_devices);
-                pb_updated = true;
+                playback_ok = true;
             }
             Err(err) => {
                 log_line(&format!("[audio] list_devices failed: {err}"));
@@ -1587,7 +1608,7 @@ impl RustMixWinUi {
         match capture_res {
             Ok(all_capture) => {
                 self.capture_devices = dedup_physical_devices(all_capture);
-                cap_updated = true;
+                capture_ok = true;
             }
             Err(err) => {
                 log_line(&format!("[audio] list_capture_devices failed: {err}"));
@@ -1595,6 +1616,7 @@ impl RustMixWinUi {
         }
 
         if playback_ok || capture_ok {
+            self.update_cached_device_lists(playback_ok, capture_ok);
             let live_playback_names: Option<Vec<String>> =
                 playback_ok.then(|| self.devices.iter().map(|d| d.name.clone()).collect());
             let live_capture_names: Option<Vec<String>> = capture_ok.then(|| {
@@ -2071,7 +2093,7 @@ impl RustMixWinUi {
     }
 
     fn current_mixer_fader_height(&self) -> f64 {
-        current_fader_height_for_banner(self.banner_anim)
+        current_fader_height_for_banner(self.banner_anim > 0.01)
     }
 
     fn start_banner_transition(&mut self, target_visible: bool, context: &ComponentContext<Self>) {
@@ -2131,6 +2153,22 @@ impl RustMixWinUi {
                     .opacity(content_opacity)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
+                        StackPanel::new()
+                            .spacing(2.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .children((
+                                TextBlock::new().text(stage).font_size(13.0),
+                                TextBlock::new()
+                                    .text("Window ready — virtual devices attach in parallel without blocking the UI.")
+                                    .font_size(11.5)
+                                    .opacity(0.78),
+                            ))
+                            .grid_column(0),
+                        TextBlock::new()
+                            .text(format!("{elapsed_ms} ms"))
+                            .font_size(11.5)
+                            .opacity(0.75)
+                            .vertical_alignment(VerticalAlignment::Center)
                             .grid_column(1),
                     ))
                     .into()
@@ -7070,7 +7108,7 @@ fn encode_rgba_png(width: u32, height: u32, raw_scanlines: &[u8]) -> Vec<u8> {
 }
 impl Drop for RustMixWinUi {
     fn drop(&mut self) {
-        self.dragging_fader = None;
+        fader_clear_drag(&mut self.dragging_fader.borrow_mut(), &self.fader_drag_gen);
         self.pull_shared_channel_state();
         self.apply_pending_master_after_attach();
         self.config.capture_states(&self.states);
@@ -7108,7 +7146,7 @@ impl RustMixWinUi {
                 &mut self.states,
                 &mut shared,
                 &mut self.synced_state_rev,
-                self.dragging_fader,
+                self.dragging_fader.borrow().map(|d| d.channel),
                 audio_ready,
             )
         }) else {
@@ -7131,6 +7169,8 @@ impl RustMixWinUi {
         let deferred_drag = {
             let shared = self.shared.borrow();
             self.dragging_fader
+                .borrow()
+                .map(|d| d.channel)
                 .filter(|id| shared.pending_audio_sync.contains(id))
         };
         let channel_ids: Vec<ChannelId> = self.channels.iter().map(|c| c.id).collect();
@@ -7160,7 +7200,10 @@ impl RustMixWinUi {
         }
         let should_apply = {
             let shared = self.shared.borrow();
-            let deferred_master = self.dragging_fader == Some(ChannelId::Master)
+            let deferred_master = self
+                .dragging_fader
+                .borrow()
+                .is_some_and(|d| d.channel == ChannelId::Master)
                 && shared.pending_audio_sync.contains(&ChannelId::Master);
             if deferred_master {
                 false
@@ -8735,8 +8778,6 @@ impl Component for RustMixWinUi {
                     self.config.selected_devices.insert(id, dev.id.clone());
                     if !is_virtual_device(&dev.name) {
                         self.config.device_manager.promote_priority(id, &dev.name);
-<<<<<<< HEAD
-=======
                         // Single physical output bridge follows Master priority; keep all playback
                         // channels aligned so hotplug/restart never reverts the manual selection.
                         if id != ChannelId::Mic {
@@ -8754,7 +8795,6 @@ impl Component for RustMixWinUi {
                                 self.config.selected_devices.insert(ch, dev.id.clone());
                             }
                         }
->>>>>>> origin/fix/unplug-ui-priority-sync
                     }
                     self.config.save();
                     save_config = true;
@@ -8901,9 +8941,13 @@ impl Component for RustMixWinUi {
         if sync_app {
             {
                 let mut shared = self.shared.borrow_mut();
-                let preserved_drag = self.dragging_fader.filter(|id| {
-                    fader_edited != Some(*id) && shared.pending_audio_sync.contains(id)
-                });
+                let preserved_drag = self
+                    .dragging_fader
+                    .borrow()
+                    .map(|d| d.channel)
+                    .filter(|id| {
+                        fader_edited != Some(*id) && shared.pending_audio_sync.contains(id)
+                    });
                 if let Some(edited_id) = fader_edited {
                     shared.pending_audio_sync.retain(|&ch| ch != edited_id);
                 }
@@ -10293,6 +10337,55 @@ const EQ_PAD_BOTTOM: f64 = 18.0;
 
 // Shared Mixer rail dimensions used by BOTH the volume fader line and level meter/visor
 // across all 6 strips (including Master) so both match exactly in width and corner radius.
+
+const MIXER_HEADER_HEIGHT: f64 = 38.0;
+const MIXER_INFOBAR_HEIGHT: f64 = 64.0;
+const MIXER_INFOBAR_GAP: f64 = 12.0;
+const BANNER_ANIM_TICK_MS: u64 = 16;
+const BANNER_ANIM_DURATION_S: f64 = 0.24;
+const BANNER_CONTENT_MIN_ANIM: f64 = 0.62;
+const MIXER_DEVICE_ROW_HEIGHT: f64 = 56.0;
+
+fn eval_banner_anim(from: f64, target: f64, elapsed_s: f64) -> (f64, bool) {
+    let p = (elapsed_s / BANNER_ANIM_DURATION_S).clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return (target, false);
+    }
+    let eased = if target >= from {
+        1.0 - (1.0 - p).powi(3)
+    } else if p < 0.5 {
+        4.0 * p * p * p
+    } else {
+        1.0 - (-2.0 * p + 2.0).powi(3) / 2.0
+    };
+    (from + (target - from) * eased, true)
+}
+
+fn banner_shell_opacity(anim: f64) -> f64 {
+    (anim / BANNER_CONTENT_MIN_ANIM).clamp(0.0, 1.0)
+}
+
+fn banner_content_opacity(anim: f64) -> f64 {
+    ((anim - BANNER_CONTENT_MIN_ANIM) / (1.0 - BANNER_CONTENT_MIN_ANIM)).clamp(0.0, 1.0)
+}
+
+fn banner_occupied_height(anim: f64) -> f64 {
+    (MIXER_INFOBAR_HEIGHT + MIXER_INFOBAR_GAP) * anim.clamp(0.0, 1.0)
+}
+
+const COPY_LOGS_LABEL_W: f64 = 56.0;
+const COPY_LOGS_COPIED_W: f64 = 68.0;
+const COPY_LOGS_FAILED_W: f64 = 64.0;
+
+const fn copy_logs_expanded_hit_width(feedback: Option<(bool, Instant)>) -> f64 {
+    let label_w = match feedback {
+        Some((true, _)) => COPY_LOGS_COPIED_W,
+        Some((false, _)) => COPY_LOGS_FAILED_W,
+        None => COPY_LOGS_LABEL_W,
+    };
+    12.0 + label_w + 6.0 + 12.0 + 22.0
+}
+
 const MIXER_RAIL_WIDTH: f64 = 6.0;
 const MIXER_RAIL_RADIUS: f64 = MIXER_RAIL_WIDTH * 0.5;
 const MIXER_RAIL_BASE_COLOR: Color = Color {
@@ -13769,55 +13862,12 @@ impl Application for RustMixApp {
                                                     "Virtual devices: {done}/{total} attached ({wall_ms} ms)"
                                                 ),
                                             );
-                                // Headless cold-boot recovery: if the persisted physical output
-                                // (e.g. Bluetooth Nothing Headphone (a)) wasn't ready at t=10ms,
-                                // watch for it for up to 60s and rebind automatically even in
-                                // `--background` tray-only mode.
-                                let pref_out_watch = recovery_out_target;
-                                let dm_watch = config_bg.device_manager.clone();
-                                let dsp_watch = controls.clone();
-                                let watch_start = Instant::now();
-                                let _ = std::thread::Builder::new()
-                                    .name("rustmix-device-watch".to_owned())
-                                    .spawn(move || {
-                                        let Some(want_id) = recovery_out_id else {
-                                            return;
-                                        };
-                                        let Ok(watcher) = WasapiThread::spawn() else {
-                                            return;
-                                        };
-                                        while watch_start.elapsed() < Duration::from_secs(60) {
-                                            let cur_id = dsp_watch
-                                                .target_output
-                                                .lock()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                .as_ref()
-                                                .map(|(id, _)| id.clone());
-                                            if cur_id.as_deref() == Some(want_id.as_str()) {
-                                                break;
-                                            }
-                                            if let Ok(list) = watcher.list_devices()
-                                                && let Some(dev) = list.iter().find(|d| {
-                                                    d.id == want_id
-                                                        && !is_virtual_device(&d.name)
-                                                        && !dm_watch.is_excluded(&d.name)
-                                                })
-                                            {
-                                                dsp_watch.set_physical_output(
-                                                    dev.id.clone(),
-                                                    dev.name.clone(),
-                                                );
-                                                log_line(&format!(
-                                                    "[bridge] cold-boot watcher rebound to \"{}\" (elapsed={} ms, was {:?})",
-                                                    dev.name,
-                                                    watch_start.elapsed().as_millis(),
-                                                    cur_id
-                                                ));
-                                                break;
-                                            }
-                                            std::thread::sleep(Duration::from_secs(2));
                                         }
-                                    });
+                                    }
+                                });
+                                let msg = format!(
+                                    "Virtual host ready ({virt_ms} ms); attaching 5/5 devices..."
+                                );
                                 (Some(host), Some(controls), msg)
                             }
                             Err(err) => {
@@ -14909,6 +14959,10 @@ mod tests {
             assert!(
                 dist + r <= outer_r + 1e-6,
                 "corner ({cx}, {cy}) r={r} overflows capsule {capsule_w}x{capsule_h} (dist={dist}, outer_r={outer_r})"
+            );
+        }
+    }
+
     fn dev(id: &str, name: &str, is_default: bool) -> AudioDevice {
         AudioDevice {
             id: id.to_owned(),
@@ -15070,6 +15124,10 @@ mod tests {
         assert_eq!(
             full.corner_radius,
             CornerRadius::uniform(MIXER_METER_RADIUS)
+        );
+    }
+
+    #[test]
     fn banner_animation_interpolates_and_settles_cleanly() {
         // Appear (0 -> 1) rises monotonically and settles at exact 1.0.
         let mut prev = 0.0;
@@ -15340,6 +15398,7 @@ mod tests {
         assert_eq!(fader_volume_from_pointer(banner_h + 10.0, banner_h), 0.0);
         // Guard against degenerate zero/negative rendered heights.
         assert_eq!(fader_volume_from_pointer(0.0, 0.0), 1.5);
+    }
 }
 
 #[cfg(test)]
@@ -15501,6 +15560,9 @@ mod fader_drag_tests {
         assert_eq!(shared_cfg.channel_mutes.get(&ChannelId::Chat), Some(&true));
         assert!(shared_states[0].muted);
         assert!((shared_states[0].volume() - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
     fn cache_snapshot_clears_only_updated_direction_and_detects_empty_disconnect() {
         let mut names = vec!["Old Mic".to_owned()];
         let mut cached = vec![CachedDevice {
