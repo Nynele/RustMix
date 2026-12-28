@@ -378,13 +378,62 @@ pub fn check_for_update(
     Ok(select_update(&releases, &current, channel))
 }
 
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &["github.com", "objects.githubusercontent.com"];
+
+/// Ensures updater downloads use HTTPS and only point at GitHub release hosts.
+fn validate_download_url(url: &str) -> Result<(), UpdateError> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| UpdateError::Network(format!("refusing non-HTTPS update URL: {url}")))?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() || host_port.contains('@') {
+        return Err(UpdateError::Network(format!(
+            "invalid update download URL host: {url}"
+        )));
+    }
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !ALLOWED_DOWNLOAD_HOSTS.contains(&host.as_str()) {
+        return Err(UpdateError::Network(format!(
+            "refusing untrusted update download host '{host}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a release tag before joining it into a local directory path.
+fn sanitize_release_tag(tag: &str) -> Result<&str, UpdateError> {
+    if tag.is_empty()
+        || tag.contains("..")
+        || tag.contains('/')
+        || tag.contains('\\')
+        || tag.contains(':')
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return Err(UpdateError::Install(format!(
+            "refusing unsafe release tag '{tag}'"
+        )));
+    }
+    Ok(tag)
+}
+
 fn download_file(url: &str, dest: &Path) -> Result<(), UpdateError> {
+    validate_download_url(url)?;
     let dest_str = dest
         .to_str()
-        .ok_or_else(|| UpdateError::Network("non-UTF-8 destination path".to_owned()))?;
+        .ok_or_else(|| UpdateError::Install("invalid update destination path".to_owned()))?;
     let output = hidden_command("curl.exe")
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--max-time",
             "180",
             "-H",
@@ -422,17 +471,23 @@ fn compute_sha256_windows(path: &Path) -> Result<String, UpdateError> {
 }
 
 pub fn updates_dir() -> PathBuf {
-    std::env::temp_dir().join("RustMixUpdate")
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("RustMix").join("updates")
 }
 
-/// Downloads `RustMix-Setup.exe` and `RustMix-Setup.exe.sha256` and verifies the SHA-256 digest.
+/// Downloads `RustMix-Setup.exe` and `RustMix-Setup.exe.sha256`, verifies the SHA-256 digest,
+/// and returns `(installer_path, trusted_expected_sha256)` so the caller never needs to re-read
+/// the checksum file from a user-writable directory.
 ///
 /// Deletes the downloaded installer immediately if checksum verification fails.
 pub fn download_and_verify(
     update: &AvailableUpdate,
     base_dir: &Path,
-) -> Result<PathBuf, UpdateError> {
-    let dir = base_dir.join(&update.tag_name);
+) -> Result<(PathBuf, String), UpdateError> {
+    let safe_tag = sanitize_release_tag(&update.tag_name)?;
+    let dir = base_dir.join(safe_tag);
     fs::create_dir_all(&dir)?;
 
     let sha_path = dir.join(SHA256_ASSET_NAME);
@@ -449,47 +504,65 @@ pub fn download_and_verify(
         return Err(err);
     }
 
-    Ok(setup_path)
+    Ok((setup_path, expected))
 }
 
 /// Convenience wrapper around [`launch_installer_and_restart`] using the current executable path.
-pub fn launch_silent_installer(installer_path: &Path) -> Result<(), UpdateError> {
+pub fn launch_silent_installer(
+    installer_path: &Path,
+    expected_sha256: &str,
+) -> Result<(), UpdateError> {
     let app_exe = std::env::current_exe()?;
     launch_installer_and_restart(
         installer_path,
+        expected_sha256,
         &app_exe,
         "https://github.com/Nynele/RustMix/releases",
     )
 }
 
-/// Launches the verified NSIS installer with visible progress (`/UPDATE`) via a detached helper script,
-/// waits for completion, restarts `RustMix`, and shows a rollback notice if installation fails.
+/// Launches the verified NSIS installer with visible progress (`/UPDATE`) via an inline
+/// PowerShell script anchored to the trusted in-memory `expected_sha256` digest.
 ///
 /// Caller MUST flush configuration to disk and exit `RustMix` right after this returns `Ok(())`.
 pub fn launch_installer_and_restart(
     installer_path: &Path,
+    expected_sha256: &str,
     app_exe: &Path,
     release_url: &str,
 ) -> Result<(), UpdateError> {
     let dir = installer_path
         .parent()
         .ok_or_else(|| UpdateError::Install("invalid installer path".to_owned()))?;
-    let helper_path = dir.join("apply-update.ps1");
     let log_path = dir.join("update.log");
+    let trusted_sha = parse_sha256_file(expected_sha256)?;
 
     let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let esc_url = release_url.replace('\'', "''");
 
     let script = format!(
-        r#"$ErrorActionPreference = 'Continue'
+        r#"$ErrorActionPreference = 'Stop'
 $installer = '{installer}'
+$expectedSha = '{expected_sha}'
 $appExe = '{app_exe}'
 $logFile = '{log_file}'
 $releaseUrl = '{release_url}'
 
-Start-Sleep -Seconds 1
-"Starting visible install: $installer /UPDATE" | Out-File -FilePath $logFile -Append -Encoding utf8
+"Starting verified install: $installer /UPDATE" | Out-File -FilePath $logFile -Append -Encoding utf8
+$lock = $null
 try {{
+    # Hold a read-share lock across verification and launch so no same-user process
+    # can swap the installer bytes between the SHA-256 check and elevated execution.
+    $lock = [System.IO.File]::Open($installer, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {{
+        $actualSha = ([System.BitConverter]::ToString($sha.ComputeHash($lock)) -replace '-', '').ToLowerInvariant()
+    }} finally {{
+        $sha.Dispose()
+    }}
+    if ($actualSha -ne $expectedSha) {{
+        throw "Installer SHA-256 mismatch right before launch (expected $expectedSha, got $actualSha)"
+    }}
     $proc = Start-Process -FilePath $installer -ArgumentList '/UPDATE' -Wait -PassThru -Verb RunAs
     $code = $proc.ExitCode
     "Installer exited with code $code" | Out-File -FilePath $logFile -Append -Encoding utf8
@@ -507,25 +580,19 @@ try {{
     Add-Type -AssemblyName PresentationFramework -ErrorAction SilentlyContinue
     $msg = "RustMix update could not start: $($_.Exception.Message)`n`nYour config at %APPDATA%\RustMix\winui_config.json was preserved.`nDownload or roll back manually from:`n$releaseUrl"
     [System.Windows.MessageBox]::Show($msg, 'RustMix Update Failed', 'OK', 'Warning') | Out-Null
+}} finally {{
+    if ($null -ne $lock) {{ $lock.Dispose() }}
 }}
 "#,
         installer = esc(installer_path),
+        expected_sha = trusted_sha,
         app_exe = esc(app_exe),
         log_file = esc(&log_path),
         release_url = esc_url,
     );
 
-    fs::write(&helper_path, script)?;
-
     hidden_command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &helper_path.to_string_lossy(),
-        ])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .spawn()
         .map_err(|e| UpdateError::Install(format!("failed to spawn update helper: {e}")))?;
 
@@ -607,5 +674,24 @@ mod tests {
         assert!(verify_sha256(&parsed, valid).is_ok());
         assert!(verify_sha256(&parsed, &"0".repeat(64)).is_err());
         assert!(parse_sha256_file("not-a-hash").is_err());
+    }
+
+    #[test]
+    fn validates_download_urls_and_release_tags() {
+        assert!(validate_download_url("https://github.com/Nynele/RustMix/releases/download/v0.2.0-beta.2/RustMix-Setup.exe").is_ok());
+        assert!(
+            validate_download_url("https://objects.githubusercontent.com/abc/setup.exe").is_ok()
+        );
+        assert!(validate_download_url("http://github.com/Nynele/RustMix/setup.exe").is_err());
+        assert!(validate_download_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_download_url("https://evil.example/RustMix-Setup.exe").is_err());
+        assert!(validate_download_url("https://github.com@evil.example/setup.exe").is_err());
+
+        assert!(sanitize_release_tag("v0.2.0-beta.2").is_ok());
+        assert!(sanitize_release_tag("v0.2.1+build.42").is_ok());
+        assert!(sanitize_release_tag("").is_err());
+        assert!(sanitize_release_tag("v0.3.0-..\\..\\evil").is_err());
+        assert!(sanitize_release_tag("v0.3.0/evil").is_err());
+        assert!(sanitize_release_tag("C:\\evil").is_err());
     }
 }

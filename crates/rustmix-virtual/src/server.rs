@@ -47,6 +47,63 @@ const SCRATCH_WIRE_CAP: usize = SCRATCH_DATA_CAP + 512;
 const SCRATCH_SHRINK_DATA_THRESHOLD: usize = 64 * 1024;
 const SCRATCH_SHRINK_ISO_THRESHOLD: usize = 256;
 
+/// Hard upper bound on a single USB/IP capture IN allocation (64 KiB) to prevent
+/// local clients from exhausting memory via oversized `transfer_buffer_length` or ISO sums.
+const MAX_CAPTURE_IN_BYTES: usize = 64 * 1024;
+
+/// Validates capture IN ISO packet descriptors before allocating `in_buf`.
+///
+/// Rejects packets whose `offset + length` overflows or exceeds `transfer_buffer_length`,
+/// and rejects any packet sum exceeding `transfer_buffer_length` or `max_bytes`.
+fn validate_capture_iso_total_len(
+    transfer_buffer_length: u32,
+    iso_packets: &[IsoPacketDesc],
+    max_bytes: usize,
+) -> io::Result<usize> {
+    if (transfer_buffer_length as usize) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "capture transfer_buffer_length {transfer_buffer_length} exceeds cap {max_bytes}"
+            ),
+        ));
+    }
+    let max_transfer = transfer_buffer_length as usize;
+    let mut total: usize = 0;
+    for pkt in iso_packets {
+        let end = (pkt.offset as usize)
+            .checked_add(pkt.length as usize)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "capture ISO offset+length overflow",
+                )
+            })?;
+        if end > max_transfer {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "capture ISO packet range ({}..{end}) exceeds transfer length {max_transfer}",
+                    pkt.offset
+                ),
+            ));
+        }
+        total = total.checked_add(pkt.length as usize).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "capture ISO total length overflow",
+            )
+        })?;
+        if total > max_transfer {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("capture ISO total length {total} exceeds transfer length {max_transfer}"),
+            ));
+        }
+    }
+    Ok(total)
+}
+
 fn trim_scratch<T>(buf: &mut Vec<T>, baseline: usize, threshold: usize) {
     if buf.capacity() > threshold {
         buf.clear();
@@ -481,12 +538,25 @@ fn handle_iso_urb(
             .fetch_add(u64::from(total_actual), Ordering::Relaxed);
     } else if submit.direction == USBIP_DIR_IN && direction == EndpointDirection::Capture {
         if pkt_count == 0 {
-            let len = (submit.transfer_buffer_length as usize).max(BYTES_PER_MS);
+            let requested = submit.transfer_buffer_length as usize;
+            if requested > MAX_CAPTURE_IN_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "capture transfer_buffer_length {requested} exceeds cap {MAX_CAPTURE_IN_BYTES}"
+                    ),
+                ));
+            }
+            let len = requested.max(BYTES_PER_MS);
             in_buf.resize(len, 0);
             ring.pop(in_buf);
             total_actual = u32::try_from(len).unwrap_or(u32::MAX);
         } else {
-            let total_len: usize = iso_packets.iter().map(|p| p.length as usize).sum();
+            let total_len = validate_capture_iso_total_len(
+                submit.transfer_buffer_length,
+                iso_packets,
+                MAX_CAPTURE_IN_BYTES,
+            )?;
             in_buf.resize(total_len, 0);
             // Pop all ISO packets for this URB under a single mutex lock.
             ring.pop(in_buf);
@@ -546,5 +616,51 @@ mod tests {
         trim_scratch(&mut large, SCRATCH_DATA_CAP, SCRATCH_SHRINK_DATA_THRESHOLD);
         assert_eq!(large, [] as [u8; 0]);
         assert!(large.capacity() < 512 * 1024);
+    }
+
+    #[test]
+    fn rejects_oversized_iso_capture_packet_sum_before_allocating() {
+        let valid = [
+            IsoPacketDesc {
+                offset: 0,
+                length: 192,
+                actual_length: 0,
+                status: 0,
+            },
+            IsoPacketDesc {
+                offset: 192,
+                length: 192,
+                actual_length: 0,
+                status: 0,
+            },
+        ];
+        assert_eq!(
+            validate_capture_iso_total_len(384, &valid, MAX_CAPTURE_IN_BYTES).unwrap(),
+            384
+        );
+
+        let oversized_sum = [
+            IsoPacketDesc {
+                offset: 0,
+                length: 256,
+                actual_length: 0,
+                status: 0,
+            },
+            IsoPacketDesc {
+                offset: 0,
+                length: 256,
+                actual_length: 0,
+                status: 0,
+            },
+        ];
+        assert!(validate_capture_iso_total_len(384, &oversized_sum, MAX_CAPTURE_IN_BYTES).is_err());
+
+        let overflow = [IsoPacketDesc {
+            offset: u32::MAX - 4,
+            length: 16,
+            actual_length: 0,
+            status: 0,
+        }];
+        assert!(validate_capture_iso_total_len(u32::MAX, &overflow, MAX_CAPTURE_IN_BYTES).is_err());
     }
 }
