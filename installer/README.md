@@ -4,7 +4,7 @@ Builds `RustMix-Setup.exe` (Windows x64, NSIS MUI2) bundling:
 
 - `rustmix-winui.exe` and the **self-contained Windows App SDK runtime** (DLLs, PRIs, `Microsoft.UI.Xaml`, and locale resource directories)
 - Unmodified, Microsoft-signed **`usbip-win2` (`USBip-0.9.8.1-x64.exe`)** verified by SHA-256 and Authenticode signature at build time (optional component, enabled by default; skipped if already installed)
-- **PolyForm Noncommercial License 1.0.0** (`LICENSE`)
+- **GNU General Public License v3.0 only (`GPL-3.0-only`)** (`LICENSE`)
 - **BSD 2-Clause notice** for `usbip-win2` (`THIRD_PARTY_USBIP_BSD2.txt` and `THIRD_PARTY_NOTICES.md`)
 
 > Neither `USBip-0.9.8.1-x64.exe` nor `RustMix-Setup.exe` is committed to Git. `build-installer.ps1` and CI fetch and verify the unmodified upstream installer.
@@ -12,7 +12,7 @@ Builds `RustMix-Setup.exe` (Windows x64, NSIS MUI2) bundling:
 ## Installer Features
 
 - Welcome & Finish pages with custom RustMix branding (`assets/welcome.bmp`, `assets/header.bmp`, `assets/icon.ico`)
-- License acceptance page (PolyForm Noncommercial 1.0.0)
+- License acceptance page (GPL-3.0-only)
 - Components selection: RustMix app (required), `usbip-win2` virtual audio driver, Start Menu shortcuts, Desktop shortcut, and optional **Launch on Windows Startup**
 - Install directory selection (defaults to `C:\Program Files\RustMix`)
 - Progress page with installation details visible (`ShowInstDetails show`)
