@@ -6449,7 +6449,9 @@ fn encode_rgba_png(width: u32, height: u32, raw_scanlines: &[u8]) -> Vec<u8> {
 }
 impl Drop for RustMixWinUi {
     fn drop(&mut self) {
+        self.dragging_fader = None;
         self.pull_shared_channel_state();
+        self.apply_pending_master_after_attach();
         self.config.capture_states(&self.states);
         self.config.chat_mix_balance = self.chat_mix.balance();
         self.config.save();
@@ -6475,26 +6477,86 @@ impl Drop for RustMixWinUi {
 impl RustMixWinUi {
     /// Pulls canonical channel volumes/mutes from `SharedAudio` into the main window
     /// without fighting an actively dragged main-window fader or emitting feedback loops.
+    /// Keeps updates pending whenever audio isn't ready yet or a channel matches `dragging_fader`.
     fn pull_shared_channel_state(&mut self) -> bool {
-        let pending_ids = {
+        let audio_ready = self.audio.is_some() || self.virtual_host.is_some() || self.dsp.is_some();
+        let Some(ready_ids) = ({
             let mut shared = self.shared.borrow_mut();
-            if shared.state_rev == self.synced_state_rev && shared.pending_audio_sync.is_empty() {
-                return false;
-            }
-            sync_channel_volumes_and_mutes(
+            pull_shared_state_into(
                 &mut self.config,
                 &mut self.states,
-                &shared.config,
-                &shared.states,
+                &mut shared,
+                &mut self.synced_state_rev,
                 self.dragging_fader,
-            );
-            self.synced_state_rev = shared.state_rev;
-            std::mem::take(&mut shared.pending_audio_sync)
+                audio_ready,
+            )
+        }) else {
+            return false;
         };
-        for id in pending_ids {
+        for id in ready_ids {
             self.apply_channel_audio(id);
         }
         true
+    }
+
+    /// Replays every channel's current canonical controls after runtime adoption
+    /// (skipping Master until background attach finishes, and skipping any channel
+    /// whose tray update is still deferred behind an active main-window drag).
+    fn replay_channel_controls_after_adopt(&mut self) {
+        let attach_ready = {
+            let startup = std::sync::Arc::clone(&self.shared.borrow().startup);
+            startup.lock().ok().is_some_and(|st| st.attach_complete)
+        };
+        let deferred_drag = {
+            let shared = self.shared.borrow();
+            self.dragging_fader
+                .filter(|id| shared.pending_audio_sync.contains(id))
+        };
+        let channel_ids: Vec<ChannelId> = self.channels.iter().map(|c| c.id).collect();
+        for id in channel_ids {
+            if deferred_drag == Some(id) {
+                continue;
+            }
+            if id == ChannelId::Master && !attach_ready {
+                continue;
+            }
+            self.apply_channel_audio(id);
+        }
+        if attach_ready && deferred_drag != Some(ChannelId::Master) {
+            let startup = std::sync::Arc::clone(&self.shared.borrow().startup);
+            if let Ok(mut st) = startup.lock() {
+                st.apply_master_pending = false;
+            }
+        }
+    }
+
+    /// Handles the background attach-completion signal by applying the current
+    /// canonical Master gain/mute instead of letting the attach thread restore a
+    /// stale startup snapshot over live user edits.
+    fn apply_pending_master_after_attach(&mut self) {
+        if self.virtual_host.is_none() && self.audio.is_none() {
+            return;
+        }
+        let should_apply = {
+            let shared = self.shared.borrow();
+            let deferred_master = self.dragging_fader == Some(ChannelId::Master)
+                && shared.pending_audio_sync.contains(&ChannelId::Master);
+            if deferred_master {
+                false
+            } else if let Ok(mut st) = shared.startup.lock() {
+                take_pending_master_after_attach(&mut st)
+            } else {
+                false
+            }
+        };
+        if should_apply {
+            let (m_vol, m_muted) = canonical_master_controls(&self.config, &self.states);
+            self.apply_channel_audio(ChannelId::Master);
+            log_line(&format!(
+                "[startup] unmuted_after_attach master={:.0}% muted={m_muted}",
+                m_vol * 100.0
+            ));
+        }
     }
 }
 
@@ -6632,6 +6694,7 @@ impl Component for RustMixWinUi {
 
     fn input_changed(&mut self, _input: &SharedWindowInput, _context: &ComponentContext<Self>) {
         self.pull_shared_channel_state();
+        self.apply_pending_master_after_attach();
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6641,6 +6704,7 @@ impl Component for RustMixWinUi {
         }
         let mut save_config = false;
         let mut sync_app = false;
+        let mut fader_edited: Option<ChannelId> = None;
         match msg {
             Msg::Noop => {}
             Msg::Tick => {
@@ -6705,6 +6769,7 @@ impl Component for RustMixWinUi {
                             }
                             self.config.channel_volumes.insert(edit_id, vol);
                             self.apply_channel_audio(edit_id);
+                            fader_edited = Some(edit_id);
                             save_config = true;
                             sync_app = true;
                         }
@@ -6756,7 +6821,9 @@ impl Component for RustMixWinUi {
                         self.virtual_status = rt.virtual_status;
                     }
                     self.status = rt.status;
+                    self.pull_shared_channel_state();
                     self.sync_all_dsp();
+                    self.replay_channel_controls_after_adopt();
                     self.refresh_audio();
                     self.config
                         .cached_playback_names
@@ -6771,6 +6838,7 @@ impl Component for RustMixWinUi {
                         self.virtual_status
                     ));
                 }
+                self.apply_pending_master_after_attach();
                 // Live hot-plug check: detect disconnected/reconnected headphones & mics every ~1.2s
                 // and auto-switch ALL channels + physical WASAPI bridge immediately.
                 if self.last_device_auto_check.elapsed() >= Duration::from_millis(1200)
@@ -7233,6 +7301,7 @@ impl Component for RustMixWinUi {
                         }
                         self.config.channel_volumes.insert(id, vol);
                         self.apply_channel_audio(id);
+                        fader_edited = Some(id);
                         save_config = true;
                         sync_app = true;
                     }
@@ -7250,6 +7319,7 @@ impl Component for RustMixWinUi {
                 }
                 self.config.channel_volumes.insert(id, vol);
                 self.apply_channel_audio(id);
+                fader_edited = Some(id);
                 save_config = true;
                 sync_app = true;
             }
@@ -7263,14 +7333,19 @@ impl Component for RustMixWinUi {
                     }
                     self.config.channel_volumes.insert(id, vol);
                     self.apply_channel_audio(id);
+                    fader_edited = Some(id);
                     save_config = true;
                     sync_app = true;
                 } else if !pressed && self.dragging_fader == Some(id) {
                     self.dragging_fader = None;
+                    self.pull_shared_channel_state();
+                    self.apply_pending_master_after_attach();
                 }
             }
             Msg::FaderPointerUp => {
                 self.dragging_fader = None;
+                self.pull_shared_channel_state();
+                self.apply_pending_master_after_attach();
             }
             Msg::EqGraphPointerDown { id, x, y } => {
                 let page = self.config.playback_pages.entry(id).or_default();
@@ -7960,10 +8035,39 @@ impl Component for RustMixWinUi {
         if sync_app {
             {
                 let mut shared = self.shared.borrow_mut();
+                let preserved_drag = self.dragging_fader.filter(|id| {
+                    fader_edited != Some(*id) && shared.pending_audio_sync.contains(id)
+                });
+                if let Some(edited_id) = fader_edited {
+                    shared.pending_audio_sync.retain(|&ch| ch != edited_id);
+                }
+                let preserved_vol =
+                    preserved_drag.and_then(|id| shared.config.channel_volumes.get(&id).copied());
+                let preserved_state_vol = preserved_drag.and_then(|id| {
+                    shared
+                        .states
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(ChannelState::volume)
+                });
                 shared.config = self.config.clone();
                 shared.states.clone_from(&self.states);
+                if let Some(drag_id) = preserved_drag {
+                    if let Some(v) = preserved_vol {
+                        shared.config.channel_volumes.insert(drag_id, v);
+                    } else {
+                        shared.config.channel_volumes.remove(&drag_id);
+                    }
+                    if let Some(sv) = preserved_state_vol
+                        && let Some(st) = shared.states.iter_mut().find(|s| s.id == drag_id)
+                    {
+                        st.set_volume(sv);
+                    }
+                }
                 shared.state_rev = shared.state_rev.wrapping_add(1);
-                self.synced_state_rev = shared.state_rev;
+                if preserved_drag.is_none() {
+                    self.synced_state_rev = shared.state_rev;
+                }
             }
             let _ = self.app_sender.send(AppMsg::SyncFromWindow);
         }
@@ -9559,6 +9663,49 @@ struct StartupProgress {
     stage: String,
     started_at: Instant,
     ready_runtime: Option<AudioRuntime>,
+    /// True once all background virtual-device attachments have finished.
+    attach_complete: bool,
+    /// True when the UI thread still needs to apply the current canonical Master
+    /// gain/mute after attach completion (never a stale startup snapshot).
+    apply_master_pending: bool,
+}
+
+fn mark_attach_finished(st: &mut StartupProgress, stage: String) {
+    st.stage = stage;
+    st.in_progress = false;
+    st.attach_complete = true;
+    st.apply_master_pending = true;
+}
+
+fn take_pending_master_after_attach(st: &mut StartupProgress) -> bool {
+    if st.attach_complete && st.apply_master_pending {
+        st.apply_master_pending = false;
+        true
+    } else {
+        false
+    }
+}
+
+fn canonical_master_controls(config: &WinUiConfig, states: &[ChannelState]) -> (f32, bool) {
+    let master_vol = config
+        .channel_volumes
+        .get(&ChannelId::Master)
+        .copied()
+        .or_else(|| {
+            states
+                .iter()
+                .find(|s| s.id == ChannelId::Master)
+                .map(ChannelState::volume)
+        })
+        .unwrap_or(1.0_f32)
+        .clamp(0.0, 1.5);
+    let master_muted = states
+        .iter()
+        .find(|s| s.id == ChannelId::Master)
+        .map(|s| s.muted)
+        .or_else(|| config.channel_mutes.get(&ChannelId::Master).copied())
+        .unwrap_or(false);
+    (master_vol, master_muted)
 }
 
 type SharedStartup = std::sync::Arc<std::sync::Mutex<StartupProgress>>;
@@ -9583,18 +9730,24 @@ struct SharedAudio {
 
 /// Copies canonical channel volumes and mute states from `src` into `dst`,
 /// skipping volume overwrite for `skip_vol_id` so an active drag never fights.
+/// Returns `true` if `skip_vol_id` prevented a differing volume update from merging.
 fn sync_channel_volumes_and_mutes(
     dst_config: &mut WinUiConfig,
     dst_states: &mut [ChannelState],
     src_config: &WinUiConfig,
     src_states: &[ChannelState],
     skip_vol_id: Option<ChannelId>,
-) {
+) -> bool {
+    let mut skipped_vol = false;
     for (&id, &vol) in &src_config.channel_volumes {
+        let clamped = vol.clamp(0.0, 1.5);
         if skip_vol_id == Some(id) {
+            let dst_vol = dst_config.channel_volumes.get(&id).copied();
+            if dst_vol.is_none_or(|d| (d - clamped).abs() > 1e-6) {
+                skipped_vol = true;
+            }
             continue;
         }
-        let clamped = vol.clamp(0.0, 1.5);
         dst_config.channel_volumes.insert(id, clamped);
         if let Some(st) = dst_states.iter_mut().find(|s| s.id == id) {
             st.set_volume(clamped.min(1.0));
@@ -9609,11 +9762,59 @@ fn sync_channel_volumes_and_mutes(
     for src in src_states {
         if let Some(dst) = dst_states.iter_mut().find(|s| s.id == src.id) {
             dst.muted = src.muted;
-            if skip_vol_id != Some(src.id) && !src_config.channel_volumes.contains_key(&src.id) {
-                dst.set_volume(src.volume());
+            if !src_config.channel_volumes.contains_key(&src.id) {
+                if skip_vol_id == Some(src.id) {
+                    if (dst.volume() - src.volume()).abs() > 1e-6 {
+                        skipped_vol = true;
+                    }
+                } else {
+                    dst.set_volume(src.volume());
+                }
             }
         }
     }
+    skipped_vol
+}
+
+/// Pulls canonical volumes/mutes from `shared` into destination state while
+/// keeping updates pending when `audio_ready` is false or a channel matches
+/// `dragging_fader`. Returns `None` when nothing was pending.
+fn pull_shared_state_into(
+    dst_config: &mut WinUiConfig,
+    dst_states: &mut [ChannelState],
+    shared: &mut SharedAudio,
+    synced_state_rev: &mut u64,
+    dragging_fader: Option<ChannelId>,
+    audio_ready: bool,
+) -> Option<Vec<ChannelId>> {
+    if shared.state_rev == *synced_state_rev && shared.pending_audio_sync.is_empty() {
+        return None;
+    }
+    let skipped_drag = sync_channel_volumes_and_mutes(
+        dst_config,
+        dst_states,
+        &shared.config,
+        &shared.states,
+        dragging_fader,
+    );
+    let mut ready_ids = Vec::new();
+    let mut deferred_ids = Vec::new();
+    if audio_ready {
+        for id in std::mem::take(&mut shared.pending_audio_sync) {
+            if dragging_fader == Some(id) {
+                deferred_ids.push(id);
+            } else {
+                ready_ids.push(id);
+            }
+        }
+    } else {
+        deferred_ids = std::mem::take(&mut shared.pending_audio_sync);
+    }
+    shared.pending_audio_sync = deferred_ids;
+    if audio_ready && !skipped_drag && shared.pending_audio_sync.is_empty() {
+        *synced_state_rev = shared.state_rev;
+    }
+    Some(ready_ids)
 }
 
 /// Writes a channel volume (`0..=150%`) to the single shared source of truth,
@@ -9727,6 +9928,7 @@ enum AppMsg {
     TrayActivate(ScreenPoint),
     TrayMenu(Key),
     SyncFromWindow,
+    AttachComplete,
     FlushConfig,
     FlyoutVolume { id: ChannelId, value: f64 },
     FlyoutToggleMute(ChannelId),
@@ -10405,13 +10607,14 @@ mod tray_flyout_slider_tests {
         dst_cfg.channel_volumes.insert(ChannelId::Game, 0.77);
 
         // Skip Game because it is actively being dragged in the destination view.
-        sync_channel_volumes_and_mutes(
+        let skipped = sync_channel_volumes_and_mutes(
             &mut dst_cfg,
             &mut dst_states,
             &src_cfg,
             &src_states,
             Some(ChannelId::Game),
         );
+        assert!(skipped);
         assert!((dst_cfg.channel_volumes[&ChannelId::Mic] - 1.38).abs() < 1e-6);
         assert!((dst_cfg.channel_volumes[&ChannelId::Game] - 0.77).abs() < 1e-6);
         assert!(dst_cfg.channel_mutes[&ChannelId::Mic]);
@@ -10447,6 +10650,8 @@ mod tray_flyout_slider_tests {
                 stage: String::new(),
                 started_at: Instant::now(),
                 ready_runtime: None,
+                attach_complete: false,
+                apply_master_pending: false,
             })),
             channels,
             states,
@@ -10479,6 +10684,215 @@ mod tray_flyout_slider_tests {
                 .unwrap()
                 .muted
         );
+    }
+
+    #[test]
+    fn pull_shared_state_defers_active_drag_until_release() {
+        let channels = Channel::defaults();
+        let states: Vec<ChannelState> = channels.iter().map(|c| ChannelState::new(c.id)).collect();
+        let mut dst_cfg = WinUiConfig::default();
+        dst_cfg.channel_volumes.insert(ChannelId::Game, 0.80);
+        dst_cfg.channel_volumes.insert(ChannelId::Mic, 0.50);
+        let mut dst_states = states.clone();
+        let shared = Rc::new(RefCell::new(SharedAudio {
+            runtime: None,
+            live_controls: None,
+            live_mic_config: None,
+            startup: std::sync::Arc::new(std::sync::Mutex::new(StartupProgress {
+                in_progress: false,
+                stage: String::new(),
+                started_at: Instant::now(),
+                ready_runtime: None,
+                attach_complete: true,
+                apply_master_pending: false,
+            })),
+            channels,
+            states,
+            config: WinUiConfig::default(),
+            state_rev: 0,
+            pending_audio_sync: Vec::new(),
+        }));
+        let mut synced_rev = 0;
+
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Game, 0.0);
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Mic, 130.0);
+
+        // While dragging Game, Mic syncs immediately but Game stays pending and unacknowledged.
+        let ready = {
+            let mut s = shared.borrow_mut();
+            pull_shared_state_into(
+                &mut dst_cfg,
+                &mut dst_states,
+                &mut s,
+                &mut synced_rev,
+                Some(ChannelId::Game),
+                true,
+            )
+            .unwrap()
+        };
+        assert_eq!(ready, vec![ChannelId::Mic]);
+        assert!((dst_cfg.channel_volumes[&ChannelId::Mic] - 1.30).abs() < 1e-5);
+        assert!((dst_cfg.channel_volumes[&ChannelId::Game] - 0.80).abs() < 1e-5);
+        assert_eq!(synced_rev, 0);
+        assert_eq!(shared.borrow().pending_audio_sync, vec![ChannelId::Game]);
+
+        // Re-pulling during the same drag keeps Game deferred.
+        let ready_again = {
+            let mut s = shared.borrow_mut();
+            pull_shared_state_into(
+                &mut dst_cfg,
+                &mut dst_states,
+                &mut s,
+                &mut synced_rev,
+                Some(ChannelId::Game),
+                true,
+            )
+            .unwrap()
+        };
+        assert_eq!(ready_again, Vec::<ChannelId>::new());
+        assert_eq!(synced_rev, 0);
+        assert_eq!(shared.borrow().pending_audio_sync, vec![ChannelId::Game]);
+
+        // After drag cleanup clears dragging_fader, Game reconciles and rev advances.
+        let after_release = {
+            let mut s = shared.borrow_mut();
+            pull_shared_state_into(
+                &mut dst_cfg,
+                &mut dst_states,
+                &mut s,
+                &mut synced_rev,
+                None,
+                true,
+            )
+            .unwrap()
+        };
+        assert_eq!(after_release, vec![ChannelId::Game]);
+        assert!((dst_cfg.channel_volumes[&ChannelId::Game] - 0.0).abs() < 1e-5);
+        assert_eq!(shared.borrow().pending_audio_sync, Vec::<ChannelId>::new());
+        assert_eq!(synced_rev, shared.borrow().state_rev);
+    }
+
+    #[test]
+    fn pull_shared_state_retains_pending_sync_before_audio_ready() {
+        let channels = Channel::defaults();
+        let states: Vec<ChannelState> = channels.iter().map(|c| ChannelState::new(c.id)).collect();
+        let mut dst_cfg = WinUiConfig::default();
+        dst_cfg.channel_volumes.insert(ChannelId::Mic, 0.80);
+        let mut dst_states = states.clone();
+        let shared = Rc::new(RefCell::new(SharedAudio {
+            runtime: None,
+            live_controls: None,
+            live_mic_config: None,
+            startup: std::sync::Arc::new(std::sync::Mutex::new(StartupProgress {
+                in_progress: false,
+                stage: String::new(),
+                started_at: Instant::now(),
+                ready_runtime: None,
+                attach_complete: false,
+                apply_master_pending: false,
+            })),
+            channels,
+            states,
+            config: WinUiConfig::default(),
+            state_rev: 0,
+            pending_audio_sync: Vec::new(),
+        }));
+        let mut synced_rev = 0;
+
+        let _ = apply_shared_channel_volume(&shared, ChannelId::Mic, 0.0);
+        let _ = toggle_shared_channel_mute(&shared, ChannelId::Master);
+
+        // Before runtime adoption, UI state merges but pending_audio_sync and rev stay open.
+        let ready = {
+            let mut s = shared.borrow_mut();
+            pull_shared_state_into(
+                &mut dst_cfg,
+                &mut dst_states,
+                &mut s,
+                &mut synced_rev,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(ready, Vec::<ChannelId>::new());
+        assert!((dst_cfg.channel_volumes[&ChannelId::Mic] - 0.0).abs() < 1e-5);
+        assert!(
+            dst_states
+                .iter()
+                .find(|st| st.id == ChannelId::Master)
+                .unwrap()
+                .muted
+        );
+        assert_eq!(synced_rev, 0);
+        assert_eq!(
+            shared.borrow().pending_audio_sync,
+            vec![ChannelId::Mic, ChannelId::Master]
+        );
+
+        // Once audio is ready, deferred updates replay and rev advances.
+        let adopted = {
+            let mut s = shared.borrow_mut();
+            pull_shared_state_into(
+                &mut dst_cfg,
+                &mut dst_states,
+                &mut s,
+                &mut synced_rev,
+                None,
+                true,
+            )
+            .unwrap()
+        };
+        assert_eq!(adopted, vec![ChannelId::Mic, ChannelId::Master]);
+        assert_eq!(shared.borrow().pending_audio_sync, Vec::<ChannelId>::new());
+        assert_eq!(synced_rev, shared.borrow().state_rev);
+    }
+
+    #[test]
+    fn attach_completion_preserves_live_master_edits_over_startup_snapshot() {
+        let initial = BridgeControlsState {
+            master_gain: 0.0,
+            master_muted: true,
+            ..BridgeControlsState::default()
+        };
+        let controls = rustmix_virtual::BridgeControls::with_initial(initial);
+        let mut startup = StartupProgress {
+            in_progress: true,
+            stage: "Attaching...".to_string(),
+            started_at: Instant::now(),
+            ready_runtime: None,
+            attach_complete: false,
+            apply_master_pending: false,
+        };
+        let mut config = WinUiConfig::default();
+        config.channel_volumes.insert(ChannelId::Master, 0.85);
+        let mut states = vec![ChannelState::new(ChannelId::Master)];
+
+        // User mutes Master and lowers gain to 45% before attach completes.
+        config.channel_volumes.insert(ChannelId::Master, 0.45);
+        config.channel_mutes.insert(ChannelId::Master, true);
+        states[0].set_volume(0.45);
+        states[0].muted = true;
+        controls.set_master_gain(0.45);
+        controls.set_master_mute(true);
+
+        // Attach completion only signals the UI thread; it does not touch `controls`.
+        mark_attach_finished(&mut startup, "Virtual devices: 5/5 attached".to_string());
+        assert!(startup.attach_complete);
+        assert!(startup.apply_master_pending);
+        let snap = controls.snapshot();
+        assert!((snap.master_gain - 0.45).abs() < 1e-5);
+        assert!(snap.master_muted);
+
+        // UI thread consumes the signal once and applies canonical Master state.
+        assert!(take_pending_master_after_attach(&mut startup));
+        let (m_vol, m_muted) = canonical_master_controls(&config, &states);
+        controls.set_master_gain(m_vol);
+        controls.set_master_mute(m_muted);
+        let snap_after = controls.snapshot();
+        assert!((snap_after.master_gain - 0.45).abs() < 1e-5);
+        assert!(snap_after.master_muted);
+        assert!(!take_pending_master_after_attach(&mut startup));
     }
 }
 
@@ -11120,6 +11534,8 @@ impl Application for RustMixApp {
             stage: "Starting audio engine...".to_string(),
             started_at: t0,
             ready_runtime: None,
+            attach_complete: false,
+            apply_master_pending: false,
         }));
 
         // Spawn WASAPI + device enumeration + parallel 5-device USB/IP attach
@@ -11334,32 +11750,31 @@ impl Application for RustMixApp {
                             Ok((mut host, controls)) => {
                                 let virt_ms = t_virt.elapsed().as_millis();
                                 let startup_cb = std::sync::Arc::clone(&startup_bg);
-                                let ctrl_cb = host.controls();
                                 let t_attach_all = Instant::now();
                                 host.attach_all_in_background(move |done, total, name| {
                                     let wall_ms = t_attach_all.elapsed().as_millis();
                                     log_line(&format!(
                                         "[startup] attach {done}/{total}: {name} [wall={wall_ms} ms]"
                                     ));
-                                    if done >= total {
-                                        ctrl_cb.set_master_gain(target_master_gain);
-                                        ctrl_cb.set_master_mute(target_master_muted);
-                                        log_line(&format!(
-                                            "[startup] unmuted_after_attach master={:.0}% muted={target_master_muted} [wall={wall_ms} ms]",
-                                            target_master_gain * 100.0
-                                        ));
-                                    }
                                     if let Ok(mut st) = startup_cb.lock() {
                                         if done >= total {
-                                            st.stage = format!(
-                                                "Virtual devices: {done}/{total} attached ({wall_ms} ms)"
+                                            mark_attach_finished(
+                                                &mut st,
+                                                format!(
+                                                    "Virtual devices: {done}/{total} attached ({wall_ms} ms)"
+                                                ),
                                             );
-                                            st.in_progress = false;
                                         } else {
                                             st.stage = format!(
                                                 "Attaching virtual devices ({done}/{total}): {name}"
                                             );
                                         }
+                                    }
+                                    if done >= total {
+                                        ATTACH_COMPLETE_PENDING.store(true, Ordering::Release);
+                                        log_line(&format!(
+                                            "[startup] attach_complete_signal_sent [wall={wall_ms} ms]"
+                                        ));
                                     }
                                 });
                                 let msg = format!(
@@ -11430,7 +11845,7 @@ impl Application for RustMixApp {
                     log_line(&format!(
                         "[startup] background_audio_ready={total_ms} ms ({virtual_status})"
                     ));
-                    if let Ok(mut st) = startup_bg.lock() {
+                    let notify_attach = if let Ok(mut st) = startup_bg.lock() {
                         st.stage = virtual_status.clone();
                         st.in_progress = false;
                         st.ready_runtime = Some(AudioRuntime {
@@ -11440,6 +11855,12 @@ impl Application for RustMixApp {
                             virtual_status,
                             status: status_text,
                         });
+                        st.attach_complete && st.apply_master_pending
+                    } else {
+                        false
+                    };
+                    if notify_attach {
+                        ATTACH_COMPLETE_PENDING.store(true, Ordering::Release);
                     }
                 });
         }
@@ -11513,6 +11934,53 @@ impl Application for RustMixApp {
             AppMsg::SyncFromWindow => {
                 self.rev = self.rev.wrapping_add(1);
             }
+            AppMsg::AttachComplete => {
+                let mut wake_window = false;
+                let mut applied_headless: Option<(f32, bool)> = None;
+                {
+                    let shared = self.shared.borrow();
+                    let (m_vol, m_muted) =
+                        canonical_master_controls(&shared.config, &shared.states);
+                    if shared.live_controls.is_none() {
+                        // In tray-only mode (no open main window), release startup
+                        // silence using current canonical Master state rather than
+                        // a stale startup snapshot.
+                        let ctrl = shared
+                            .runtime
+                            .as_ref()
+                            .and_then(|rt| rt.virtual_host.as_ref().map(VirtualAudioHost::controls))
+                            .or_else(|| {
+                                shared.startup.lock().ok().and_then(|st| {
+                                    st.ready_runtime.as_ref().and_then(|rt| {
+                                        rt.virtual_host.as_ref().map(VirtualAudioHost::controls)
+                                    })
+                                })
+                            });
+                        if let Some(ctrl) = ctrl
+                            && let Ok(mut st) = shared.startup.lock()
+                            && take_pending_master_after_attach(&mut st)
+                        {
+                            ctrl.set_master_gain(m_vol);
+                            ctrl.set_master_mute(m_muted);
+                            applied_headless = Some((m_vol, m_muted));
+                        }
+                    } else if let Ok(st) = shared.startup.lock()
+                        && st.attach_complete
+                        && st.apply_master_pending
+                    {
+                        wake_window = true;
+                    }
+                }
+                if let Some((m_vol, m_muted)) = applied_headless {
+                    log_line(&format!(
+                        "[startup] unmuted_after_attach_headless master={:.0}% muted={m_muted}",
+                        m_vol * 100.0
+                    ));
+                }
+                if wake_window {
+                    self.rev = self.rev.wrapping_add(1);
+                }
+            }
             AppMsg::FlushConfig => {
                 self.flush_config_now();
             }
@@ -11583,6 +12051,7 @@ impl RustMixApp {
 const CONFIG_DEBOUNCE_MS: u64 = 350;
 static SHOW_MAIN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ATTACH_COMPLETE_PENDING: AtomicBool = AtomicBool::new(false);
 static CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -11721,6 +12190,13 @@ fn register_app_poll_timer(sender: LocalSender<AppMsg>) {
             APP_SENDER.with(|slot| {
                 if let Some(tx) = slot.borrow().as_ref() {
                     let _ = tx.send(AppMsg::Quit);
+                }
+            });
+        }
+        if ATTACH_COMPLETE_PENDING.swap(false, Ordering::AcqRel) {
+            APP_SENDER.with(|slot| {
+                if let Some(tx) = slot.borrow().as_ref() {
+                    let _ = tx.send(AppMsg::AttachComplete);
                 }
             });
         }
