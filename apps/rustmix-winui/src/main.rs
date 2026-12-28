@@ -478,6 +478,19 @@ fn fader_clear_drag(slot: &mut Option<FaderDragState>, generation: &Cell<u64>) {
     }
 }
 
+fn apply_channel_volume_to_shared(
+    shared_config: &mut WinUiConfig,
+    shared_states: &mut [ChannelState],
+    channel: ChannelId,
+    volume: f32,
+) {
+    let vol = volume.clamp(0.0, 1.5);
+    shared_config.channel_volumes.insert(channel, vol);
+    if let Some(state) = shared_states.iter_mut().find(|s| s.id == channel) {
+        state.set_volume(vol.min(1.0));
+    }
+}
+
 fn fader_pointer_pressed(
     slot: &mut Option<FaderDragState>,
     generation: &Cell<u64>,
@@ -486,7 +499,7 @@ fn fader_pointer_pressed(
     right_pressed: bool,
     middle_pressed: bool,
 ) -> bool {
-    if !should_start_fader_drag(right_pressed, middle_pressed) {
+    if !should_start_fader_drag(right_pressed, middle_pressed) || slot.is_some() {
         return false;
     }
     *slot = Some(FaderDragState {
@@ -6585,6 +6598,7 @@ impl Component for RustMixWinUi {
     fn update(&mut self, msg: Msg, context: &ComponentContext<Self>) {
         let mut save_config = false;
         let mut sync_app = false;
+        let mut sync_volume_only: Option<(ChannelId, f32)> = None;
         match msg {
             Msg::Noop => {}
             Msg::Tick => {
@@ -7206,8 +7220,7 @@ impl Component for RustMixWinUi {
                 }
                 self.config.channel_volumes.insert(id, vol);
                 self.apply_channel_audio(id);
-                save_config = true;
-                sync_app = true;
+                sync_volume_only = Some((id, vol));
             }
             Msg::FaderPointerMove {
                 id,
@@ -7224,8 +7237,7 @@ impl Component for RustMixWinUi {
                     }
                     self.config.channel_volumes.insert(id, vol);
                     self.apply_channel_audio(id);
-                    save_config = true;
-                    sync_app = true;
+                    sync_volume_only = Some((id, vol));
                 } else {
                     fader_clear_drag(&mut self.dragging_fader.borrow_mut(), &self.fader_drag_gen);
                 }
@@ -7243,8 +7255,7 @@ impl Component for RustMixWinUi {
                 }
                 self.config.channel_volumes.insert(id, vol);
                 self.apply_channel_audio(id);
-                save_config = true;
-                sync_app = true;
+                sync_volume_only = Some((id, vol));
             }
             Msg::FaderPointerCancel(id) => {
                 if self
@@ -7946,6 +7957,23 @@ impl Component for RustMixWinUi {
                 shared.config = self.config.clone();
                 shared.states.clone_from(&self.states);
             }
+            let _ = self.app_sender.send(AppMsg::SyncFromWindow);
+        } else if let Some((id, vol)) = sync_volume_only {
+            {
+                let mut shared_ref = self.shared.borrow_mut();
+                let shared = &mut *shared_ref;
+                apply_channel_volume_to_shared(&mut shared.config, &mut shared.states, id, vol);
+                // Mirror concurrent tray mute changes back into Mixer state.
+                self.config
+                    .channel_mutes
+                    .clone_from(&shared.config.channel_mutes);
+                for st in &mut self.states {
+                    if let Some(&muted) = shared.config.channel_mutes.get(&st.id) {
+                        st.muted = muted;
+                    }
+                }
+            }
+            mark_config_dirty();
             let _ = self.app_sender.send(AppMsg::SyncFromWindow);
         }
     }
@@ -11374,5 +11402,56 @@ mod fader_drag_tests {
             (false, true)
         );
         assert_eq!(slot, None);
+    }
+
+    #[test]
+    fn fader_pointer_pressed_rejects_second_pointer_during_active_drag() {
+        let mut slot = None;
+        let generation = Cell::new(0);
+
+        assert!(fader_pointer_pressed(
+            &mut slot,
+            &generation,
+            ChannelId::Game,
+            1,
+            false,
+            false
+        ));
+        let gen1 = generation.get();
+
+        // A second pointer pressing while pointer 1 is dragging must be rejected.
+        assert!(!fader_pointer_pressed(
+            &mut slot,
+            &generation,
+            ChannelId::Game,
+            2,
+            false,
+            false
+        ));
+        assert_eq!(
+            slot,
+            Some(FaderDragState {
+                channel: ChannelId::Game,
+                pointer_id: 1,
+            })
+        );
+        assert_eq!(generation.get(), gen1);
+    }
+
+    #[test]
+    fn apply_channel_volume_to_shared_preserves_concurrent_tray_mute() {
+        let mut shared_cfg = WinUiConfig::default();
+        shared_cfg.channel_mutes.insert(ChannelId::Chat, true);
+        shared_cfg.channel_volumes.insert(ChannelId::Chat, 0.25);
+
+        let mut shared_states = vec![ChannelState::new(ChannelId::Chat)];
+        shared_states[0].muted = true;
+        shared_states[0].set_volume(0.25);
+
+        apply_channel_volume_to_shared(&mut shared_cfg, &mut shared_states, ChannelId::Game, 1.25);
+        assert!((shared_cfg.channel_volumes[&ChannelId::Game] - 1.25).abs() < 1e-6);
+        assert_eq!(shared_cfg.channel_mutes.get(&ChannelId::Chat), Some(&true));
+        assert!(shared_states[0].muted);
+        assert!((shared_states[0].volume() - 0.25).abs() < 1e-6);
     }
 }
