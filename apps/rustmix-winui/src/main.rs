@@ -377,12 +377,26 @@ impl WinUiConfig {
         let source_raw = fs::read_to_string(&path).ok().or_else(|| {
             Self::legacy_paths().into_iter().find_map(|legacy| {
                 let raw = fs::read_to_string(&legacy).ok()?;
+                if !serde_json::from_str::<serde_json::Value>(&raw).is_ok_and(|val| val.is_object())
+                {
+                    log_line(&format!(
+                        "[config] skipped malformed or non-object legacy config {}",
+                        legacy.display()
+                    ));
+                    return None;
+                }
                 log_line(&format!(
                     "[config] migrated legacy winui_config from {}",
                     legacy.display()
                 ));
                 Some(raw)
             })
+        });
+        let has_embedded_dm = source_raw.as_deref().is_some_and(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()
+                .and_then(|val| val.get("device_manager").map(serde_json::Value::is_object))
+                .unwrap_or(false)
         });
         let mut cfg = match source_raw {
             Some(raw) => serde_json::from_str::<Self>(&raw).unwrap_or_else(|err| {
@@ -414,7 +428,7 @@ impl WinUiConfig {
         // schema changes in unrelated UI settings can never wipe priorities or exclusions.
         let dm_path = device_manager::DeviceManagerState::stable_path();
         let dm_legacy = device_manager::DeviceManagerState::legacy_paths();
-        let embedded = (!cfg.device_manager.is_empty()).then_some(&cfg.device_manager);
+        let embedded = has_embedded_dm.then_some(&cfg.device_manager);
         cfg.device_manager =
             device_manager::DeviceManagerState::load_with_migration(&dm_path, &dm_legacy, embedded);
         // Clamp legacy high thresholds (e.g. -10 dB) that muted normal speech.
@@ -435,22 +449,42 @@ impl WinUiConfig {
     }
 
     fn save(&self) {
+        let mut snapshot = self.clone();
+        snapshot.device_manager.revision = device_manager::DeviceManagerState::next_revision();
+
         let path = Self::path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                if fs::rename(&tmp, &path).is_err() {
-                    let _ = fs::write(&path, &json);
-                    let _ = fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = fs::write(&path, &json);
+        let cfg_result = (|| -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
             }
+            let json = serde_json::to_string_pretty(&snapshot)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let tmp = path.with_extension("json.tmp");
+            let write_result = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut f = fs::File::create(&tmp)?;
+                f.write_all(json.as_bytes())?;
+                f.sync_all()?;
+                drop(f);
+                fs::rename(&tmp, &path)?;
+                Ok(())
+            })();
+            if let Err(err) = write_result {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            Ok(())
+        })();
+        if let Err(err) = cfg_result {
+            log_line(&format!("Config save failed ({err}); retaining dirty flag"));
+            mark_config_dirty();
         }
-        let _ = self.device_manager.save_stable();
+        if let Err(err) = snapshot.device_manager.save_stable() {
+            log_line(&format!(
+                "Device Manager stable save failed ({err}); retaining dirty flag"
+            ));
+            mark_config_dirty();
+        }
     }
 
     fn capture_states(&mut self, states: &[ChannelState]) {
@@ -10500,16 +10534,35 @@ impl Application for RustMixApp {
                         if let Ok(mut st) = startup_bg.lock() {
                             st.stage = "Attaching virtual audio devices (5 parallel)...".to_string();
                         }
-                        let live_render_names: Vec<String> = render
+                        let bridge_render: Vec<_> = render
                             .iter()
-                            .filter(|d| !is_virtual_device(&d.name))
-                            .map(|d| d.name.clone())
+                            .filter(|d| {
+                                !is_virtual_device(&d.name)
+                                    && !config_bg.device_manager.is_excluded(&d.name)
+                            })
+                            .cloned()
                             .collect();
-                        let live_capture_names: Vec<String> = capture
+                        let bridge_capture: Vec<_> = capture
                             .iter()
-                            .filter(|d| !is_virtual_device(&d.name))
-                            .map(|d| d.name.clone())
+                            .filter(|d| {
+                                !is_virtual_device(&d.name)
+                                    && !config_bg.device_manager.is_excluded(&d.name)
+                            })
+                            .cloned()
                             .collect();
+                        let live_render_names: Vec<String> =
+                            bridge_render.iter().map(|d| d.name.clone()).collect();
+                        let live_capture_names: Vec<String> =
+                            bridge_capture.iter().map(|d| d.name.clone()).collect();
+                        let saved_out_id = config_bg
+                            .selected_devices
+                            .get(&ChannelId::Master)
+                            .or_else(|| config_bg.selected_devices.get(&ChannelId::Game))
+                            .map(String::as_str);
+                        let saved_mic_id = config_bg
+                            .selected_devices
+                            .get(&ChannelId::Mic)
+                            .map(String::as_str);
                         let dm_out_id = config_bg
                             .device_manager
                             .auto_switch_fallback
@@ -10519,7 +10572,7 @@ impl Application for RustMixApp {
                                     .resolve_best_device(ChannelId::Master, &live_render_names)
                             })
                             .flatten()
-                            .and_then(|name| render.iter().find(|d| d.name == name))
+                            .and_then(|name| bridge_render.iter().find(|d| d.name == name))
                             .map(|d| d.id.as_str());
                         let dm_mic_id = config_bg
                             .device_manager
@@ -10530,20 +10583,13 @@ impl Application for RustMixApp {
                                     .resolve_best_device(ChannelId::Mic, &live_capture_names)
                             })
                             .flatten()
-                            .and_then(|name| capture.iter().find(|d| d.name == name))
+                            .and_then(|name| bridge_capture.iter().find(|d| d.name == name))
                             .map(|d| d.id.as_str());
                         let pref_out = dm_out_id.or_else(|| {
-                            config_bg
-                                .selected_devices
-                                .get(&ChannelId::Master)
-                                .or_else(|| config_bg.selected_devices.get(&ChannelId::Game))
-                                .map(String::as_str)
+                            saved_out_id.filter(|id| bridge_render.iter().any(|d| d.id == *id))
                         });
                         let pref_mic = dm_mic_id.or_else(|| {
-                            config_bg
-                                .selected_devices
-                                .get(&ChannelId::Mic)
-                                .map(String::as_str)
+                            saved_mic_id.filter(|id| bridge_capture.iter().any(|d| d.id == *id))
                         });
                         let mut initial_controls = BridgeControlsState {
                             chatmix_balance: config_bg.chat_mix_balance.clamp(-1.0, 1.0),
@@ -10599,8 +10645,8 @@ impl Application for RustMixApp {
                             .is_some_and(|s| s.muted);
                         let t_virt = Instant::now();
                         match start_virtual_host_deferred_with_controls(
-                            &render,
-                            &capture,
+                            &bridge_render,
+                            &bridge_capture,
                             pref_out,
                             pref_mic,
                             initial_controls,
@@ -10686,17 +10732,17 @@ impl Application for RustMixApp {
                                 log_line(&format!(
                                     "[startup] bridge_ready={virt_ms} ms (5 devices attaching in parallel)"
                                 ));
-                                // Headless cold-boot recovery: if the persisted physical output
-                                // (e.g. Bluetooth Nothing Headphone (a)) wasn't ready at t=10ms,
-                                // watch for it for up to 60s and rebind automatically even in
-                                // `--background` tray-only mode.
-                                let pref_out_watch = pref_out.map(str::to_owned);
+                                // Headless cold-boot recovery: keep the saved recovery target
+                                // separate from the initial fallback so reconnecting the preferred
+                                // device (e.g. Bluetooth) restores it even in `--background` mode.
+                                let recovery_out_id = saved_out_id.map(str::to_owned);
+                                let dm_watch = config_bg.device_manager.clone();
                                 let dsp_watch = controls.clone();
                                 let watch_start = Instant::now();
                                 let _ = std::thread::Builder::new()
                                     .name("rustmix-device-watch".to_owned())
                                     .spawn(move || {
-                                        let Some(want_id) = pref_out_watch else {
+                                        let Some(want_id) = recovery_out_id else {
                                             return;
                                         };
                                         let Ok(watcher) = WasapiThread::spawn() else {
@@ -10713,9 +10759,11 @@ impl Application for RustMixApp {
                                                 break;
                                             }
                                             if let Ok(list) = watcher.list_devices()
-                                                && let Some(dev) = list
-                                                    .iter()
-                                                    .find(|d| d.id == want_id && !is_virtual_device(&d.name))
+                                                && let Some(dev) = list.iter().find(|d| {
+                                                    d.id == want_id
+                                                        && !is_virtual_device(&d.name)
+                                                        && !dm_watch.is_excluded(&d.name)
+                                                })
                                             {
                                                 dsp_watch.set_physical_output(
                                                     dev.id.clone(),
