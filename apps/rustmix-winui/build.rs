@@ -124,15 +124,53 @@ fn parse_bool_flag(raw: &str) -> Option<bool> {
     }
 }
 
+fn resolve_build_label(branch: &str, github_ref: Option<&str>, is_dev: bool) -> String {
+    if !is_dev {
+        return "Release".to_owned();
+    }
+    if let Some(explicit) = non_empty_env("RUSTMIX_BUILD_LABEL") {
+        return explicit;
+    }
+    let event_name = non_empty_env("GITHUB_EVENT_NAME").unwrap_or_default();
+    let is_pr = event_name == "pull_request"
+        || github_ref.is_some_and(|r| r.starts_with("refs/pull/"))
+        || non_empty_env("RUSTMIX_BUILD_PR")
+            .and_then(|v| parse_digits_only(&v))
+            .is_some()
+        || non_empty_env("PR_NUMBER")
+            .and_then(|v| parse_digits_only(&v))
+            .is_some();
+    if is_pr {
+        return "Test build".to_owned();
+    }
+    let lower_branch = branch.to_ascii_lowercase();
+    let lower_ref = github_ref.unwrap_or_default().to_ascii_lowercase();
+    if lower_branch == "beta"
+        || lower_ref == "refs/heads/beta"
+        || (lower_ref.starts_with("refs/tags/v") && lower_ref.contains("-beta"))
+    {
+        return "Beta".to_owned();
+    }
+    if lower_branch == "development"
+        || lower_ref == "refs/heads/development"
+        || (lower_ref.starts_with("refs/tags/v") && lower_ref.contains("-dev"))
+    {
+        return "Development".to_owned();
+    }
+    "Test build".to_owned()
+}
+
 fn resolve_is_dev_build(branch: &str, github_ref: Option<&str>) -> bool {
     if let Some(flag) = non_empty_env("RUSTMIX_DEV_BUILD").and_then(|v| parse_bool_flag(&v)) {
         return flag;
     }
 
     // Production / main builds must never display the dev top bar.
-    let is_main_ref = github_ref == Some("refs/heads/main") || branch == "main";
-    let is_prod_tag =
-        github_ref.is_some_and(|r| r.starts_with("refs/tags/v") && !r.contains("-dev"));
+    let lower_branch = branch.to_ascii_lowercase();
+    let is_main_ref = github_ref == Some("refs/heads/main") || lower_branch == "main";
+    let is_prod_tag = github_ref.is_some_and(|r| {
+        r.starts_with("refs/tags/v") && !r.contains("-dev") && !r.contains("-beta")
+    });
     if is_main_ref || is_prod_tag {
         return false;
     }
@@ -141,11 +179,15 @@ fn resolve_is_dev_build(branch: &str, github_ref: Option<&str>) -> bool {
     let event_name = non_empty_env("GITHUB_EVENT_NAME").unwrap_or_default();
 
     profile == "debug"
-        || branch == "development"
+        || lower_branch == "development"
+        || lower_branch == "beta"
         || github_ref == Some("refs/heads/development")
+        || github_ref == Some("refs/heads/beta")
         || event_name == "pull_request"
         || github_ref.is_some_and(|r| r.starts_with("refs/pull/"))
-        || github_ref.is_some_and(|r| r.starts_with("refs/tags/v") && r.contains("-dev"))
+        || github_ref.is_some_and(|r| {
+            r.starts_with("refs/tags/v") && (r.contains("-dev") || r.contains("-beta"))
+        })
 }
 
 fn watch_git_refs() {
@@ -170,6 +212,7 @@ fn main() {
 
     for var in [
         "RUSTMIX_DEV_BUILD",
+        "RUSTMIX_BUILD_LABEL",
         "RUSTMIX_BUILD_BRANCH",
         "RUSTMIX_BUILD_COMMIT",
         "RUSTMIX_BUILD_PR",
@@ -190,10 +233,12 @@ fn main() {
     let commit = resolve_commit();
     let pr = resolve_pr(github_ref.as_deref(), &branch);
     let is_dev = resolve_is_dev_build(&branch, github_ref.as_deref());
+    let label = resolve_build_label(&branch, github_ref.as_deref(), is_dev);
 
     println!("cargo::rustc-env=RUSTMIX_BUILD_BRANCH={branch}");
     println!("cargo::rustc-env=RUSTMIX_BUILD_COMMIT={commit}");
     println!("cargo::rustc-env=RUSTMIX_BUILD_PR={pr}");
+    println!("cargo::rustc-env=RUSTMIX_BUILD_LABEL={label}");
     println!(
         "cargo::rustc-env=RUSTMIX_IS_DEV_BUILD={}",
         if is_dev { "1" } else { "0" }

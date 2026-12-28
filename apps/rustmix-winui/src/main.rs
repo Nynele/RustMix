@@ -602,6 +602,7 @@ enum Msg {
         index: usize,
     },
     CopyDevLogs,
+    HoverCopyLogs(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -694,6 +695,7 @@ struct RustMixWinUi {
     open_dropdown: Option<(DropdownId, f64, f64, f64, f64)>,
     hovered_dropdown_item: Option<usize>,
     dev_copy_feedback: Option<(bool, Instant)>,
+    hovered_copy_logs: bool,
     config: WinUiConfig,
     updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
 }
@@ -6363,6 +6365,7 @@ impl Component for RustMixWinUi {
             open_dropdown: None,
             hovered_dropdown_item: None,
             dev_copy_feedback: None,
+            hovered_copy_logs: false,
             config,
             updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
         };
@@ -6428,11 +6431,29 @@ impl Component for RustMixWinUi {
                         }
                     }
                 }
-                // Clear temporary "Copied!" / "Copy failed" feedback in the dev top bar.
+                // Clear temporary "Logs copied" / "Copy failed" feedback in the top bar.
                 if let Some((_, at)) = self.dev_copy_feedback
-                    && at.elapsed() >= Duration::from_millis(2500)
+                    && at.elapsed() >= Duration::from_millis(2400)
                 {
                     self.dev_copy_feedback = None;
+                }
+                // Guard against missed pointer-exit when moving from the Copy logs caption button
+                // directly into native Win32 Minimize/Maximize/Close buttons.
+                #[cfg(target_os = "windows")]
+                if self.hovered_copy_logs {
+                    let tb_h = if dev_bar::IS_DEV_BUILD { 48.0 } else { 32.0 };
+                    let left_offset = if self.dev_copy_feedback.is_some() {
+                        280.0
+                    } else {
+                        268.0
+                    };
+                    let inside =
+                        flyout_win32::cursor_client_dip().is_some_and(|(cx, cy, ww, _)| {
+                            cx >= ww - left_offset && cx < ww - 144.0 && cy >= 0.0 && cy < tb_h
+                        });
+                    if !inside {
+                        self.hovered_copy_logs = false;
+                    }
                 }
                 // Close open custom dropdown on Escape.
                 #[cfg(target_os = "windows")]
@@ -7494,9 +7515,13 @@ impl Component for RustMixWinUi {
             Msg::CopyDevLogs => {
                 let ok = dev_bar::copy_logs_to_clipboard(&dev_bar::log_file_path());
                 if !ok {
-                    log_line("Dev top bar: failed to copy logs to clipboard");
+                    log_line("Top bar: failed to copy logs to clipboard");
                 }
                 self.dev_copy_feedback = Some((ok, Instant::now()));
+                self.hovered_copy_logs = false;
+            }
+            Msg::HoverCopyLogs(hovered) => {
+                self.hovered_copy_logs = hovered;
             }
             Msg::InstallUpdate => {
                 let info_opt = self
@@ -8362,7 +8387,7 @@ impl Component for RustMixWinUi {
         };
         ctx.window_title("");
         let titlebar_h = if dev_bar::IS_DEV_BUILD { 48.0 } else { 32.0 };
-        let top_bar = Grid::new()
+        let top_bar_base = Grid::new()
             .columns([
                 GridLength::Star(1.0),
                 GridLength::Pixel(48.0),
@@ -8371,11 +8396,15 @@ impl Component for RustMixWinUi {
             .height(titlebar_h)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
+            .children((self.build_dev_titlebar(ctx).grid_column(0),));
+        let top_bar = Grid::new()
+            .height(titlebar_h)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
             .grid_row(0)
             .children((
-                self.build_dev_titlebar(ctx).grid_column(0),
-                self.build_copy_logs_caption_button(ctx, titlebar_h)
-                    .grid_column(1),
+                top_bar_base,
+                self.build_copy_logs_caption_control(ctx, titlebar_h),
             ));
         Grid::new()
             .rows([GridLength::Auto, GridLength::Star(1.0)])
@@ -8469,15 +8498,14 @@ impl RustMixWinUi {
                 .into()
         };
 
+        let build_label = if info.label.trim().is_empty() {
+            "Test build"
+        } else {
+            info.label.trim()
+        };
         let mut left_items: Vec<View> = vec![
-            Ellipse::new()
-                .width(5.0)
-                .height(5.0)
-                .fill(accent)
-                .vertical_alignment(VerticalAlignment::Center)
-                .into(),
             TextBlock::new()
-                .text("Test build")
+                .text(build_label)
                 .font_size(11.5)
                 .foreground(accent)
                 .vertical_alignment(VerticalAlignment::Center)
@@ -8526,142 +8554,112 @@ impl RustMixWinUi {
             .left_header(left_header)
     }
 
-    fn build_copy_logs_caption_button(&self, ctx: &ViewContext<Self>, height: f64) -> Button {
+    fn build_copy_logs_caption_control(&self, ctx: &ViewContext<Self>, height: f64) -> View {
         let is_dark = self.config.effective_theme() != ThemeMode::Light;
-        let (glyph, bg, fg) = match self.dev_copy_feedback {
+        let expanded = self.hovered_copy_logs || self.dev_copy_feedback.is_some();
+        let (glyph, label, fg, shift_x, hit_w) = match self.dev_copy_feedback {
             Some((true, _)) => (
                 "\u{E73E}",
-                Color {
-                    a: if is_dark { 42 } else { 30 },
-                    r: 56,
-                    g: 178,
-                    b: 104,
-                },
+                "Logs copied",
                 Color {
                     a: 255,
                     r: if is_dark { 118 } else { 28 },
                     g: if is_dark { 222 } else { 126 },
                     b: if is_dark { 154 } else { 66 },
                 },
+                -82.0,
+                128.0,
             ),
             Some((false, _)) => (
                 "\u{E783}",
-                Color {
-                    a: if is_dark { 46 } else { 30 },
-                    r: 236,
-                    g: 83,
-                    b: 86,
-                },
+                "Copy failed",
                 Color {
                     a: 255,
                     r: if is_dark { 255 } else { 176 },
                     g: if is_dark { 142 } else { 42 },
                     b: if is_dark { 144 } else { 44 },
                 },
+                -76.0,
+                122.0,
             ),
             None => (
                 "\u{E8C8}",
-                Color {
-                    a: 0,
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                },
+                "Copy logs",
                 if is_dark {
                     Color {
-                        a: 225,
+                        a: if self.hovered_copy_logs { 255 } else { 220 },
                         r: 238,
                         g: 240,
                         b: 246,
                     }
                 } else {
                     Color {
-                        a: 220,
+                        a: if self.hovered_copy_logs { 255 } else { 215 },
                         r: 24,
                         g: 28,
                         b: 36,
                     }
                 },
+                if self.hovered_copy_logs { -68.0 } else { 0.0 },
+                if self.hovered_copy_logs { 116.0 } else { 48.0 },
             ),
         };
 
-        let transparent = Color {
-            a: 0,
-            r: 0,
-            g: 0,
-            b: 0,
-        };
-        let caption_overrides = ResourceOverrides::new()
-            .set(
-                "ButtonBorderThickness",
-                windows_reactor::Thickness::new(0.0, 0.0, 0.0, 0.0),
-            )
-            .set("ButtonBorderBrush", transparent)
-            .set("ButtonBorderBrushPointerOver", transparent)
-            .set("ButtonBorderBrushPressed", transparent)
-            .set("ButtonBorderBrushDisabled", transparent)
-            .set("ButtonBackgroundPointerOver", {
-                if is_dark {
-                    Color {
-                        a: 24,
-                        r: 255,
-                        g: 255,
-                        b: 255,
-                    }
-                } else {
-                    Color {
-                        a: 18,
-                        r: 0,
-                        g: 0,
-                        b: 0,
-                    }
-                }
-            })
-            .set("ButtonBackgroundPressed", {
-                if is_dark {
-                    Color {
-                        a: 16,
-                        r: 255,
-                        g: 255,
-                        b: 255,
-                    }
-                } else {
-                    Color {
-                        a: 26,
-                        r: 0,
-                        g: 0,
-                        b: 0,
-                    }
-                }
-            })
-            .set(
-                "ControlCornerRadius",
-                CornerRadius {
-                    top_left: 0.0,
-                    top_right: 0.0,
-                    bottom_right: 0.0,
-                    bottom_left: 0.0,
-                },
-            );
-
-        Button::new()
-            .width(48.0)
-            .height(height)
-            .padding(0.0)
-            .style(ButtonStyle::Subtle)
-            .resource_overrides(caption_overrides)
-            .background(bg)
-            .horizontal_alignment(HorizontalAlignment::Center)
+        let icon = Border::new()
+            .horizontal_alignment(HorizontalAlignment::Right)
             .vertical_alignment(VerticalAlignment::Center)
-            .on_click(ctx.message(Msg::CopyDevLogs))
+            .margin(windows_reactor::Thickness::new(0.0, 0.0, 18.0, 0.0))
+            .is_hit_test_visible(false)
+            .translation(shift_x, 0.0)
+            .translation_transition(Duration::from_millis(200))
             .content(
                 FontIcon::new()
                     .glyph(glyph)
                     .font_size(12.0)
                     .foreground(fg)
-                    .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center),
+            );
+
+        let label_view = Border::new()
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Center)
+            .margin(windows_reactor::Thickness::new(0.0, 0.0, 16.0, 0.0))
+            .is_hit_test_visible(false)
+            .translation(if expanded { 0.0 } else { 14.0 }, 0.0)
+            .translation_transition(Duration::from_millis(200))
+            .opacity(if expanded { 1.0 } else { 0.0 })
+            .opacity_transition(Duration::from_millis(if expanded { 170 } else { 85 }))
+            .content(
+                TextBlock::new()
+                    .text(label)
+                    .font_size(11.5)
+                    .foreground(fg)
+                    .vertical_alignment(VerticalAlignment::Center),
+            );
+
+        Border::new()
+            .width(hit_w)
+            .height(height)
+            .margin(windows_reactor::Thickness::new(0.0, 0.0, 144.0, 0.0))
+            .background(Color {
+                a: 1,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Center)
+            .pointer_cursor(InputSystemCursorShape::Arrow)
+            .on_pointer_entered(ctx.callback(|_: PointerEventInfo| Msg::HoverCopyLogs(true)))
+            .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Msg::HoverCopyLogs(false)))
+            .on_pointer_pressed(ctx.callback(|_: PointerEventInfo| Msg::CopyDevLogs))
+            .content(
+                Grid::new()
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .children((label_view, icon)),
             )
+            .into()
     }
 }
 

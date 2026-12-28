@@ -20,6 +20,7 @@ pub const fn reserved_height() -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuildInfo {
     pub version: &'static str,
+    pub label: &'static str,
     pub pr: &'static str,
     pub branch: &'static str,
     pub commit: &'static str,
@@ -30,6 +31,7 @@ pub struct BuildInfo {
 pub const fn build_info() -> BuildInfo {
     BuildInfo {
         version: env!("CARGO_PKG_VERSION"),
+        label: env!("RUSTMIX_BUILD_LABEL"),
         pr: env!("RUSTMIX_BUILD_PR"),
         branch: env!("RUSTMIX_BUILD_BRANCH"),
         commit: env!("RUSTMIX_BUILD_COMMIT"),
@@ -108,8 +110,10 @@ pub fn format_log_header(info: BuildInfo, timestamp: &str, log_path: &Path) -> S
     } else {
         format!("#{}", info.pr.trim().trim_start_matches('#'))
     };
-    let mode = if info.is_dev {
-        "Test build (dev)"
+    let mode = if !info.label.trim().is_empty() {
+        info.label.trim()
+    } else if info.is_dev {
+        "Test build"
     } else {
         "Release"
     };
@@ -277,6 +281,7 @@ mod tests {
     fn sample_info() -> BuildInfo {
         BuildInfo {
             version: "0.2.0",
+            label: "Test build",
             pr: "52",
             branch: "feat/dev-top-bar",
             commit: "61dcce1",
@@ -306,7 +311,7 @@ mod tests {
         assert!(with_pr.contains("PR: #52"));
         assert!(with_pr.contains("Branch: feat/dev-top-bar"));
         assert!(with_pr.contains("Commit: 61dcce1"));
-        assert!(with_pr.contains("Mode: Test build (dev)"));
+        assert!(with_pr.contains("Mode: Test build"));
 
         let no_pr = format_log_header(
             BuildInfo {
@@ -367,6 +372,7 @@ mod tests {
     fn compile_time_build_info_has_fallbacks() {
         let info = build_info();
         assert_ne!(info.version, "");
+        assert_ne!(info.label, "");
         assert_ne!(info.branch, "");
         assert_ne!(info.commit, "");
     }
