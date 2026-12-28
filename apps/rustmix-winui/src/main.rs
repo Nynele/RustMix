@@ -39,6 +39,7 @@
     clippy::while_float
 )]
 
+mod dev_bar;
 mod device_manager;
 mod updater;
 #[path = "../../rustmix/src/virtual_bridge.rs"]
@@ -101,14 +102,12 @@ const EQ_PRESETS: [(&str, [f64; 5]); 6] = [
 ];
 
 fn log_line(msg: &str) {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let dir = base.join("RustMix").join("logs");
-    if fs::create_dir_all(&dir).is_err() {
+    let path = dev_bar::log_file_path();
+    if let Some(dir) = path.parent()
+        && fs::create_dir_all(dir).is_err()
+    {
         return;
     }
-    let path = dir.join("rustmix-winui.log");
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{msg}");
     }
@@ -1254,6 +1253,8 @@ enum Msg {
         id: DropdownId,
         index: usize,
     },
+    CopyDevLogs,
+    HoverCopyLogs(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1356,6 +1357,8 @@ struct RustMixWinUi {
     slider_drag: Rc<RefCell<Option<SliderDragState>>>,
     slider_drag_gen: Rc<Cell<u64>>,
     synced_state_rev: u64,
+    dev_copy_feedback: Option<(bool, Instant)>,
+    hovered_copy_logs: bool,
     config: WinUiConfig,
     updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
 }
@@ -3055,7 +3058,7 @@ impl RustMixWinUi {
         if let Some(drag) = &self.drag {
             let offset_x = if self.pane_open { 270.0 } else { 122.0 };
             let ghost_left = (drag.x - offset_x).max(0.0);
-            let ghost_top = (drag.y - 20.0).max(0.0);
+            let ghost_top = dev_bar::drag_ghost_top(drag.y, 20.0);
             let ghost_inner: View = if let Some(img) = drag
                 .icon_path
                 .as_deref()
@@ -4443,9 +4446,10 @@ impl RustMixWinUi {
         };
         let actual_h: f64 = (items.len() as f64) * row_h + extra_footer_h + 6.0;
         let left = raw_left.clamp(12.0, (win_w - menu_w - 12.0).max(12.0));
-        // Native WinUI style: subtract the WinUI frame titlebar offset so every popup hugs its trigger (4px gap).
-        const FRAME_TOP_OFFSET: f64 = 26.0;
-        let ay_local = (ay - FRAME_TOP_OFFSET).max(0.0);
+        let titlebar_h = dev_bar::titlebar_height();
+        let win_h = (win_h - titlebar_h).max(200.0);
+        // Subtract the custom title-bar height so every popup hugs its trigger (4px gap).
+        let ay_local = (ay - titlebar_h).max(0.0);
         let (trigger_top, trigger_bottom): (f64, f64) = match id {
             // Mixer Device dropdown triggers sit at a fixed Y below the header + channel label.
             DropdownId::Device(_) => (134.0, 166.0),
@@ -7253,6 +7257,8 @@ impl Component for RustMixWinUi {
             slider_drag: Rc::new(RefCell::new(None)),
             slider_drag_gen: Rc::new(Cell::new(0)),
             synced_state_rev,
+            dev_copy_feedback: None,
+            hovered_copy_logs: false,
             config,
             updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
         };
@@ -7363,6 +7369,40 @@ impl Component for RustMixWinUi {
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                             self.banner_note = None;
                         }
+                    }
+                }
+                // Clear temporary "Logs copied" / "Copy failed" feedback in the dev top bar.
+                // Keep expanded and roll back to "Copy logs" if the cursor is still over it.
+                if dev_bar::IS_DEV_BUILD
+                    && let Some((_, at)) = self.dev_copy_feedback
+                    && at.elapsed() >= Duration::from_millis(2400)
+                {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let tb_h = dev_bar::titlebar_height();
+                        let hit_w = copy_logs_expanded_hit_width(self.dev_copy_feedback);
+                        self.hovered_copy_logs =
+                            flyout_win32::cursor_client_dip().is_some_and(|(cx, cy, ww, _)| {
+                                cx >= ww - (144.0 + hit_w)
+                                    && cx < ww - 144.0
+                                    && cy >= 0.0
+                                    && cy < tb_h
+                            });
+                    }
+                    self.dev_copy_feedback = None;
+                }
+                // Guard against missed pointer-exit when moving from the Copy logs caption control
+                // directly into native Win32 Minimize/Maximize/Close buttons.
+                #[cfg(target_os = "windows")]
+                if dev_bar::IS_DEV_BUILD && self.hovered_copy_logs {
+                    let tb_h = dev_bar::titlebar_height();
+                    let hit_w = copy_logs_expanded_hit_width(self.dev_copy_feedback);
+                    let inside =
+                        flyout_win32::cursor_client_dip().is_some_and(|(cx, cy, ww, _)| {
+                            cx >= ww - (144.0 + hit_w) && cx < ww - 144.0 && cy >= 0.0 && cy < tb_h
+                        });
+                    if !inside {
+                        self.hovered_copy_logs = false;
                     }
                 }
                 // Close open custom dropdown on Escape.
@@ -8536,6 +8576,30 @@ impl Component for RustMixWinUi {
                     }
                 }
             }
+            Msg::CopyDevLogs => {
+                if !dev_bar::IS_DEV_BUILD {
+                    return;
+                }
+                #[cfg(target_os = "windows")]
+                let owner_hwnd = flyout_win32::main_window_hwnd();
+                #[cfg(not(target_os = "windows"))]
+                let owner_hwnd = 0;
+                let ok =
+                    match dev_bar::copy_logs_to_clipboard(&dev_bar::log_file_path(), owner_hwnd) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            log_line(&format!("Top bar: failed to copy logs to clipboard: {err}"));
+                            false
+                        }
+                    };
+                self.dev_copy_feedback = Some((ok, Instant::now()));
+                self.hovered_copy_logs = false;
+            }
+            Msg::HoverCopyLogs(hovered) => {
+                if dev_bar::IS_DEV_BUILD {
+                    self.hovered_copy_logs = hovered;
+                }
+            }
             Msg::InstallUpdate => {
                 let info_opt = self
                     .updater_state
@@ -9342,7 +9406,7 @@ impl Component for RustMixWinUi {
         if let Some(drag) = &self.dm_drag {
             let accent = self.accent_color();
             let ghost_left = (drag.x - 16.0).max(0.0);
-            let ghost_top = (drag.y - 22.0).max(0.0);
+            let ghost_top = dev_bar::drag_ghost_top(drag.y, 22.0);
             let ghost_fg = if drag.connected {
                 Color {
                     a: 255,
@@ -9412,7 +9476,7 @@ impl Component for RustMixWinUi {
                     .into(),
             );
         }
-        let final_root: View = if layers.len() == 1 {
+        let app_root: View = if layers.len() == 1 {
             layers.pop().unwrap()
         } else {
             Grid::new()
@@ -9421,7 +9485,340 @@ impl Component for RustMixWinUi {
                 .children(layers)
                 .into()
         };
-        ctx.window_frame("", final_root)
+        if !dev_bar::IS_DEV_BUILD {
+            return ctx.window_frame("", app_root);
+        }
+        ctx.window_title("");
+        let titlebar_h = dev_bar::titlebar_height();
+        let top_bar_base = Grid::new()
+            .columns([
+                GridLength::Star(1.0),
+                GridLength::Pixel(48.0),
+                GridLength::Pixel(144.0),
+            ])
+            .height(titlebar_h)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .children((self.build_dev_titlebar(ctx).grid_column(0),));
+        let top_bar = Grid::new()
+            .height(titlebar_h)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .grid_row(0)
+            .children((
+                top_bar_base,
+                self.build_copy_logs_caption_control(ctx, titlebar_h),
+            ));
+        Grid::new()
+            .rows([GridLength::Auto, GridLength::Star(1.0)])
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .children((
+                top_bar,
+                Border::new()
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .grid_row(1)
+                    .content(app_root),
+            ))
+            .into()
+    }
+}
+
+impl RustMixWinUi {
+    fn build_dev_titlebar(&self, _ctx: &ViewContext<Self>) -> TitleBar {
+        if !dev_bar::IS_DEV_BUILD {
+            return TitleBar::new().preferred_height(WindowTitleBarHeight::Standard);
+        }
+
+        let info = dev_bar::build_info();
+        let accent = self.accent_color();
+        let is_dark = self.config.effective_theme() != ThemeMode::Light;
+
+        let primary_fg = if is_dark {
+            Color {
+                a: 215,
+                r: 232,
+                g: 236,
+                b: 244,
+            }
+        } else {
+            Color {
+                a: 225,
+                r: 32,
+                g: 36,
+                b: 44,
+            }
+        };
+        let muted_fg = if is_dark {
+            Color {
+                a: 150,
+                r: 192,
+                g: 198,
+                b: 210,
+            }
+        } else {
+            Color {
+                a: 165,
+                r: 82,
+                g: 88,
+                b: 100,
+            }
+        };
+        let sep_fg = if is_dark {
+            Color {
+                a: 95,
+                r: 192,
+                g: 198,
+                b: 210,
+            }
+        } else {
+            Color {
+                a: 110,
+                r: 82,
+                g: 88,
+                b: 100,
+            }
+        };
+
+        let branch = if info.branch.trim().is_empty() {
+            "local"
+        } else {
+            info.branch.trim()
+        };
+        let commit = if info.commit.trim().is_empty() {
+            "unknown"
+        } else {
+            info.commit.trim()
+        };
+
+        let sep = || -> View {
+            TextBlock::new()
+                .text("·")
+                .font_size(11.5)
+                .foreground(sep_fg)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into()
+        };
+
+        let build_label = if info.label.trim().is_empty() {
+            "Test build"
+        } else {
+            info.label.trim()
+        };
+        let mut left_items: Vec<View> = vec![
+            TextBlock::new()
+                .text(build_label)
+                .font_size(11.5)
+                .foreground(accent)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+        ];
+        if !info.pr.trim().is_empty() {
+            let pr_label = format!("PR #{}", info.pr.trim().trim_start_matches('#'));
+            left_items.push(sep());
+            left_items.push(
+                TextBlock::new()
+                    .text(pr_label)
+                    .font_size(11.5)
+                    .foreground(primary_fg)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .into(),
+            );
+        }
+        left_items.push(sep());
+        left_items.push(
+            TextBlock::new()
+                .text(branch)
+                .font_size(11.5)
+                .foreground(muted_fg)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+        );
+        left_items.push(sep());
+        left_items.push(
+            TextBlock::new()
+                .text(commit)
+                .font_size(11.5)
+                .foreground(sep_fg)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+        );
+
+        let left_header = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(7.0)
+            .margin(windows_reactor::Thickness::new(14.0, 0.0, 0.0, 0.0))
+            .vertical_alignment(VerticalAlignment::Center)
+            .children(left_items);
+
+        TitleBar::new()
+            .preferred_height(WindowTitleBarHeight::Tall)
+            .left_header(left_header)
+    }
+
+    fn build_copy_logs_caption_control(&self, ctx: &ViewContext<Self>, height: f64) -> View {
+        let is_dark = self.config.effective_theme() != ThemeMode::Light;
+        let expanded = self.hovered_copy_logs || self.dev_copy_feedback.is_some();
+        let is_copied = matches!(self.dev_copy_feedback, Some((true, _)));
+        let is_failed = matches!(self.dev_copy_feedback, Some((false, _)));
+        let label_w = match self.dev_copy_feedback {
+            Some((true, _)) => COPY_LOGS_COPIED_W,
+            Some((false, _)) => COPY_LOGS_FAILED_W,
+            None => COPY_LOGS_LABEL_W,
+        };
+        let default_fg = if is_dark {
+            Color {
+                a: if self.hovered_copy_logs { 255 } else { 220 },
+                r: 238,
+                g: 240,
+                b: 246,
+            }
+        } else {
+            Color {
+                a: if self.hovered_copy_logs { 255 } else { 215 },
+                r: 24,
+                g: 28,
+                b: 36,
+            }
+        };
+        let copied_fg = Color {
+            a: 255,
+            r: if is_dark { 118 } else { 28 },
+            g: if is_dark { 222 } else { 126 },
+            b: if is_dark { 154 } else { 66 },
+        };
+        let failed_fg = Color {
+            a: 255,
+            r: if is_dark { 255 } else { 176 },
+            g: if is_dark { 142 } else { 42 },
+            b: if is_dark { 144 } else { 44 },
+        };
+        let icon_fg = if is_copied {
+            copied_fg
+        } else if is_failed {
+            failed_fg
+        } else {
+            default_fg
+        };
+        let glyph = if is_copied {
+            "\u{E73E}"
+        } else if is_failed {
+            "\u{E783}"
+        } else {
+            "\u{E8C8}"
+        };
+
+        // Single rigid group inside a hardware-clipped ScrollViewer whose right edge sits
+        // flush with the native Minimize button (fromRight = 144px). Any pixels sliding right
+        // are clipped cleanly behind that boundary instead of bleeding over Minimize.
+        const GROUP_GAP: f64 = 6.0;
+        const INNER_RIGHT_PAD: f64 = 12.0;
+        let closed_shift_x: f64 = label_w + GROUP_GAP - 6.0; // centers 12px icon at fromRight = 168px
+        let hit_w = if expanded {
+            copy_logs_expanded_hit_width(self.dev_copy_feedback)
+        } else {
+            48.0
+        };
+
+        // Vertical roll + cross-fade between "Copy logs", "Logs copied", and "Copy failed".
+        let make_slot_label = |text: &'static str, fg: Color, active: bool, rest_y: f64| -> View {
+            let show = expanded && active;
+            Border::new()
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Center)
+                .translation(0.0, if show { 0.0 } else { rest_y })
+                .translation_transition(Duration::from_millis(190))
+                .opacity(if show { 1.0 } else { 0.0 })
+                .opacity_transition(Duration::from_millis(if show { 170 } else { 120 }))
+                .content(
+                    TextBlock::new()
+                        .text(text)
+                        .font_size(11.5)
+                        .foreground(fg)
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )
+                .into()
+        };
+
+        let animated_label_stack = Grid::new()
+            .width(label_w)
+            .height(20.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                make_slot_label("Copy logs", default_fg, !is_copied && !is_failed, -9.0),
+                make_slot_label("Logs copied", copied_fg, is_copied, 9.0),
+                make_slot_label("Copy failed", failed_fg, is_failed, 9.0),
+            ));
+
+        let visual_group = Border::new()
+            .height(height)
+            .margin(windows_reactor::Thickness::new(
+                0.0,
+                0.0,
+                INNER_RIGHT_PAD,
+                0.0,
+            ))
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Center)
+            .is_hit_test_visible(false)
+            .translation(if expanded { 0.0 } else { closed_shift_x }, 0.0)
+            .translation_transition(Duration::from_millis(210))
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(GROUP_GAP)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        FontIcon::new()
+                            .glyph(glyph)
+                            .font_size(12.0)
+                            .foreground(icon_fg)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        animated_label_stack,
+                    )),
+            );
+
+        let clipped_visual = ScrollViewer::new()
+            .width(160.0)
+            .height(height)
+            .margin(windows_reactor::Thickness::new(0.0, 0.0, 144.0, 0.0))
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Center)
+            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Hidden)
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+            .is_hit_test_visible(false)
+            .content(
+                Grid::new()
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .children((visual_group,)),
+            );
+
+        // Separate hit target so resizing it never clips the animated label.
+        let hit_box = Border::new()
+            .width(hit_w)
+            .height(height)
+            .margin(windows_reactor::Thickness::new(0.0, 0.0, 144.0, 0.0))
+            .background(Color {
+                a: 1,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Center)
+            .pointer_cursor(InputSystemCursorShape::Arrow)
+            .on_pointer_entered(ctx.callback(|_: PointerEventInfo| Msg::HoverCopyLogs(true)))
+            .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Msg::HoverCopyLogs(false)))
+            .on_pointer_pressed(ctx.callback(|_: PointerEventInfo| Msg::CopyDevLogs));
+
+        Grid::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .children((clipped_visual, hit_box))
+            .into()
     }
 }
 
@@ -11480,6 +11877,17 @@ mod flyout_win32 {
         LAST_APPLIED.with(|cell| {
             *cell.borrow_mut() = (search.found_hwnd, ico_path.to_owned());
         });
+    }
+
+    pub fn main_window_hwnd() -> isize {
+        let mut search = MainSearchCtx {
+            target_pid: std::process::id(),
+            found_hwnd: 0,
+        };
+        unsafe {
+            EnumWindows(enum_main_cb, (&raw mut search) as isize);
+        }
+        search.found_hwnd
     }
 
     pub fn apply_main_dwm_border(dark: bool) {
