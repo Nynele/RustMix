@@ -626,6 +626,8 @@ enum Msg {
     },
     CloseEqContextMenu,
     DismissEqLimitNotice,
+    HoverEqMenuItem(Option<usize>),
+    HoverEqPill(Option<usize>),
     ToggleMute(ChannelId),
     SetChatMix(f64),
     ToggleDarkMode(bool),
@@ -829,6 +831,8 @@ struct RustMixWinUi {
     drag_eq_graph_w: f64,
     selected_eq_band: HashMap<ChannelId, usize>,
     eq_context_menu: Option<EqContextMenu>,
+    hovered_eq_menu_item: Option<usize>,
+    hovered_eq_pill: Option<usize>,
     eq_limit_notice: Option<ChannelId>,
     chat_mix: ChatMix,
     defaults: DefaultEndpointStatus,
@@ -2659,21 +2663,46 @@ impl RustMixWinUi {
             .enumerate()
             .map(|(idx, node)| {
                 let is_sel = idx == selected_band;
+                let is_hov = self.hovered_eq_pill == Some(idx);
                 let pill_bg = if is_sel {
                     accent
+                } else if is_hov {
+                    Color {
+                        a: if self.config.dark_mode { 46 } else { 32 },
+                        r: accent.r,
+                        g: accent.g,
+                        b: accent.b,
+                    }
                 } else if !node.enabled {
                     Color {
-                        a: if self.config.dark_mode { 10 } else { 14 },
+                        a: if self.config.dark_mode { 8 } else { 10 },
                         r: 128,
                         g: 132,
                         b: 144,
                     }
                 } else {
                     Color {
-                        a: if self.config.dark_mode { 24 } else { 18 },
-                        r: 160,
-                        g: 168,
-                        b: 185,
+                        a: if self.config.dark_mode { 22 } else { 16 },
+                        r: 165,
+                        g: 172,
+                        b: 188,
+                    }
+                };
+                let pill_border = if is_sel || is_hov {
+                    accent
+                } else if !node.enabled {
+                    Color {
+                        a: 26,
+                        r: 140,
+                        g: 145,
+                        b: 160,
+                    }
+                } else {
+                    Color {
+                        a: 42,
+                        r: 180,
+                        g: 186,
+                        b: 200,
                     }
                 };
                 let pill_fg = if is_sel {
@@ -2704,23 +2733,50 @@ impl RustMixWinUi {
                 };
                 Border::new()
                     .background(pill_bg)
+                    .border_brush(pill_border)
+                    .border_thickness(1.0)
                     .corner_radius(6.0)
-                    .padding(5.0)
+                    .padding(6.0)
+                    .pointer_cursor(InputSystemCursorShape::Arrow)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .on_pointer_entered(
+                        ctx.callback(move |_: PointerEventInfo| Msg::HoverEqPill(Some(idx))),
+                    )
+                    .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Msg::HoverEqPill(None)))
                     .on_pointer_pressed(
                         ctx.callback(move |_: PointerEventInfo| Msg::SelectEqBand(id, idx)),
                     )
                     .content(
-                        TextBlock::new()
-                            .text(format!("{} {}", idx + 1, node.kind.short_label()))
-                            .font_size(11.0)
-                            .foreground(pill_fg)
-                            .horizontal_alignment(HorizontalAlignment::Center),
+                        StackPanel::new()
+                            .spacing(1.0)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .children((
+                                TextBlock::new()
+                                    .text(format!("{} · {}", idx + 1, node.kind.short_label()))
+                                    .font_size(11.0)
+                                    .foreground(pill_fg)
+                                    .horizontal_alignment(HorizontalAlignment::Center),
+                                TextBlock::new()
+                                    .text(format_eq_freq(node.freq_hz))
+                                    .font_size(9.5)
+                                    .foreground(if is_sel {
+                                        Color {
+                                            a: 215,
+                                            r: 20,
+                                            g: 20,
+                                            b: 24,
+                                        }
+                                    } else {
+                                        self.muted_text()
+                                    })
+                                    .horizontal_alignment(HorizontalAlignment::Center),
+                            )),
                     )
                     .grid_column(i32::try_from(idx).unwrap_or(0))
                     .into()
             })
             .collect();
+        let slider_track_w = ((graph_w - 64.0) / 4.0 - 16.0).clamp(96.0, 260.0);
 
         let eq_card = self.settings_card(
             StackPanel::new()
@@ -2813,8 +2869,42 @@ impl RustMixWinUi {
                                         ctx,
                                     ),
                                     Grid::new()
+                                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                                        .width(graph_w)
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .children((
+                                            TextBlock::new()
+                                                .text("NODES")
+                                                .font_size(10.5)
+                                                .foreground(self.muted_text())
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .grid_column(0),
+                                            Border::new()
+                                                .background(Color {
+                                                    a: if at_max_nodes { 42 } else { 20 },
+                                                    r: if at_max_nodes { accent.r } else { 160 },
+                                                    g: if at_max_nodes { accent.g } else { 168 },
+                                                    b: if at_max_nodes { accent.b } else { 184 },
+                                                })
+                                                .corner_radius(10.0)
+                                                .padding(4.0)
+                                                .grid_column(1)
+                                                .content(
+                                                    TextBlock::new()
+                                                        .text(format!(
+                                                            "  {node_count} / {EQ_MAX_NODES}  "
+                                                        ))
+                                                        .font_size(10.5)
+                                                        .foreground(if at_max_nodes {
+                                                            accent
+                                                        } else {
+                                                            self.muted_text()
+                                                        }),
+                                                ),
+                                        )),
+                                    Grid::new()
                                         .columns(vec![GridLength::Star(1.0); node_count])
-                                        .column_spacing(4.0)
+                                        .column_spacing(6.0)
                                         .width(graph_w)
                                         .horizontal_alignment(HorizontalAlignment::Stretch)
                                         .children(eq_band_pills),
@@ -2859,32 +2949,73 @@ impl RustMixWinUi {
                     Border::new()
                         .background(self.subtle_surface())
                         .corner_radius(8.0)
-                        .padding(12.0)
+                        .padding(14.0)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .content(
-                            Grid::new()
-                                .columns([
-                                    GridLength::Auto,
-                                    GridLength::Pixel(132.0),
-                                    GridLength::Star(1.0),
-                                    GridLength::Star(1.0),
-                                    GridLength::Star(1.0),
-                                    GridLength::Star(1.0),
-                                ])
-                                .column_spacing(12.0)
+                            StackPanel::new()
+                                .spacing(14.0)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
                                 .children((
-                                    StackPanel::new()
-                                        .spacing(4.0)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .grid_column(0)
+                                    // Row 1: Node identity + enable toggle + filter type + delete action
+                                    Grid::new()
+                                        .columns([
+                                            GridLength::Auto,
+                                            GridLength::Auto,
+                                            GridLength::Auto,
+                                            GridLength::Star(1.0),
+                                            GridLength::Auto,
+                                        ])
+                                        .column_spacing(14.0)
                                         .children((
-                                            TextBlock::new()
-                                                .text(format!("Node {}", selected_band + 1))
-                                                .font_size(12.0)
-                                                .foreground(accent),
                                             StackPanel::new()
                                                 .orientation(Orientation::Horizontal)
-                                                .spacing(6.0)
+                                                .spacing(8.0)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .grid_column(0)
+                                                .children((
+                                                    Border::new()
+                                                        .background(Color {
+                                                            a: if sel_node.enabled { 46 } else { 20 },
+                                                            r: accent.r,
+                                                            g: accent.g,
+                                                            b: accent.b,
+                                                        })
+                                                        .corner_radius(6.0)
+                                                        .padding(6.0)
+                                                        .content(
+                                                            TextBlock::new()
+                                                                .text(format!(
+                                                                    "Node {}",
+                                                                    selected_band + 1
+                                                                ))
+                                                                .font_size(12.5)
+                                                                .foreground(if sel_node.enabled {
+                                                                    accent
+                                                                } else {
+                                                                    self.muted_text()
+                                                                }),
+                                                        ),
+                                                    TextBlock::new()
+                                                        .text(if sel_node.enabled {
+                                                            format!(
+                                                                "{} · Q {:.2}",
+                                                                format_eq_freq(sel_node.freq_hz),
+                                                                sel_node.q
+                                                            )
+                                                        } else {
+                                                            "Bypassed".to_string()
+                                                        })
+                                                        .font_size(12.0)
+                                                        .foreground(self.muted_text())
+                                                        .vertical_alignment(
+                                                            VerticalAlignment::Center,
+                                                        ),
+                                                )),
+                                            StackPanel::new()
+                                                .orientation(Orientation::Horizontal)
+                                                .spacing(8.0)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .grid_column(1)
                                                 .children((
                                                     self.build_accent_toggle(
                                                         None,
@@ -2899,102 +3030,150 @@ impl RustMixWinUi {
                                                         },
                                                         ctx,
                                                     ),
-                                                    Button::new()
-                                                        .content("Delete")
-                                                        .is_enabled(
-                                                            page.eq_enabled
-                                                                && node_count > EQ_MIN_NODES,
-                                                        )
-                                                        .on_click(ctx.message(Msg::DeleteEqNode {
-                                                            id,
-                                                            band: selected_band,
-                                                        })),
                                                 )),
+                                            StackPanel::new()
+                                                .orientation(Orientation::Horizontal)
+                                                .spacing(8.0)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .grid_column(2)
+                                                .children((
+                                                    TextBlock::new()
+                                                        .text("Filter")
+                                                        .font_size(11.5)
+                                                        .foreground(self.muted_text())
+                                                        .vertical_alignment(
+                                                            VerticalAlignment::Center,
+                                                        ),
+                                                    self.build_accent_dropdown(
+                                                        DropdownId::EqFilterType(id),
+                                                        None,
+                                                        sel_kind_idx.map_or("Peaking", |i| {
+                                                            FilterKind::ALL[i].label()
+                                                        }),
+                                                        "Filter",
+                                                        page.eq_enabled,
+                                                        ctx,
+                                                    )
+                                                    .width(136.0),
+                                                )),
+                                            Rectangle::new()
+                                                .width(0.0)
+                                                .height(0.0)
+                                                .grid_column(3),
+                                            Button::new()
+                                                .content("Delete node")
+                                                .is_enabled(
+                                                    page.eq_enabled && node_count > EQ_MIN_NODES,
+                                                )
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .on_click(ctx.message(Msg::DeleteEqNode {
+                                                    id,
+                                                    band: selected_band,
+                                                }))
+                                                .grid_column(4),
                                         )),
-                                    StackPanel::new()
-                                        .spacing(4.0)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .grid_column(1)
+                                    // Row 2: Full-width responsive parameter sliders (node Freq/Gain/Q | global Preamp)
+                                    Grid::new()
+                                        .columns([
+                                            GridLength::Star(1.0),
+                                            GridLength::Star(1.0),
+                                            GridLength::Star(1.0),
+                                            GridLength::Pixel(1.0),
+                                            GridLength::Star(1.0),
+                                        ])
+                                        .column_spacing(16.0)
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
                                         .children((
-                                            TextBlock::new()
-                                                .text("Filter type")
-                                                .font_size(11.5)
-                                                .foreground(self.muted_text()),
-                                            self.build_accent_dropdown(
-                                                DropdownId::EqFilterType(id),
-                                                None,
-                                                sel_kind_idx
-                                                    .map_or("Peaking", |i| FilterKind::ALL[i].label()),
-                                                "Filter",
-                                                page.eq_enabled,
-                                                ctx,
-                                            )
-                                            .width(128.0),
+                                            StackPanel::new().grid_column(0).children((
+                                                self.build_accent_slider(
+                                                    format!(
+                                                        "Frequency  ·  {}",
+                                                        format_eq_freq(sel_node.freq_hz)
+                                                    ),
+                                                    sel_node.freq_hz.ln(),
+                                                    20.0_f64.ln(),
+                                                    20_000.0_f64.ln(),
+                                                    slider_track_w,
+                                                    page.eq_enabled,
+                                                    move |v| Msg::SetEqBandFreq {
+                                                        id,
+                                                        band: selected_band,
+                                                        freq_hz: v.exp(),
+                                                    },
+                                                    ctx,
+                                                ),
+                                            )),
+                                            StackPanel::new().grid_column(1).children((
+                                                self.build_accent_slider(
+                                                    if sel_uses_gain {
+                                                        format!(
+                                                            "Gain  ·  {:+.1} dB",
+                                                            sel_node.gain_db
+                                                        )
+                                                    } else {
+                                                        "Gain  ·  N/A (pass filter)".to_string()
+                                                    },
+                                                    sel_node.gain_db,
+                                                    -12.0,
+                                                    12.0,
+                                                    slider_track_w,
+                                                    page.eq_enabled && sel_uses_gain,
+                                                    move |v| Msg::SetEqBand {
+                                                        id,
+                                                        band: selected_band,
+                                                        db: (v * 2.0).round() / 2.0,
+                                                    },
+                                                    ctx,
+                                                ),
+                                            )),
+                                            StackPanel::new().grid_column(2).children((
+                                                self.build_accent_slider(
+                                                    format!("Q  ·  {:.2}", sel_node.q),
+                                                    sel_node.q.ln(),
+                                                    0.1_f64.ln(),
+                                                    18.0_f64.ln(),
+                                                    slider_track_w,
+                                                    page.eq_enabled,
+                                                    move |v| Msg::SetEqBandQ {
+                                                        id,
+                                                        band: selected_band,
+                                                        q: v.exp(),
+                                                    },
+                                                    ctx,
+                                                ),
+                                            )),
+                                            Rectangle::new()
+                                                .width(1.0)
+                                                .height(40.0)
+                                                .fill(Color {
+                                                    a: 38,
+                                                    r: 180,
+                                                    g: 186,
+                                                    b: 200,
+                                                })
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .grid_column(3),
+                                            StackPanel::new().grid_column(4).children((
+                                                self.build_accent_slider(
+                                                    format!(
+                                                        "Global Preamp  ·  {:+.1} dB",
+                                                        page.eq_preamp_db
+                                                    ),
+                                                    page.eq_preamp_db,
+                                                    -12.0,
+                                                    12.0,
+                                                    slider_track_w,
+                                                    page.eq_enabled,
+                                                    move |v| {
+                                                        Msg::SetEqPreamp(
+                                                            id,
+                                                            (v * 2.0).round() / 2.0,
+                                                        )
+                                                    },
+                                                    ctx,
+                                                ),
+                                            )),
                                         )),
-                                    StackPanel::new()
-                                        .grid_column(2)
-                                        .children((self.build_accent_slider(
-                                            format!("Freq  {}", format_eq_freq(sel_node.freq_hz)),
-                                            sel_node.freq_hz.ln(),
-                                            20.0_f64.ln(),
-                                            20_000.0_f64.ln(),
-                                            110.0,
-                                            page.eq_enabled,
-                                            move |v| Msg::SetEqBandFreq {
-                                                id,
-                                                band: selected_band,
-                                                freq_hz: v.exp(),
-                                            },
-                                            ctx,
-                                        ),)),
-                                    StackPanel::new()
-                                        .grid_column(3)
-                                        .children((self.build_accent_slider(
-                                            if sel_uses_gain {
-                                                format!("Gain  {:+.1} dB", sel_node.gain_db)
-                                            } else {
-                                                "Gain  —".to_string()
-                                            },
-                                            sel_node.gain_db,
-                                            -12.0,
-                                            12.0,
-                                            110.0,
-                                            page.eq_enabled && sel_uses_gain,
-                                            move |v| Msg::SetEqBand {
-                                                id,
-                                                band: selected_band,
-                                                db: (v * 2.0).round() / 2.0,
-                                            },
-                                            ctx,
-                                        ),)),
-                                    StackPanel::new()
-                                        .grid_column(4)
-                                        .children((self.build_accent_slider(
-                                            format!("Q  {:.2}", sel_node.q),
-                                            sel_node.q.ln(),
-                                            0.1_f64.ln(),
-                                            18.0_f64.ln(),
-                                            110.0,
-                                            page.eq_enabled,
-                                            move |v| Msg::SetEqBandQ {
-                                                id,
-                                                band: selected_band,
-                                                q: v.exp(),
-                                            },
-                                            ctx,
-                                        ),)),
-                                    StackPanel::new()
-                                        .grid_column(5)
-                                        .children((self.build_accent_slider(
-                                            format!("Preamp  {:+.1} dB", page.eq_preamp_db),
-                                            page.eq_preamp_db,
-                                            -12.0,
-                                            12.0,
-                                            110.0,
-                                            page.eq_enabled,
-                                            move |v| Msg::SetEqPreamp(id, (v * 2.0).round() / 2.0),
-                                            ctx,
-                                        ),)),
                                 )),
                         ),
                 ))
@@ -4003,16 +4182,25 @@ impl RustMixWinUi {
         let page = self.config.playback_pages.get(&id)?;
         let nodes = page.normalized_eq_nodes();
         let is_dark = self.config.dark_mode;
+        let accent = self.accent_color();
         #[cfg(target_os = "windows")]
         let (win_w, win_h) = flyout_win32::main_client_size_dip().unwrap_or((1424.0, 757.0));
         #[cfg(not(target_os = "windows"))]
         let (win_w, win_h) = (1424.0_f64, 757.0_f64);
 
-        let menu_w = 212.0;
-        let menu_h = match menu_state {
-            EqContextMenu::Node { .. } => 88.0,
-            EqContextMenu::Empty { .. } => 48.0,
+        let row_h = 34.0_f64;
+        let row_gap = 2.0_f64;
+        let row_step = row_h + row_gap;
+        let menu_w = 224.0;
+        let inner_w = menu_w - 8.0;
+        let item_count = match menu_state {
+            EqContextMenu::Node { .. } => 2usize,
+            EqContextMenu::Empty { .. } => 1usize,
         };
+        let menu_h = (item_count as f64).mul_add(
+            row_h,
+            (item_count.saturating_sub(1) as f64) * row_gap + 10.0,
+        );
         let left = wx.clamp(12.0, (win_w - menu_w - 12.0).max(12.0));
         let top = (wy - 26.0).clamp(12.0, (win_h - menu_h - 12.0).max(12.0));
         let menu_bg = if is_dark {
@@ -4060,11 +4248,23 @@ impl RustMixWinUi {
                 b: 32,
             }
         };
+        let hover_bg = Color {
+            a: if is_dark { 52 } else { 36 },
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+        };
 
+        let mut hover_valid = false;
         let items: Vec<View> = match menu_state {
             EqContextMenu::Node { id, band, .. } => {
                 let node_enabled = nodes.get(band)?.enabled;
                 let can_delete = nodes.len() > EQ_MIN_NODES;
+                if matches!(self.hovered_eq_menu_item, Some(0))
+                    || (matches!(self.hovered_eq_menu_item, Some(1)) && can_delete)
+                {
+                    hover_valid = true;
+                }
                 let toggle_label = if node_enabled {
                     format!("Disable node {}", band + 1)
                 } else {
@@ -4077,15 +4277,23 @@ impl RustMixWinUi {
                 };
                 vec![
                     Border::new()
+                        .height(row_h)
                         .background(Color {
                             a: 1,
                             r: 0,
                             g: 0,
                             b: 0,
                         })
-                        .corner_radius(5.0)
+                        .corner_radius(6.0)
                         .padding(8.0)
+                        .pointer_cursor(InputSystemCursorShape::Arrow)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .on_pointer_entered(
+                            ctx.callback(|_: PointerEventInfo| Msg::HoverEqMenuItem(Some(0))),
+                        )
+                        .on_pointer_exited(
+                            ctx.callback(|_: PointerEventInfo| Msg::HoverEqMenuItem(None)),
+                        )
                         .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
                             Msg::ToggleEqBand {
                                 id,
@@ -4097,19 +4305,32 @@ impl RustMixWinUi {
                             TextBlock::new()
                                 .text(toggle_label)
                                 .font_size(12.5)
-                                .foreground(fg),
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .foreground(if self.hovered_eq_menu_item == Some(0) {
+                                    accent
+                                } else {
+                                    fg
+                                }),
                         )
                         .into(),
                     Border::new()
+                        .height(row_h)
                         .background(Color {
                             a: 1,
                             r: 0,
                             g: 0,
                             b: 0,
                         })
-                        .corner_radius(5.0)
+                        .corner_radius(6.0)
                         .padding(8.0)
+                        .pointer_cursor(InputSystemCursorShape::Arrow)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .on_pointer_entered(ctx.callback(move |_: PointerEventInfo| {
+                            Msg::HoverEqMenuItem(if can_delete { Some(1) } else { None })
+                        }))
+                        .on_pointer_exited(
+                            ctx.callback(|_: PointerEventInfo| Msg::HoverEqMenuItem(None)),
+                        )
                         .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
                             if can_delete {
                                 Msg::DeleteEqNode { id, band }
@@ -4121,6 +4342,7 @@ impl RustMixWinUi {
                             TextBlock::new()
                                 .text(delete_label)
                                 .font_size(12.5)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .foreground(if can_delete {
                                     Color {
                                         a: 255,
@@ -4142,6 +4364,9 @@ impl RustMixWinUi {
                 ..
             } => {
                 let can_add = nodes.len() < EQ_MAX_NODES;
+                if matches!(self.hovered_eq_menu_item, Some(0)) && can_add {
+                    hover_valid = true;
+                }
                 let label = if can_add {
                     "Create node here".to_string()
                 } else {
@@ -4149,15 +4374,23 @@ impl RustMixWinUi {
                 };
                 vec![
                     Border::new()
+                        .height(row_h)
                         .background(Color {
                             a: 1,
                             r: 0,
                             g: 0,
                             b: 0,
                         })
-                        .corner_radius(5.0)
+                        .corner_radius(6.0)
                         .padding(8.0)
+                        .pointer_cursor(InputSystemCursorShape::Arrow)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .on_pointer_entered(ctx.callback(move |_: PointerEventInfo| {
+                            Msg::HoverEqMenuItem(if can_add { Some(0) } else { None })
+                        }))
+                        .on_pointer_exited(
+                            ctx.callback(|_: PointerEventInfo| Msg::HoverEqMenuItem(None)),
+                        )
                         .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
                             if can_add {
                                 Msg::AddEqNode {
@@ -4173,12 +4406,48 @@ impl RustMixWinUi {
                             TextBlock::new()
                                 .text(label)
                                 .font_size(12.5)
-                                .foreground(if can_add { fg } else { self.muted_text() }),
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .foreground(if !can_add {
+                                    self.muted_text()
+                                } else if self.hovered_eq_menu_item == Some(0) {
+                                    accent
+                                } else {
+                                    fg
+                                }),
                         )
                         .into(),
                 ]
             }
         };
+
+        // Exact same GPU Composition sliding orange hover pill as sidebar nav (180ms / 130ms).
+        #[allow(clippy::cast_precision_loss)]
+        let hover_y = self
+            .hovered_eq_menu_item
+            .filter(|_| hover_valid)
+            .map_or(0.0, |i| (i as f64) * row_step);
+        let hover_pill = Canvas::new()
+            .is_hit_test_visible(false)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .children((Border::new()
+                .width(inner_w)
+                .height(row_h)
+                .corner_radius(6.0)
+                .background(hover_bg)
+                .is_hit_test_visible(false)
+                .translation(0.0, hover_y)
+                .translation_transition(Duration::from_millis(180))
+                .opacity(if hover_valid { 1.0 } else { 0.0 })
+                .opacity_transition(Duration::from_millis(130))
+                .content(
+                    Rectangle::new()
+                        .width(3.0)
+                        .height(18.0)
+                        .fill(accent)
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .vertical_alignment(VerticalAlignment::Center),
+                ),));
 
         let menu_card = Border::new()
             .width(menu_w)
@@ -4189,7 +4458,10 @@ impl RustMixWinUi {
             .padding(4.0)
             .canvas_left(left)
             .canvas_top(top)
-            .content(StackPanel::new().spacing(2.0).children(items));
+            .content(Grid::new().children((
+                hover_pill,
+                StackPanel::new().spacing(row_gap).children(items),
+            )));
 
         Some(
             Grid::new()
@@ -4306,9 +4578,17 @@ impl RustMixWinUi {
                 (right - w, w)
             }
             DropdownId::EqFilterType(_) => {
-                // Filter type dropdown sits in column 1 of the EQ node inspector strip.
-                let left = sidebar_w + CHANNEL_PAGE_PADDING + 16.0 + 12.0 + 84.0 + 12.0;
-                (left, 128.0)
+                // Filter type dropdown sits in row 1 of the reworked EQ node inspector.
+                let left = sidebar_w
+                    + CHANNEL_PAGE_PADDING
+                    + 16.0
+                    + 14.0
+                    + 164.0
+                    + 14.0
+                    + 82.0
+                    + 14.0
+                    + 38.0;
+                (left, 136.0)
             }
             DropdownId::Language | DropdownId::Theme | DropdownId::Backdrop => {
                 let col_idx = match id {
@@ -6996,6 +7276,8 @@ impl Component for RustMixWinUi {
             drag_eq_graph_w: 960.0,
             selected_eq_band: HashMap::new(),
             eq_context_menu: None,
+            hovered_eq_menu_item: None,
+            hovered_eq_pill: None,
             eq_limit_notice: None,
             chat_mix: ChatMix::new(config.chat_mix_balance),
             defaults: DefaultEndpointStatus::default(),
@@ -8395,9 +8677,16 @@ impl Component for RustMixWinUi {
             }
             Msg::CloseEqContextMenu => {
                 self.eq_context_menu = None;
+                self.hovered_eq_menu_item = None;
             }
             Msg::DismissEqLimitNotice => {
                 self.eq_limit_notice = None;
+            }
+            Msg::HoverEqMenuItem(idx) => {
+                self.hovered_eq_menu_item = idx;
+            }
+            Msg::HoverEqPill(idx) => {
+                self.hovered_eq_pill = idx;
             }
             Msg::SelectEqBand(id, band) => {
                 self.eq_context_menu = None;
