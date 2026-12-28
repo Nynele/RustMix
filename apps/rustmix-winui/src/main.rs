@@ -90,20 +90,15 @@ const ACCENT_PRESETS: [(&str, [u8; 3]); 6] = [
     ("Pink", [224, 82, 154]),
     ("Teal", [0, 168, 162]),
 ];
-const EQ_BAND_COUNT: usize = 12;
-const DEFAULT_EQ_12: [(FilterKind, f64, f64); EQ_BAND_COUNT] = [
-    (FilterKind::LowShelf, 31.0, 0.71),
-    (FilterKind::Peaking, 63.0, 1.0),
-    (FilterKind::Peaking, 125.0, 1.0),
-    (FilterKind::Peaking, 250.0, 1.0),
-    (FilterKind::Peaking, 500.0, 1.0),
-    (FilterKind::Peaking, 1_000.0, 1.0),
-    (FilterKind::Peaking, 2_000.0, 1.0),
-    (FilterKind::Peaking, 3_500.0, 1.0),
-    (FilterKind::Peaking, 6_000.0, 1.0),
-    (FilterKind::Peaking, 10_000.0, 1.0),
-    (FilterKind::Peaking, 14_000.0, 1.0),
-    (FilterKind::HighShelf, 16_000.0, 0.71),
+const EQ_MIN_NODES: usize = 1;
+const EQ_MAX_NODES: usize = 12;
+const DEFAULT_EQ_6: [(FilterKind, f64, f64); 6] = [
+    (FilterKind::LowShelf, 40.0, 0.71),
+    (FilterKind::Peaking, 140.0, 1.0),
+    (FilterKind::Peaking, 450.0, 1.0),
+    (FilterKind::Peaking, 1_400.0, 1.0),
+    (FilterKind::Peaking, 4_500.0, 1.0),
+    (FilterKind::HighShelf, 12_000.0, 0.71),
 ];
 const EQ_PRESETS: [(&str, [f64; 5]); 6] = [
     ("Flat", [0.0, 0.0, 0.0, 0.0, 0.0]),
@@ -116,7 +111,7 @@ const EQ_PRESETS: [(&str, [f64; 5]); 6] = [
 const LEGACY_EQ_FREQS: [f64; 5] = [80.0, 260.0, 1_000.0, 4_000.0, 12_000.0];
 
 fn default_eq_nodes() -> Vec<EqNodeState> {
-    DEFAULT_EQ_12
+    DEFAULT_EQ_6
         .iter()
         .map(|&(kind, freq_hz, q)| EqNodeState {
             enabled: true,
@@ -128,25 +123,27 @@ fn default_eq_nodes() -> Vec<EqNodeState> {
         .collect()
 }
 
-fn preset_5_to_12_gains(gains: [f64; 5]) -> [f64; EQ_BAND_COUNT] {
-    std::array::from_fn(|i| {
-        let f_log = DEFAULT_EQ_12[i].1.ln();
-        if f_log <= LEGACY_EQ_FREQS[0].ln() {
-            return gains[0];
+fn interpolate_legacy_gain(gains: [f64; 5], freq_hz: f64) -> f64 {
+    let f_log = freq_hz.ln();
+    if f_log <= LEGACY_EQ_FREQS[0].ln() {
+        return gains[0];
+    }
+    if f_log >= LEGACY_EQ_FREQS[4].ln() {
+        return gains[4];
+    }
+    for s in 0..4 {
+        let a = LEGACY_EQ_FREQS[s].ln();
+        let b = LEGACY_EQ_FREQS[s + 1].ln();
+        if f_log <= b {
+            let t = (f_log - a) / (b - a);
+            return (((gains[s + 1] - gains[s]).mul_add(t, gains[s])) * 2.0).round() / 2.0;
         }
-        if f_log >= LEGACY_EQ_FREQS[4].ln() {
-            return gains[4];
-        }
-        for s in 0..4 {
-            let a = LEGACY_EQ_FREQS[s].ln();
-            let b = LEGACY_EQ_FREQS[s + 1].ln();
-            if f_log <= b {
-                let t = (f_log - a) / (b - a);
-                return (((gains[s + 1] - gains[s]).mul_add(t, gains[s])) * 2.0).round() / 2.0;
-            }
-        }
-        0.0
-    })
+    }
+    0.0
+}
+
+fn preset_5_to_6_gains(gains: [f64; 5]) -> [f64; 6] {
+    std::array::from_fn(|i| interpolate_legacy_gain(gains, DEFAULT_EQ_6[i].1))
 }
 
 fn format_eq_freq(freq_hz: f64) -> String {
@@ -228,11 +225,20 @@ struct ChannelPageState {
 
 impl ChannelPageState {
     fn normalized_eq_nodes(&self) -> Vec<EqNodeState> {
-        if self.eq_nodes.len() == EQ_BAND_COUNT {
-            return self.eq_nodes.clone();
+        // Preserve any saved dynamic node list (1..=12 nodes, including previously saved 12-node configs).
+        if !self.eq_nodes.is_empty() {
+            let mut nodes = self.eq_nodes.clone();
+            nodes.truncate(EQ_MAX_NODES);
+            for node in &mut nodes {
+                node.freq_hz = node.freq_hz.clamp(20.0, 20_000.0);
+                node.gain_db = node.gain_db.clamp(-12.0, 12.0);
+                node.q = node.q.clamp(0.1, 18.0);
+            }
+            return nodes;
         }
+        // Migrate legacy 5-band configs onto the 6 cleanly spaced base nodes.
         let mut nodes = default_eq_nodes();
-        let migrated = preset_5_to_12_gains(self.eq_gains_db);
+        let migrated = preset_5_to_6_gains(self.eq_gains_db);
         for (i, node) in nodes.iter_mut().enumerate() {
             node.gain_db = migrated[i].clamp(-12.0, 12.0);
         }
@@ -240,7 +246,7 @@ impl ChannelPageState {
     }
 
     fn ensure_eq_nodes_mut(&mut self) -> &mut Vec<EqNodeState> {
-        if self.eq_nodes.len() != EQ_BAND_COUNT {
+        if self.eq_nodes.is_empty() || self.eq_nodes.len() > EQ_MAX_NODES {
             self.eq_nodes = self.normalized_eq_nodes();
         }
         &mut self.eq_nodes
@@ -596,6 +602,9 @@ enum Msg {
         id: ChannelId,
         x: f64,
         y: f64,
+        wx: f64,
+        wy: f64,
+        right_click: bool,
         graph_w: f64,
     },
     EqGraphPointerMove {
@@ -606,6 +615,17 @@ enum Msg {
         graph_w: f64,
     },
     EqGraphPointerUp,
+    AddEqNode {
+        id: ChannelId,
+        freq_hz: f64,
+        gain_db: f64,
+    },
+    DeleteEqNode {
+        id: ChannelId,
+        band: usize,
+    },
+    CloseEqContextMenu,
+    DismissEqLimitNotice,
     ToggleMute(ChannelId),
     SetChatMix(f64),
     ToggleDarkMode(bool),
@@ -791,6 +811,8 @@ struct RustMixWinUi {
     drag_eq_offset: (f64, f64),
     drag_eq_graph_w: f64,
     selected_eq_band: HashMap<ChannelId, usize>,
+    eq_context_menu: Option<(ChannelId, usize, f64, f64)>,
+    eq_limit_notice: Option<ChannelId>,
     chat_mix: ChatMix,
     defaults: DefaultEndpointStatus,
     banner_note: Option<String>,
@@ -2602,15 +2624,18 @@ impl RustMixWinUi {
 
         let graph_w = current_eq_graph_width(self.pane_open);
         let nodes = page.normalized_eq_nodes();
+        let node_count = nodes.len();
         let selected_band = self
             .selected_eq_band
             .get(&id)
             .copied()
-            .unwrap_or(5)
-            .min(EQ_BAND_COUNT - 1);
+            .unwrap_or(0)
+            .min(node_count.saturating_sub(1));
         let sel_node = &nodes[selected_band];
         let sel_uses_gain = sel_node.kind.uses_gain();
         let sel_kind_idx = FilterKind::ALL.iter().position(|&k| k == sel_node.kind);
+        let at_max_nodes = node_count >= EQ_MAX_NODES;
+        let show_limit_notice = self.eq_limit_notice == Some(id) && at_max_nodes;
 
         let eq_band_pills: Vec<View> = nodes
             .iter()
@@ -2695,21 +2720,30 @@ impl RustMixWinUi {
                         .column_spacing(12.0)
                         .children((
                             StackPanel::new().spacing(2.0).grid_column(0).children((
-                                TextBlock::new().text("Parametric EQ (12-Band)").font_size(16.0),
                                 TextBlock::new()
-                                    .text(
-                                        "Drag any of the 12 nodes (X: freq, Y: gain) or pick a preset",
-                                    )
+                                    .text(format!("Parametric EQ ({node_count}/{EQ_MAX_NODES})"))
+                                    .font_size(16.0),
+                                TextBlock::new()
+                                    .text(if at_max_nodes {
+                                        "Max 12 nodes reached · Right-click a node to disable or delete"
+                                    } else {
+                                        "Left-drag to move · Right-click empty area to add · Right-click node to edit"
+                                    })
                                     .font_size(12.0)
-                                    .foreground(self.muted_text()),
+                                    .foreground(if show_limit_notice {
+                                        accent
+                                    } else {
+                                        self.muted_text()
+                                    }),
                             )),
                             {
                                 let eq_sel = EQ_PRESETS.iter().position(|(_, vals)| {
-                                    let expected = preset_5_to_12_gains(*vals);
-                                    nodes
-                                        .iter()
-                                        .zip(expected.iter())
-                                        .all(|(n, &e)| (n.gain_db - e).abs() < 0.08)
+                                    let expected = preset_5_to_6_gains(*vals);
+                                    nodes.len() == expected.len()
+                                        && nodes
+                                            .iter()
+                                            .zip(expected.iter())
+                                            .all(|(n, &e)| (n.gain_db - e).abs() < 0.08)
                                 });
                                 let eq_label = eq_sel.map_or("", |idx| EQ_PRESETS[idx].0);
                                 self.build_accent_dropdown(
@@ -2762,11 +2796,47 @@ impl RustMixWinUi {
                                         ctx,
                                     ),
                                     Grid::new()
-                                        .columns([GridLength::Star(1.0); EQ_BAND_COUNT])
+                                        .columns(vec![GridLength::Star(1.0); node_count])
                                         .column_spacing(4.0)
                                         .width(graph_w)
                                         .horizontal_alignment(HorizontalAlignment::Stretch)
                                         .children(eq_band_pills),
+                                    if show_limit_notice {
+                                        View::from(
+                                            Border::new()
+                                                .background(Color {
+                                                    a: 36,
+                                                    r: accent.r,
+                                                    g: accent.g,
+                                                    b: accent.b,
+                                                })
+                                                .border_brush(accent)
+                                                .border_thickness(1.0)
+                                                .corner_radius(6.0)
+                                                .padding(8.0)
+                                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                                .content(
+                                                    Grid::new()
+                                                        .columns([
+                                                            GridLength::Star(1.0),
+                                                            GridLength::Auto,
+                                                        ])
+                                                        .children((
+                                                            TextBlock::new()
+                                                                .text("Maximum of 12 EQ nodes reached. Right-click an existing node to delete one before adding another.")
+                                                                .font_size(12.0)
+                                                                .vertical_alignment(VerticalAlignment::Center)
+                                                                .grid_column(0),
+                                                            Button::new()
+                                                                .content("Dismiss")
+                                                                .on_click(ctx.message(Msg::DismissEqLimitNotice))
+                                                                .grid_column(1),
+                                                        )),
+                                                ),
+                                        )
+                                    } else {
+                                        View::from(Rectangle::new().height(0.0).width(0.0))
+                                    },
                                 )),
                         ),
                     Border::new()
@@ -2795,19 +2865,34 @@ impl RustMixWinUi {
                                                 .text(format!("Node {}", selected_band + 1))
                                                 .font_size(12.0)
                                                 .foreground(accent),
-                                            self.build_accent_toggle(
-                                                None,
-                                                sel_node.enabled,
-                                                page.eq_enabled,
-                                                "On",
-                                                "Off",
-                                                Msg::ToggleEqBand {
-                                                    id,
-                                                    band: selected_band,
-                                                    enabled: !sel_node.enabled,
-                                                },
-                                                ctx,
-                                            ),
+                                            StackPanel::new()
+                                                .orientation(Orientation::Horizontal)
+                                                .spacing(6.0)
+                                                .children((
+                                                    self.build_accent_toggle(
+                                                        None,
+                                                        sel_node.enabled,
+                                                        page.eq_enabled,
+                                                        "On",
+                                                        "Off",
+                                                        Msg::ToggleEqBand {
+                                                            id,
+                                                            band: selected_band,
+                                                            enabled: !sel_node.enabled,
+                                                        },
+                                                        ctx,
+                                                    ),
+                                                    Button::new()
+                                                        .content("Delete")
+                                                        .is_enabled(
+                                                            page.eq_enabled
+                                                                && node_count > EQ_MIN_NODES,
+                                                        )
+                                                        .on_click(ctx.message(Msg::DeleteEqNode {
+                                                            id,
+                                                            band: selected_band,
+                                                        })),
+                                                )),
                                         )),
                                     StackPanel::new()
                                         .spacing(4.0)
@@ -3333,10 +3418,13 @@ impl RustMixWinUi {
                     .map(|(n, _)| (*n).to_string())
                     .collect::<Vec<_>>();
                 let sel = self.config.playback_pages.get(&ch_id).and_then(|page| {
-                    let graph_w = current_eq_graph_width(self.pane_open);
                     let nodes = page.normalized_eq_nodes();
+                    let expected_len = DEFAULT_EQ_6.len();
+                    if nodes.len() != expected_len {
+                        return None;
+                    }
                     EQ_PRESETS.iter().position(|(_, vals)| {
-                        let expected = preset_5_to_12_gains(*vals);
+                        let expected = preset_5_to_6_gains(*vals);
                         nodes
                             .iter()
                             .zip(expected.iter())
@@ -3350,15 +3438,14 @@ impl RustMixWinUi {
                     .iter()
                     .map(|k| k.label().to_string())
                     .collect::<Vec<_>>();
-                let sel_band = self
-                    .selected_eq_band
-                    .get(&ch_id)
-                    .copied()
-                    .unwrap_or(5)
-                    .min(EQ_BAND_COUNT - 1);
                 let sel = self.config.playback_pages.get(&ch_id).and_then(|page| {
-                    let graph_w = current_eq_graph_width(self.pane_open);
                     let nodes = page.normalized_eq_nodes();
+                    let sel_band = self
+                        .selected_eq_band
+                        .get(&ch_id)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(nodes.len().saturating_sub(1));
                     FilterKind::ALL
                         .iter()
                         .position(|&k| k == nodes[sel_band].kind)
@@ -3887,6 +3974,170 @@ impl RustMixWinUi {
                 bar,
             ))
             .into()
+    }
+
+    fn build_eq_context_menu_overlay(&self, ctx: &ViewContext<Self>) -> Option<View> {
+        let (id, band, wx, wy) = self.eq_context_menu?;
+        let page = self.config.playback_pages.get(&id)?;
+        let nodes = page.normalized_eq_nodes();
+        let node_enabled = nodes.get(band)?.enabled;
+        let can_delete = nodes.len() > EQ_MIN_NODES;
+        let is_dark = self.config.dark_mode;
+        #[cfg(target_os = "windows")]
+        let (win_w, win_h) = flyout_win32::main_client_size_dip().unwrap_or((1424.0, 757.0));
+        #[cfg(not(target_os = "windows"))]
+        let (win_w, win_h) = (1424.0_f64, 757.0_f64);
+
+        let menu_w = 188.0;
+        let menu_h = 92.0;
+        let left = wx.clamp(12.0, (win_w - menu_w - 12.0).max(12.0));
+        let top = (wy - 26.0).clamp(12.0, (win_h - menu_h - 12.0).max(12.0));
+        let menu_bg = if is_dark {
+            Color {
+                a: 252,
+                r: 40,
+                g: 41,
+                b: 46,
+            }
+        } else {
+            Color {
+                a: 252,
+                r: 250,
+                g: 251,
+                b: 253,
+            }
+        };
+        let menu_border = if is_dark {
+            Color {
+                a: 72,
+                r: 255,
+                g: 255,
+                b: 255,
+            }
+        } else {
+            Color {
+                a: 48,
+                r: 0,
+                g: 0,
+                b: 0,
+            }
+        };
+        let fg = if is_dark {
+            Color {
+                a: 255,
+                r: 240,
+                g: 242,
+                b: 246,
+            }
+        } else {
+            Color {
+                a: 255,
+                r: 24,
+                g: 26,
+                b: 32,
+            }
+        };
+
+        let toggle_label = if node_enabled {
+            format!("Disable node {}", band + 1)
+        } else {
+            format!("Enable node {}", band + 1)
+        };
+        let delete_label = if can_delete {
+            format!("Delete node {}", band + 1)
+        } else {
+            "Delete (min 1 node)".to_string()
+        };
+        let menu_card = Border::new()
+            .width(menu_w)
+            .background(menu_bg)
+            .border_brush(menu_border)
+            .border_thickness(1.0)
+            .corner_radius(8.0)
+            .padding(4.0)
+            .canvas_left(left)
+            .canvas_top(top)
+            .content(
+                StackPanel::new().spacing(2.0).children((
+                    Border::new()
+                        .background(Color {
+                            a: 1,
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                        })
+                        .corner_radius(5.0)
+                        .padding(8.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
+                            Msg::ToggleEqBand {
+                                id,
+                                band,
+                                enabled: !node_enabled,
+                            }
+                        }))
+                        .content(
+                            TextBlock::new()
+                                .text(toggle_label)
+                                .font_size(12.5)
+                                .foreground(fg),
+                        ),
+                    Border::new()
+                        .background(Color {
+                            a: 1,
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                        })
+                        .corner_radius(5.0)
+                        .padding(8.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
+                            if can_delete {
+                                Msg::DeleteEqNode { id, band }
+                            } else {
+                                Msg::CloseEqContextMenu
+                            }
+                        }))
+                        .content(
+                            TextBlock::new()
+                                .text(delete_label)
+                                .font_size(12.5)
+                                .foreground(if can_delete {
+                                    Color {
+                                        a: 255,
+                                        r: 235,
+                                        g: 105,
+                                        b: 98,
+                                    }
+                                } else {
+                                    self.muted_text()
+                                }),
+                        ),
+                )),
+            );
+
+        Some(
+            Grid::new()
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .children((
+                    Border::new()
+                        .background(Color {
+                            a: 1,
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                        })
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .vertical_alignment(VerticalAlignment::Stretch)
+                        .on_pointer_pressed(
+                            ctx.callback(|_: PointerEventInfo| Msg::CloseEqContextMenu),
+                        ),
+                    Canvas::new().children((menu_card,)),
+                ))
+                .into(),
+        )
     }
 
     fn build_dropdown_overlay(&self, ctx: &ViewContext<Self>) -> Option<View> {
@@ -6670,6 +6921,8 @@ impl Component for RustMixWinUi {
             drag_eq_offset: (0.0, 0.0),
             drag_eq_graph_w: 960.0,
             selected_eq_band: HashMap::new(),
+            eq_context_menu: None,
+            eq_limit_notice: None,
             chat_mix: ChatMix::new(config.chat_mix_balance),
             defaults: DefaultEndpointStatus::default(),
             banner_note: None,
@@ -7365,7 +7618,16 @@ impl Component for RustMixWinUi {
             Msg::FaderPointerUp => {
                 self.dragging_fader = None;
             }
-            Msg::EqGraphPointerDown { id, x, y, graph_w } => {
+            Msg::EqGraphPointerDown {
+                id,
+                x,
+                y,
+                wx,
+                wy,
+                right_click,
+                graph_w,
+            } => {
+                self.eq_context_menu = None;
                 let page = self.config.playback_pages.entry(id).or_default();
                 if page.eq_enabled {
                     let gw = if graph_w > 0.0 {
@@ -7373,6 +7635,27 @@ impl Component for RustMixWinUi {
                     } else {
                         current_eq_graph_width(self.pane_open)
                     };
+                    if right_click {
+                        let nodes = page.ensure_eq_nodes_mut();
+                        if let Some(hit) = eq_find_hit_node(nodes, x, y, gw, 20.0) {
+                            self.selected_eq_band.insert(id, hit);
+                            self.eq_context_menu = Some((id, hit, wx, wy));
+                        } else if nodes.len() >= EQ_MAX_NODES {
+                            self.eq_limit_notice = Some(id);
+                        } else {
+                            let freq_hz = eq_x_to_freq(x, gw);
+                            let gain_db = eq_y_to_db(y);
+                            self.update(
+                                Msg::AddEqNode {
+                                    id,
+                                    freq_hz,
+                                    gain_db,
+                                },
+                                context,
+                            );
+                        }
+                        return;
+                    }
                     let nodes = page.ensure_eq_nodes_mut();
                     let band = eq_find_nearest_node(nodes, x, y, gw);
                     self.selected_eq_band.insert(id, band);
@@ -7820,12 +8103,17 @@ impl Component for RustMixWinUi {
                     }
                     DropdownId::EqFilterType(ch_id) => {
                         if let Some(&kind) = FilterKind::ALL.get(index) {
+                            let max_idx = self
+                                .config
+                                .playback_pages
+                                .get(&ch_id)
+                                .map_or(0, |p| p.normalized_eq_nodes().len().saturating_sub(1));
                             let band = self
                                 .selected_eq_band
                                 .get(&ch_id)
                                 .copied()
-                                .unwrap_or(5)
-                                .min(EQ_BAND_COUNT - 1);
+                                .unwrap_or(0)
+                                .min(max_idx);
                             self.update(
                                 Msg::SetEqBandKind {
                                     id: ch_id,
@@ -7977,46 +8265,109 @@ impl Component for RustMixWinUi {
                 self.sync_channel_dsp(id);
                 save_config = true;
             }
+            Msg::AddEqNode {
+                id,
+                freq_hz,
+                gain_db,
+            } => {
+                let page = self.config.playback_pages.entry(id).or_default();
+                let nodes = page.ensure_eq_nodes_mut();
+                if nodes.len() >= EQ_MAX_NODES {
+                    self.eq_limit_notice = Some(id);
+                } else {
+                    let clamped_freq = freq_hz.clamp(20.0, 20_000.0);
+                    let insert_idx = nodes
+                        .iter()
+                        .position(|n| n.freq_hz > clamped_freq)
+                        .unwrap_or(nodes.len());
+                    nodes.insert(
+                        insert_idx,
+                        EqNodeState {
+                            enabled: true,
+                            kind: FilterKind::Peaking,
+                            freq_hz: clamped_freq,
+                            gain_db: gain_db.clamp(-12.0, 12.0),
+                            q: 1.0,
+                        },
+                    );
+                    self.selected_eq_band.insert(id, insert_idx);
+                    self.eq_limit_notice = None;
+                    self.sync_channel_dsp(id);
+                    save_config = true;
+                }
+            }
+            Msg::DeleteEqNode { id, band } => {
+                self.eq_context_menu = None;
+                let page = self.config.playback_pages.entry(id).or_default();
+                let nodes = page.ensure_eq_nodes_mut();
+                if nodes.len() > EQ_MIN_NODES && band < nodes.len() {
+                    nodes.remove(band);
+                    let next_sel = band.min(nodes.len().saturating_sub(1));
+                    self.selected_eq_band.insert(id, next_sel);
+                    if self.eq_limit_notice == Some(id) {
+                        self.eq_limit_notice = None;
+                    }
+                    self.sync_channel_dsp(id);
+                    save_config = true;
+                }
+            }
+            Msg::CloseEqContextMenu => {
+                self.eq_context_menu = None;
+            }
+            Msg::DismissEqLimitNotice => {
+                self.eq_limit_notice = None;
+            }
             Msg::SelectEqBand(id, band) => {
-                self.selected_eq_band
-                    .insert(id, band.min(EQ_BAND_COUNT - 1));
+                self.eq_context_menu = None;
+                let max_idx = self
+                    .config
+                    .playback_pages
+                    .get(&id)
+                    .map_or(0, |p| p.normalized_eq_nodes().len().saturating_sub(1));
+                self.selected_eq_band.insert(id, band.min(max_idx));
             }
             Msg::ToggleEqBand { id, band, enabled } => {
-                if band < EQ_BAND_COUNT {
-                    let page = self.config.playback_pages.entry(id).or_default();
-                    page.ensure_eq_nodes_mut()[band].enabled = enabled;
+                self.eq_context_menu = None;
+                let page = self.config.playback_pages.entry(id).or_default();
+                let nodes = page.ensure_eq_nodes_mut();
+                if let Some(node) = nodes.get_mut(band) {
+                    node.enabled = enabled;
                     self.sync_channel_dsp(id);
                     save_config = true;
                 }
             }
             Msg::SetEqBand { id, band, db } => {
-                if band < EQ_BAND_COUNT {
-                    let page = self.config.playback_pages.entry(id).or_default();
-                    page.ensure_eq_nodes_mut()[band].gain_db = db.clamp(-12.0, 12.0);
+                let page = self.config.playback_pages.entry(id).or_default();
+                let nodes = page.ensure_eq_nodes_mut();
+                if let Some(node) = nodes.get_mut(band) {
+                    node.gain_db = db.clamp(-12.0, 12.0);
                     self.sync_channel_dsp(id);
                     save_config = true;
                 }
             }
             Msg::SetEqBandFreq { id, band, freq_hz } => {
-                if band < EQ_BAND_COUNT {
-                    let page = self.config.playback_pages.entry(id).or_default();
-                    page.ensure_eq_nodes_mut()[band].freq_hz = freq_hz.clamp(20.0, 20_000.0);
+                let page = self.config.playback_pages.entry(id).or_default();
+                let nodes = page.ensure_eq_nodes_mut();
+                if let Some(node) = nodes.get_mut(band) {
+                    node.freq_hz = freq_hz.clamp(20.0, 20_000.0);
                     self.sync_channel_dsp(id);
                     save_config = true;
                 }
             }
             Msg::SetEqBandQ { id, band, q } => {
-                if band < EQ_BAND_COUNT {
-                    let page = self.config.playback_pages.entry(id).or_default();
-                    page.ensure_eq_nodes_mut()[band].q = q.clamp(0.1, 18.0);
+                let page = self.config.playback_pages.entry(id).or_default();
+                let nodes = page.ensure_eq_nodes_mut();
+                if let Some(node) = nodes.get_mut(band) {
+                    node.q = q.clamp(0.1, 18.0);
                     self.sync_channel_dsp(id);
                     save_config = true;
                 }
             }
             Msg::SetEqBandKind { id, band, kind } => {
-                if band < EQ_BAND_COUNT {
-                    let page = self.config.playback_pages.entry(id).or_default();
-                    page.ensure_eq_nodes_mut()[band].kind = kind;
+                let page = self.config.playback_pages.entry(id).or_default();
+                let nodes = page.ensure_eq_nodes_mut();
+                if let Some(node) = nodes.get_mut(band) {
+                    node.kind = kind;
                     self.sync_channel_dsp(id);
                     save_config = true;
                 }
@@ -8034,15 +8385,21 @@ impl Component for RustMixWinUi {
                 if let Some(&(_, gains)) = EQ_PRESETS.get(preset_idx) {
                     let page = self.config.playback_pages.entry(id).or_default();
                     page.eq_gains_db = gains;
-                    let mapped = preset_5_to_12_gains(gains);
-                    let nodes = page.ensure_eq_nodes_mut();
-                    for (i, node) in nodes.iter_mut().enumerate() {
-                        node.enabled = true;
-                        node.kind = DEFAULT_EQ_12[i].0;
-                        node.freq_hz = DEFAULT_EQ_12[i].1;
-                        node.q = DEFAULT_EQ_12[i].2;
-                        node.gain_db = mapped[i];
-                    }
+                    let mapped = preset_5_to_6_gains(gains);
+                    page.eq_nodes = DEFAULT_EQ_6
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(kind, freq_hz, q))| EqNodeState {
+                            enabled: true,
+                            kind,
+                            freq_hz,
+                            gain_db: mapped[i],
+                            q,
+                        })
+                        .collect();
+                    self.selected_eq_band.insert(id, 0);
+                    self.eq_limit_notice = None;
+                    self.eq_context_menu = None;
                     self.sync_channel_dsp(id);
                     save_config = true;
                 }
@@ -8052,6 +8409,9 @@ impl Component for RustMixWinUi {
                 page.eq_gains_db = [0.0; 5];
                 page.eq_nodes = default_eq_nodes();
                 page.eq_preamp_db = 0.0;
+                self.selected_eq_band.insert(id, 0);
+                self.eq_limit_notice = None;
+                self.eq_context_menu = None;
                 self.sync_channel_dsp(id);
                 save_config = true;
             }
@@ -8710,6 +9070,9 @@ impl Component for RustMixWinUi {
         if let Some(dd_overlay) = self.build_dropdown_overlay(ctx) {
             layers.push(dd_overlay);
         }
+        if let Some(eq_menu) = self.build_eq_context_menu_overlay(ctx) {
+            layers.push(eq_menu);
+        }
         if let Some(drag) = &self.dm_drag {
             let accent = self.accent_color();
             let ghost_left = (drag.x - 16.0).max(0.0);
@@ -9266,6 +9629,29 @@ fn eq_y_to_db(y: f64) -> f64 {
     ((norm * 12.0) * 10.0).round() / 10.0
 }
 
+fn eq_find_hit_node(
+    nodes: &[EqNodeState],
+    x: f64,
+    y: f64,
+    graph_w: f64,
+    max_radius: f64,
+) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, node) in nodes.iter().enumerate() {
+        let nx = eq_freq_to_x(node.freq_hz, graph_w);
+        let ny = eq_db_to_y(if node.kind.uses_gain() {
+            node.gain_db
+        } else {
+            0.0
+        });
+        let dist = (x - nx).hypot(y - ny);
+        if dist <= max_radius && best.is_none_or(|(_, bd)| dist < bd) {
+            best = Some((i, dist));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
 fn eq_find_nearest_node(nodes: &[EqNodeState], x: f64, y: f64, graph_w: f64) -> usize {
     let mut best = 0usize;
     let mut best_dist_sq = f64::MAX;
@@ -9468,7 +9854,7 @@ fn draw_eq_bars(
         }
     }
 
-    // 12 draggable circular EQ nodes (selected node drawn last with accent halo)
+    // Draggable circular EQ nodes: disabled nodes render as hollow muted rings (excluded from DSP/curve).
     let draw_node = |children: &mut Vec<View>, i: usize, node: &EqNodeState| {
         let is_sel = i == selected_band;
         let cx = eq_freq_to_x(node.freq_hz, w);
@@ -9477,17 +9863,33 @@ fn draw_eq_bars(
         } else {
             0.0
         });
-        let node_fill = if !enabled || !node.enabled {
+        let is_active = enabled && node.enabled;
+        let node_fill = if is_active {
+            color
+        } else {
             Color {
-                a: 135,
-                r: 130,
-                g: 136,
-                b: 148,
+                a: 225,
+                r: 28,
+                g: 30,
+                b: 36,
+            }
+        };
+        let node_stroke = if is_active {
+            Color {
+                a: if is_sel { 255 } else { 220 },
+                r: 245,
+                g: 247,
+                b: 250,
             }
         } else {
-            color
+            Color {
+                a: if is_sel { 220 } else { 150 },
+                r: 145,
+                g: 150,
+                b: 162,
+            }
         };
-        if enabled && is_sel {
+        if is_active && is_sel {
             children.push(
                 Ellipse::new()
                     .width(26.0)
@@ -9510,13 +9912,8 @@ fn draw_eq_bars(
                 .width(d)
                 .height(d)
                 .fill(node_fill)
-                .stroke(Color {
-                    a: if is_sel { 255 } else { 210 },
-                    r: 245,
-                    g: 247,
-                    b: 250,
-                })
-                .stroke_thickness(if is_sel { 2.2 } else { 1.5 })
+                .stroke(node_stroke)
+                .stroke_thickness(if is_sel { 2.2 } else { 1.7 })
                 .canvas_left(cx - r)
                 .canvas_top(node_y - r)
                 .into(),
@@ -9546,6 +9943,9 @@ fn draw_eq_bars(
                 id,
                 x: ev.x,
                 y: ev.y,
+                wx: ev.window_x,
+                wy: ev.window_y,
+                right_click: ev.is_right_button_pressed,
                 graph_w: w,
             }),
         )
@@ -11604,6 +12004,7 @@ mod eq_ui_tests {
     #[test]
     fn eq_hit_testing_matches_rendered_node_positions() {
         let nodes = default_eq_nodes();
+        assert_eq!(nodes.len(), 6);
         for &w in &[600.0_f64, 1_120.0, 1_560.0] {
             for (idx, node) in nodes.iter().enumerate() {
                 let x = eq_freq_to_x(node.freq_hz, w);
@@ -11613,7 +12014,45 @@ mod eq_ui_tests {
                     idx,
                     "hit test mismatch for node {idx} at w={w}"
                 );
+                assert_eq!(
+                    eq_find_hit_node(&nodes, x + 5.0, y - 4.0, w, 20.0),
+                    Some(idx),
+                    "right-click hit radius mismatch for node {idx} at w={w}"
+                );
             }
+            assert_eq!(eq_find_hit_node(&nodes, 50.0, 22.0, w, 20.0), None);
         }
+    }
+
+    #[test]
+    fn eq_migration_preserves_saved_12_and_migrates_legacy_5() {
+        // Legacy config with empty eq_nodes migrates to 6 cleanly spaced base nodes.
+        let legacy = ChannelPageState {
+            eq_gains_db: [6.0, 0.0, 0.0, 0.0, -3.0],
+            eq_nodes: Vec::new(),
+            ..ChannelPageState::default()
+        };
+        let migrated = legacy.normalized_eq_nodes();
+        assert_eq!(migrated.len(), 6);
+        assert!((migrated[0].gain_db - 6.0).abs() < 0.1);
+        assert!((migrated[5].gain_db - (-3.0)).abs() < 0.1);
+
+        // Existing saved 12-node config is preserved intact without truncation below 12.
+        let saved_12 = ChannelPageState {
+            eq_nodes: (0..12)
+                .map(|i| EqNodeState {
+                    enabled: i % 2 == 0,
+                    kind: FilterKind::Peaking,
+                    freq_hz: 40.0 * (f64::from(i) + 1.0),
+                    gain_db: 1.5,
+                    q: 1.2,
+                })
+                .collect(),
+            ..ChannelPageState::default()
+        };
+        let kept = saved_12.normalized_eq_nodes();
+        assert_eq!(kept.len(), 12);
+        assert!(kept[0].enabled);
+        assert!(!kept[1].enabled);
     }
 }
