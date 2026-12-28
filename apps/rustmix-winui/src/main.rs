@@ -1502,16 +1502,19 @@ impl RustMixWinUi {
                 b: accent.b,
             };
             return Border::new()
+                .height(MIXER_INFOBAR_HEIGHT)
                 .background(bar_bg)
                 .border_brush(accent)
                 .border_thickness(1.0)
                 .corner_radius(6.0)
-                .padding(12.0)
+                .padding(windows_reactor::Thickness::new(12.0, 8.0, 12.0, 8.0))
                 .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Stretch)
                 .content(
                     Grid::new()
                         .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
                         .column_spacing(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
                         .children((
                             Rectangle::new()
                                 .width(4.0)
@@ -1544,7 +1547,10 @@ impl RustMixWinUi {
         }
         if !should_show_defaults_banner(self.defaults_checked, self.audio.is_some(), &self.defaults)
         {
-            return StackPanel::new().into();
+            return Border::new()
+                .height(MIXER_INFOBAR_HEIGHT)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .into();
         }
         let mut msg =
             "Set RustMix devices as your default audio devices in Windows sound settings."
@@ -1575,16 +1581,19 @@ impl RustMixWinUi {
             b: 86,
         };
         Border::new()
+            .height(MIXER_INFOBAR_HEIGHT)
             .background(bar_bg)
             .border_brush(badge)
             .border_thickness(1.0)
             .corner_radius(6.0)
-            .padding(12.0)
+            .padding(windows_reactor::Thickness::new(12.0, 8.0, 12.0, 8.0))
             .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
             .content(
                 Grid::new()
                     .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
                     .column_spacing(12.0)
+                    .vertical_alignment(VerticalAlignment::Center)
                     .children((
                         Rectangle::new()
                             .width(4.0)
@@ -1597,7 +1606,7 @@ impl RustMixWinUi {
                         TextBlock::new()
                             .text(msg)
                             .text_wrapping(TextWrapping::Wrap)
-                            .font_size(13.0)
+                            .font_size(12.5)
                             .vertical_alignment(VerticalAlignment::Center)
                             .grid_column(1),
                         Button::new()
@@ -2056,13 +2065,24 @@ impl RustMixWinUi {
                             .height(meter_h)
                             .children(fader_children),
                     );
-                let fader_row = Grid::new()
-                    .columns([GridLength::Auto, GridLength::Auto])
-                    .column_spacing(10.0)
+                let fader_row = Border::new()
+                    .padding(windows_reactor::Thickness::new(
+                        0.0,
+                        MIXER_FADER_PAD_Y,
+                        0.0,
+                        MIXER_FADER_PAD_Y,
+                    ))
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_row(2)
-                    .children((fader_canvas, meter_bar));
+                    .content(
+                        Grid::new()
+                            .columns([GridLength::Auto, GridLength::Auto])
+                            .column_spacing(10.0)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .children((fader_canvas, meter_bar)),
+                    );
 
                 Border::new()
                     .background(self.card_bg())
@@ -2091,7 +2111,7 @@ impl RustMixWinUi {
                         Grid::new()
                             .rows([
                                 GridLength::Auto,
-                                GridLength::Auto,
+                                GridLength::Pixel(MIXER_DEVICE_ROW_HEIGHT),
                                 GridLength::Star(1.0),
                                 GridLength::Auto,
                                 GridLength::Auto,
@@ -2200,6 +2220,8 @@ impl RustMixWinUi {
                                     true,
                                     ctx,
                                 )
+                                .height(MIXER_DEVICE_ROW_HEIGHT)
+                                .vertical_alignment(VerticalAlignment::Top)
                                 .grid_row(1),
                                 fader_row,
                                 Grid::new()
@@ -2324,7 +2346,11 @@ impl RustMixWinUi {
             .on_pointer_released(ctx.callback(|_ev: PointerEventInfo| Msg::EndDrag(None)))
             .content(
                 Grid::new()
-                    .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0)])
+                    .rows([
+                        GridLength::Pixel(MIXER_HEADER_HEIGHT),
+                        GridLength::Pixel(MIXER_INFOBAR_HEIGHT),
+                        GridLength::Star(1.0),
+                    ])
                     .row_spacing(12.0)
                     .children((
                         {
@@ -2415,9 +2441,12 @@ impl RustMixWinUi {
                                     refresh_btn.grid_column(2),
                                 ))
                         },
-                        StackPanel::new()
+                        Border::new()
+                            .height(MIXER_INFOBAR_HEIGHT)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .vertical_alignment(VerticalAlignment::Stretch)
                             .grid_row(1)
-                            .children((self.build_infobar(ctx),)),
+                            .content(self.build_infobar(ctx)),
                         Grid::new()
                             .columns(vec![GridLength::Star(1.0); col_count])
                             .column_spacing(10.0)
@@ -8880,6 +8909,24 @@ const EQ_GRAPH_H: f64 = 200.0;
 const EQ_PAD_TOP: f64 = 18.0;
 const EQ_PAD_BOTTOM: f64 = 18.0;
 
+const MIXER_HEADER_HEIGHT: f64 = 38.0;
+const MIXER_INFOBAR_HEIGHT: f64 = 64.0;
+const MIXER_DEVICE_ROW_HEIGHT: f64 = 56.0;
+// Card chrome: padding (20) + border (2) + 6 row gaps (36) + title (28) + Device row (56)
+// + volume/mute row (32) + divider (1) + "Assigned apps" label (17) + apps box (86) = 278.
+const MIXER_CARD_CHROME_HEIGHT: f64 = 278.0;
+const MIXER_FADER_PAD_Y: f64 = 14.0;
+const MIXER_FADER_MIN_HEIGHT: f64 = 140.0;
+const MIXER_FADER_MAX_HEIGHT: f64 = 560.0;
+
+fn compute_fader_height(win_h: f64) -> f64 {
+    // Fixed space outside the channel cards:
+    // titlebar (~36) + mixer padding (40) + 2 row gaps (24) + header (38) + reserved infobar (64) = 202.
+    let outer_chrome = 36.0 + 40.0 + 24.0 + MIXER_HEADER_HEIGHT + MIXER_INFOBAR_HEIGHT;
+    let available = win_h - outer_chrome - MIXER_CARD_CHROME_HEIGHT - MIXER_FADER_PAD_Y * 2.0;
+    available.clamp(MIXER_FADER_MIN_HEIGHT, MIXER_FADER_MAX_HEIGHT)
+}
+
 fn current_fader_height() -> f64 {
     #[cfg(target_os = "windows")]
     let win_h = flyout_win32::main_client_size_dip()
@@ -8887,8 +8934,7 @@ fn current_fader_height() -> f64 {
         .unwrap_or(720.0);
     #[cfg(not(target_os = "windows"))]
     let win_h = 720.0_f64;
-    // Reserve ~400px for titlebar + header + channel title + device picker + %/mute + Assigned apps + padding.
-    (win_h - 400.0).clamp(210.0, 620.0)
+    compute_fader_height(win_h)
 }
 
 fn fader_y_from_pct(pct: f64) -> f64 {
@@ -11410,5 +11456,22 @@ mod tests {
             ..DefaultEndpointStatus::default()
         };
         assert!(!should_show_defaults_banner(true, true, &configured));
+    }
+
+    #[test]
+    fn mixer_fader_height_preserves_spacing_across_window_heights() {
+        let outer_chrome = 36.0 + 40.0 + 24.0 + MIXER_HEADER_HEIGHT + MIXER_INFOBAR_HEIGHT;
+        for win_h in [680.0, 720.0, 756.0, 900.0, 1080.0] {
+            let fader_h = compute_fader_height(win_h);
+            let fader_row_h = win_h - outer_chrome - MIXER_CARD_CHROME_HEIGHT;
+            assert!(
+                (MIXER_FADER_MIN_HEIGHT..=MIXER_FADER_MAX_HEIGHT).contains(&fader_h),
+                "fader height {fader_h} out of bounds for win_h={win_h}"
+            );
+            assert!(
+                fader_h + MIXER_FADER_PAD_Y * 2.0 <= fader_row_h + f64::EPSILON,
+                "fader height {fader_h} leaves insufficient padding in row {fader_row_h} for win_h={win_h}"
+            );
+        }
     }
 }
