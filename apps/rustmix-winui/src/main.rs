@@ -2242,7 +2242,10 @@ impl RustMixWinUi {
                             .children((
                                 TextBlock::new().text(stage).font_size(13.0),
                                 TextBlock::new()
-                                    .text("Window ready — virtual devices attach in parallel without blocking the UI.")
+                                    .text(self.config.language.tr(
+                                        "Window ready — virtual devices attach in parallel without blocking the UI.",
+                                        "Ventana lista — los dispositivos virtuales se conectan en paralelo sin bloquear la UI.",
+                                    ))
                                     .font_size(11.5)
                                     .opacity(0.78),
                             ))
@@ -2258,9 +2261,14 @@ impl RustMixWinUi {
             });
             (bar_bg, accent, inner)
         } else {
-            let mut msg =
-                "Set RustMix devices as your default audio devices in Windows sound settings."
-                    .to_string();
+            let mut msg = self
+                .config
+                .language
+                .tr(
+                    "Set RustMix devices as your default audio devices in Windows sound settings.",
+                    "Configura los dispositivos RustMix como predeterminados en el sonido de Windows.",
+                )
+                .to_string();
             if let Some(note) = &self.banner_note {
                 msg.push(' ');
                 msg.push_str(note);
@@ -2299,7 +2307,11 @@ impl RustMixWinUi {
                             .vertical_alignment(VerticalAlignment::Center)
                             .grid_column(0),
                         Button::new()
-                            .content("Click to auto set defaults")
+                            .content(
+                                self.config
+                                    .language
+                                    .tr("Click to auto set defaults", "Configurar predeterminados"),
+                            )
                             .vertical_alignment(VerticalAlignment::Center)
                             .on_click(ctx.message(Msg::AutoSetDefaults))
                             .grid_column(1),
@@ -3136,9 +3148,9 @@ impl RustMixWinUi {
                                         .spacing(12.0)
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .grid_column(0)
-                                        .children(
-                                            (TextBlock::new().text("Mixer").font_size(26.0),),
-                                        ),
+                                        .children((TextBlock::new()
+                                            .text(self.config.language.tr("Mixer", "Mezclador"))
+                                            .font_size(26.0),)),
                                     StackPanel::new()
                                         .orientation(Orientation::Horizontal)
                                         .spacing(10.0)
@@ -3307,9 +3319,16 @@ impl RustMixWinUi {
                         .column_spacing(12.0)
                         .children((
                             StackPanel::new().spacing(2.0).grid_column(0).children((
-                                TextBlock::new().text("Parametric EQ").font_size(16.0),
                                 TextBlock::new()
-                                    .text("Drag any point on the curve or pick a preset")
+                                    .text(
+                                        self.config.language.tr("Parametric EQ", "EQ paramétrico"),
+                                    )
+                                    .font_size(16.0),
+                                TextBlock::new()
+                                    .text(self.config.language.tr(
+                                        "Drag any point on the curve or pick a preset",
+                                        "Arrastra cualquier punto de la curva o elige un preajuste",
+                                    ))
                                     .font_size(12.0)
                                     .foreground(self.muted_text()),
                             )),
@@ -3324,7 +3343,7 @@ impl RustMixWinUi {
                                     DropdownId::EqPreset(id),
                                     None,
                                     eq_label,
-                                    "Preset",
+                                    self.config.language.tr("Preset", "Preajuste"),
                                     page.eq_enabled,
                                     ctx,
                                 )
@@ -3336,14 +3355,14 @@ impl RustMixWinUi {
                                 None,
                                 page.eq_enabled,
                                 true,
-                                "On",
-                                "Off",
+                                self.config.language.tr("On", "Act."),
+                                self.config.language.tr("Off", "Des."),
                                 Msg::ToggleEq(id, !page.eq_enabled),
                                 ctx,
                             )
                             .grid_column(2),
                             Button::new()
-                                .content("Reset")
+                                .content(self.config.language.tr("Reset", "Restablecer"))
                                 .is_enabled(page.eq_enabled)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .on_click(ctx.message(Msg::ResetEq(id)))
@@ -3387,9 +3406,16 @@ impl RustMixWinUi {
                         .columns([GridLength::Star(1.0), GridLength::Auto])
                         .children((
                             StackPanel::new().spacing(2.0).grid_column(0).children((
-                                TextBlock::new().text("Spatial audio").font_size(16.0),
                                 TextBlock::new()
-                                    .text("Tune directionality and perceived soundstage")
+                                    .text(
+                                        self.config.language.tr("Spatial audio", "Audio espacial"),
+                                    )
+                                    .font_size(16.0),
+                                TextBlock::new()
+                                    .text(self.config.language.tr(
+                                        "Tune directionality and perceived soundstage",
+                                        "Ajusta la direccionalidad y la escena sonora percibida",
+                                    ))
                                     .font_size(12.0)
                                     .foreground(self.muted_text()),
                             )),
@@ -3397,8 +3423,8 @@ impl RustMixWinUi {
                                 None,
                                 page.spatial_enabled,
                                 true,
-                                "On",
-                                "Off",
+                                self.config.language.tr("On", "Act."),
+                                self.config.language.tr("Off", "Des."),
                                 Msg::ToggleSpatial(id, !page.spatial_enabled),
                                 ctx,
                             )
@@ -3428,16 +3454,23 @@ impl RustMixWinUi {
                                 .grid_column(1)
                                 .children((
                                     self.build_accent_toggle(
-                                        Some("Output mode"),
+                                        Some(
+                                            self.config
+                                                .language
+                                                .tr("Output mode", "Modo de salida"),
+                                        ),
                                         page.spatial_headphones,
                                         page.spatial_enabled,
-                                        "Headphones",
-                                        "Speakers",
+                                        self.config.language.tr("Headphones", "Auriculares"),
+                                        self.config.language.tr("Speakers", "Altavoces"),
                                         Msg::SetSpatialHeadphones(id, !page.spatial_headphones),
                                         ctx,
                                     ),
                                     self.build_accent_slider(
-                                        "Performance ↔ Immersion",
+                                        self.config.language.tr(
+                                            "Performance ↔ Immersion",
+                                            "Rendimiento ↔ Inmersión",
+                                        ),
                                         page.spatial_immersion,
                                         0.0,
                                         1.0,
@@ -3447,7 +3480,11 @@ impl RustMixWinUi {
                                         ctx,
                                     ),
                                     self.build_accent_slider(
-                                        format!("Distance: {:>3.0}", page.spatial_distance),
+                                        format!(
+                                            "{}: {:>3.0}",
+                                            self.config.language.tr("Distance", "Distancia"),
+                                            page.spatial_distance
+                                        ),
                                         page.spatial_distance,
                                         0.0,
                                         100.0,
@@ -3472,9 +3509,18 @@ impl RustMixWinUi {
                         .column_spacing(12.0)
                         .children((
                             StackPanel::new().spacing(2.0).grid_column(0).children((
-                                TextBlock::new().text("Volume boost").font_size(16.0),
                                 TextBlock::new()
-                                    .text("Clean extra gain above 0 dB")
+                                    .text(
+                                        self.config
+                                            .language
+                                            .tr("Volume boost", "Refuerzo de volumen"),
+                                    )
+                                    .font_size(16.0),
+                                TextBlock::new()
+                                    .text(self.config.language.tr(
+                                        "Clean extra gain above 0 dB",
+                                        "Ganancia extra limpia por encima de 0 dB",
+                                    ))
                                     .font_size(12.0)
                                     .foreground(self.muted_text()),
                             )),
@@ -3482,15 +3528,19 @@ impl RustMixWinUi {
                                 None,
                                 page.boost_enabled,
                                 true,
-                                "On",
-                                "Off",
+                                self.config.language.tr("On", "Act."),
+                                self.config.language.tr("Off", "Des."),
                                 Msg::ToggleBoost(id, !page.boost_enabled),
                                 ctx,
                             )
                             .grid_column(1),
                         )),
                     self.build_accent_slider(
-                        format!("Gain: {:>4.1} dB", page.boost_db),
+                        format!(
+                            "{}: {:>4.1} dB",
+                            self.config.language.tr("Gain", "Ganancia"),
+                            page.boost_db
+                        ),
                         page.boost_db,
                         0.0,
                         12.0,
@@ -3513,9 +3563,18 @@ impl RustMixWinUi {
                         .column_spacing(12.0)
                         .children((
                             StackPanel::new().spacing(2.0).grid_column(0).children((
-                                TextBlock::new().text("Smart volume").font_size(16.0),
                                 TextBlock::new()
-                                    .text("Smooth sudden loudness spikes")
+                                    .text(
+                                        self.config
+                                            .language
+                                            .tr("Smart volume", "Volumen inteligente"),
+                                    )
+                                    .font_size(16.0),
+                                TextBlock::new()
+                                    .text(self.config.language.tr(
+                                        "Smooth sudden loudness spikes",
+                                        "Suaviza picos repentinos de volumen",
+                                    ))
                                     .font_size(12.0)
                                     .foreground(self.muted_text()),
                             )),
@@ -3523,15 +3582,19 @@ impl RustMixWinUi {
                                 None,
                                 page.smart_vol_enabled,
                                 true,
-                                "On",
-                                "Off",
+                                self.config.language.tr("On", "Act."),
+                                self.config.language.tr("Off", "Des."),
                                 Msg::ToggleSmartVol(id, !page.smart_vol_enabled),
                                 ctx,
                             )
                             .grid_column(1),
                         )),
                     self.build_accent_slider(
-                        format!("Level: {:.2}", page.smart_vol_level),
+                        format!(
+                            "{}: {:.2}",
+                            self.config.language.tr("Level", "Nivel"),
+                            page.smart_vol_level
+                        ),
                         page.smart_vol_level,
                         0.0,
                         1.0,
@@ -3594,10 +3657,16 @@ impl RustMixWinUi {
                                 .grid_column(0)
                                 .children((
                                     TextBlock::new()
-                                        .text("Voice noise cancellation")
+                                        .text(self.config.language.tr(
+                                            "Voice noise cancellation",
+                                            "Cancelación de ruido de voz",
+                                        ))
                                         .font_size(16.0),
                                     TextBlock::new()
-                                        .text("Adaptive broadband suppression for the virtual microphone path")
+                                        .text(self.config.language.tr(
+                                            "Adaptive broadband suppression for the virtual microphone path",
+                                            "Supresión adaptativa de banda ancha para el micrófono virtual",
+                                        ))
                                         .font_size(12.0)
                                         .foreground(self.muted_text()),
                                 )),
@@ -3605,8 +3674,8 @@ impl RustMixWinUi {
                                 None,
                                 mic.ai_nc_enabled,
                                 true,
-                                "On",
-                                "Off",
+                                self.config.language.tr("On", "Act."),
+                                self.config.language.tr("Off", "Des."),
                                 Msg::ToggleAiNc(!mic.ai_nc_enabled),
                                 ctx,
                             )
@@ -3625,13 +3694,20 @@ impl RustMixWinUi {
                         )),
                     TextBlock::new()
                         .text(format!(
-                            "Live input: {:+.1} dB RMS · Output peak: {:+.1} dB",
-                            self.mic_meters.input_rms_db, self.mic_meters.output_peak_db
+                            "{}: {:+.1} dB RMS · {}: {:+.1} dB",
+                            self.config.language.tr("Live input", "Entrada en vivo"),
+                            self.mic_meters.input_rms_db,
+                            self.config.language.tr("Output peak", "Pico de salida"),
+                            self.mic_meters.output_peak_db
                         ))
                         .font_size(12.0)
                         .foreground(self.muted_text()),
                     self.build_accent_slider(
-                        format!("Strength: {:>3.0}%", mic.ai_nc_strength * 100.0),
+                        format!(
+                            "{}: {:>3.0}%",
+                            self.config.language.tr("Strength", "Intensidad"),
+                            mic.ai_nc_strength * 100.0
+                        ),
                         mic.ai_nc_strength,
                         0.0,
                         1.0,
@@ -3653,9 +3729,14 @@ impl RustMixWinUi {
                         .columns([GridLength::Star(1.0), GridLength::Auto])
                         .children((
                             StackPanel::new().spacing(2.0).grid_column(0).children((
-                                TextBlock::new().text("Noise gate").font_size(16.0),
                                 TextBlock::new()
-                                    .text("Mute microphone below threshold between phrases")
+                                    .text(self.config.language.tr("Noise gate", "Puerta de ruido"))
+                                    .font_size(16.0),
+                                TextBlock::new()
+                                    .text(self.config.language.tr(
+                                        "Mute microphone below threshold between phrases",
+                                        "Silencia el micrófono por debajo del umbral entre frases",
+                                    ))
                                     .font_size(12.0)
                                     .foreground(self.muted_text()),
                             )),
@@ -3663,8 +3744,8 @@ impl RustMixWinUi {
                                 None,
                                 mic.gate_enabled,
                                 true,
-                                "On",
-                                "Off",
+                                self.config.language.tr("On", "Act."),
+                                self.config.language.tr("Off", "Des."),
                                 Msg::ToggleGate(!mic.gate_enabled),
                                 ctx,
                             )
@@ -3672,12 +3753,13 @@ impl RustMixWinUi {
                         )),
                     self.build_accent_slider(
                         format!(
-                            "Threshold: {:>4.0} dB  ({})",
+                            "{}: {:>4.0} dB  ({})",
+                            self.config.language.tr("Threshold", "Umbral"),
                             mic.gate_threshold_db,
                             if self.mic_meters.gate_open {
-                                "OPEN"
+                                self.config.language.tr("OPEN", "ABIERTA")
                             } else {
-                                "CLOSED"
+                                self.config.language.tr("CLOSED", "CERRADA")
                             }
                         ),
                         mic.gate_threshold_db.clamp(-80.0, -20.0),
@@ -3701,9 +3783,14 @@ impl RustMixWinUi {
                         .columns([GridLength::Star(1.0), GridLength::Auto])
                         .children((
                             StackPanel::new().spacing(2.0).grid_column(0).children((
-                                TextBlock::new().text("Compressor").font_size(16.0),
                                 TextBlock::new()
-                                    .text("Keep vocal loudness consistent during loud peaks")
+                                    .text(self.config.language.tr("Compressor", "Compresor"))
+                                    .font_size(16.0),
+                                TextBlock::new()
+                                    .text(self.config.language.tr(
+                                        "Keep vocal loudness consistent during loud peaks",
+                                        "Mantiene el volumen vocal consistente en los picos fuertes",
+                                    ))
                                     .font_size(12.0)
                                     .foreground(self.muted_text()),
                             )),
@@ -3711,8 +3798,8 @@ impl RustMixWinUi {
                                 None,
                                 mic.compressor_enabled,
                                 true,
-                                "On",
-                                "Off",
+                                self.config.language.tr("On", "Act."),
+                                self.config.language.tr("Off", "Des."),
                                 Msg::ToggleCompressor(!mic.compressor_enabled),
                                 ctx,
                             )
@@ -3720,7 +3807,8 @@ impl RustMixWinUi {
                         )),
                     self.build_accent_slider(
                         format!(
-                            "Level: {:>3.0}%  (GR {:+.1} dB)",
+                            "{}: {:>3.0}%  (GR {:+.1} dB)",
+                            self.config.language.tr("Level", "Nivel"),
                             mic.compressor_level * 100.0,
                             self.mic_meters.compressor_gain_reduction_db
                         ),
@@ -3749,7 +3837,9 @@ impl RustMixWinUi {
                             .spacing(CHANNEL_PAGE_SPACING)
                             .horizontal_alignment(HorizontalAlignment::Stretch)
                             .children((
-                                TextBlock::new().text("Mic").font_size(28.0),
+                                TextBlock::new()
+                                    .text(self.config.language.tr("Mic", "Micrófono"))
+                                    .font_size(28.0),
                                 nc_card,
                                 Grid::new()
                                     .columns([GridLength::Star(1.0), GridLength::Star(1.0)])
@@ -5284,7 +5374,11 @@ impl RustMixWinUi {
                                             .foreground(self.muted_text()),
                                     )),
                                 Button::new()
-                                    .content("Back to Mixer")
+                                    .content(
+                                        self.config
+                                            .language
+                                            .tr("Back to Mixer", "Volver al Mezclador"),
+                                    )
                                     .vertical_alignment(VerticalAlignment::Center)
                                     .on_click(ctx.message(Msg::Navigate(Some("mixer".to_owned()))))
                                     .grid_column(1),
@@ -5327,6 +5421,7 @@ impl RustMixWinUi {
             .map(|s| s.clone())
             .unwrap_or_default();
 
+        let lang = self.config.language;
         let (tag_label, channel_label, size_label, body_text, has_update) =
             if let Some(info) = &up.available {
                 let mb = info.setup_size as f64 / (1024.0 * 1024.0);
@@ -5341,7 +5436,7 @@ impl RustMixWinUi {
                     if info.setup_size > 0 {
                         format!("{mb:.1} MB")
                     } else {
-                        "Installer".to_owned()
+                        lang.tr("Installer", "Instalador").to_owned()
                     },
                     notes,
                     true,
@@ -5350,8 +5445,8 @@ impl RustMixWinUi {
                 (
                     format!("v{}", env!("CARGO_PKG_VERSION")),
                     self.config.update_channel.label().to_owned(),
-                    "Up to date".to_owned(),
-                    "No newer release is currently available on your selected channel.".to_owned(),
+                    lang.tr("Up to date", "Actualizado").to_owned(),
+                    installed_changelog_notes(lang).to_owned(),
                     false,
                 )
             };
@@ -5457,9 +5552,12 @@ impl RustMixWinUi {
                                     }),
                                 TextBlock::new()
                                     .text(if up.busy {
-                                        "Downloading & verifying…"
+                                        lang.tr(
+                                            "Downloading & verifying…",
+                                            "Descargando y verificando…",
+                                        )
                                     } else {
-                                        "Install update"
+                                        lang.tr("Install update", "Instalar actualización")
                                     })
                                     .font_size(13.0)
                                     .foreground(Color {
@@ -5474,7 +5572,7 @@ impl RustMixWinUi {
             );
             action_children.push(
                 Button::new()
-                    .content("Later")
+                    .content(lang.tr("Later", "Más tarde"))
                     .vertical_alignment(VerticalAlignment::Center)
                     .on_click(ctx.message(Msg::Navigate(Some("mixer".to_owned()))))
                     .into(),
@@ -5482,7 +5580,7 @@ impl RustMixWinUi {
         } else {
             action_children.push(
                 Button::new()
-                    .content("Check for updates")
+                    .content(lang.tr("Check for updates", "Buscar actualizaciones"))
                     .vertical_alignment(VerticalAlignment::Center)
                     .on_click(ctx.message(Msg::CheckForUpdates))
                     .into(),
@@ -5557,7 +5655,7 @@ impl RustMixWinUi {
                                             .vertical_alignment(VerticalAlignment::Center)
                                             .children((
                                                 TextBlock::new()
-                                                    .text("What's new")
+                                                    .text(lang.tr("What's new", "Novedades"))
                                                     .font_size(26.0),
                                                 Border::new()
                                                     .background(badge_bg)
@@ -5578,9 +5676,14 @@ impl RustMixWinUi {
                                         TextBlock::new()
                                             .text(if has_update {
                                                 format!(
-                                                    "Current: v{}  →  New: {} · {channel_label} channel · {size_label} · SHA-256 verified",
+                                                    "{}: v{}  →  {}: {} · {} · {} · {}",
+                                                    lang.tr("Current", "Actual"),
                                                     env!("CARGO_PKG_VERSION"),
-                                                    tag_label
+                                                    lang.tr("New", "Nueva"),
+                                                    tag_label,
+                                                    channel_label,
+                                                    size_label,
+                                                    lang.tr("SHA-256 verified", "SHA-256 verificado"),
                                                 )
                                             } else {
                                                 format!(
@@ -5592,7 +5695,11 @@ impl RustMixWinUi {
                                             .foreground(self.muted_text()),
                                     )),
                                 Button::new()
-                                    .content("Back to Mixer")
+                                    .content(
+                                        self.config
+                                            .language
+                                            .tr("Back to Mixer", "Volver al Mezclador"),
+                                    )
                                     .vertical_alignment(VerticalAlignment::Center)
                                     .on_click(ctx.message(Msg::Navigate(Some("mixer".to_owned()))))
                                     .grid_column(1),
@@ -9529,15 +9636,13 @@ impl Component for RustMixWinUi {
                                             }),
                                     )
                                     .into()
-                            } else if SHOW_GUIDE_NAV {
-                                make_nav_row(
-                                    "tutorial",
-                                    lang.tr("Guide", "Guía"),
-                                    "\u{E897}",
-                                    Page::Tutorial,
-                                )
                             } else {
-                                Border::new().into()
+                                make_nav_row(
+                                    "changelog",
+                                    lang.tr("What's new", "Novedades"),
+                                    "\u{E82D}",
+                                    Page::Changelog,
+                                )
                             };
                             let settings_row = make_nav_row(
                                 "settings",
@@ -9545,11 +9650,7 @@ impl Component for RustMixWinUi {
                                 "\u{E713}",
                                 Page::Settings,
                             );
-                            if has_avail || SHOW_GUIDE_NAV {
-                                vec![first_bottom, settings_row]
-                            } else {
-                                vec![settings_row]
-                            }
+                            vec![first_bottom, settings_row]
                         }),
                     )),
             );
@@ -14746,6 +14847,46 @@ mod native_tray {
     pub fn remove() {}
 }
 
+fn installed_changelog_notes(lang: AppLanguage) -> &'static str {
+    if lang.resolve() == AppLanguage::Spanish {
+        r"## RustMix v0.2.0-beta.3
+- Entrada permanente de **Novedades** en la barra lateral para consultar los cambios tras cada actualización.
+- Traducción completa al español en Mezclador, canales de reproducción (EQ, audio espacial, refuerzo, volumen inteligente), Micrófono, Ajustes, bandeja y notificaciones.
+- Ocultada la entrada **Guía** hasta que la versión rediseñada esté lista.
+
+## RustMix v0.2.0-beta.2
+- Enrutamiento por canal estable al desconectar/reconectar auriculares USB o jack y al reiniciar desde la bandeja.
+- Fallback automático con notificaciones nativas de Windows indicando el dispositivo activo y el anterior (con soporte automático EN/ES).
+- Corrección de uso excesivo de CPU y chasquidos en el servidor USB/IP.
+- Menú de bandeja estilo Windows 11 con **Abrir RustMix**, **Mezclador rápido**, **Reiniciar RustMix** y **Salir**.
+- Raíles redondeados unificados de 6 DIP y captura de puntero en faders y controles deslizantes.
+- Persistencia atómica del Administrador de dispositivos (`winui_config.json` + `device_manager.json`).
+- Endurecimiento de seguridad en USB/IP capture IN (límite 64 KiB) y en el actualizador (SHA-256 en memoria y bloqueo `FileShare::Read` antes de `RunAs`).
+- Migración de licencia a **GPL-3.0-only** (`Nynele`).
+
+## RustMix v0.2.0-beta.1
+- Primera versión beta pública con 5 canales virtuales (`Game`, `Chat`, `Media`, `Aux`, `Mic`), DSP de micrófono y actualizador automático."
+    } else {
+        r"## RustMix v0.2.0-beta.3
+- Permanent **What's new** entry in the sidebar to view release highlights and changelog history after updates.
+- Complete Spanish localization across Mixer, playback channels (EQ, spatial audio, volume boost, smart volume), Microphone, Settings, tray, and notifications.
+- Hidden unfinished **Guide** entry until the hover-based setup guide lands.
+
+## RustMix v0.2.0-beta.2
+- Reliable per-channel routing across physical unplug/replug and tray restarts.
+- Automatic fallback with native Windows notifications naming the active and previous devices (auto EN/ES).
+- Eliminated USB/IP spin-wait CPU burn and audio crackle.
+- Windows 11-style tray menu with **Open RustMix**, **Quick mixer**, **Restart RustMix**, and **Quit**.
+- Unified rounded 6 DIP fader and level-meter rails with reliable pointer capture.
+- Atomic Device Manager persistence (`winui_config.json` + `device_manager.json`).
+- Security hardening for USB/IP capture IN (64 KiB cap) and updater (in-memory SHA-256 + `FileShare::Read` lock before `RunAs`).
+- License migration to **GPL-3.0-only** (`Nynele`).
+
+## RustMix v0.2.0-beta.1
+- First public beta featuring 5 virtual endpoints (`Game`, `Chat`, `Media`, `Aux`, `Mic`), microphone DSP, and auto-updater."
+    }
+}
+
 fn format_device_switch_notification(
     lang: AppLanguage,
     is_mic: bool,
@@ -16058,6 +16199,16 @@ mod fader_drag_tests {
 #[cfg(test)]
 mod device_notification_tests {
     use super::*;
+
+    #[test]
+    fn installed_changelog_matches_selected_language() {
+        let es = installed_changelog_notes(AppLanguage::Spanish);
+        assert!(es.contains("Novedades"));
+        assert!(es.contains("Mezclador"));
+        let en = installed_changelog_notes(AppLanguage::English);
+        assert!(en.contains("What's new"));
+        assert!(en.contains("Mixer"));
+    }
 
     #[test]
     fn formats_device_switch_and_fallback_notifications() {
