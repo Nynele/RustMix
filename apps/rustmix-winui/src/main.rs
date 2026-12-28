@@ -827,6 +827,7 @@ struct RustMixWinUi {
     open_dropdown: Option<(DropdownId, f64, f64, f64, f64)>,
     hovered_dropdown_item: Option<usize>,
     slider_drag: Rc<RefCell<Option<SliderDragState>>>,
+    synced_state_rev: u64,
     config: WinUiConfig,
     updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
 }
@@ -6448,6 +6449,7 @@ fn encode_rgba_png(width: u32, height: u32, raw_scanlines: &[u8]) -> Vec<u8> {
 }
 impl Drop for RustMixWinUi {
     fn drop(&mut self) {
+        self.pull_shared_channel_state();
         self.config.capture_states(&self.states);
         self.config.chat_mix_balance = self.chat_mix.balance();
         self.config.save();
@@ -6455,6 +6457,8 @@ impl Drop for RustMixWinUi {
         let mut shared = self.shared.borrow_mut();
         shared.config = self.config.clone();
         shared.states.clone_from(&self.states);
+        shared.live_controls = None;
+        shared.live_mic_config = None;
         if self.audio.is_some() || self.virtual_host.is_some() {
             shared.runtime = Some(AudioRuntime {
                 audio: self.audio.take(),
@@ -6468,6 +6472,32 @@ impl Drop for RustMixWinUi {
     }
 }
 
+impl RustMixWinUi {
+    /// Pulls canonical channel volumes/mutes from `SharedAudio` into the main window
+    /// without fighting an actively dragged main-window fader or emitting feedback loops.
+    fn pull_shared_channel_state(&mut self) -> bool {
+        let pending_ids = {
+            let mut shared = self.shared.borrow_mut();
+            if shared.state_rev == self.synced_state_rev && shared.pending_audio_sync.is_empty() {
+                return false;
+            }
+            sync_channel_volumes_and_mutes(
+                &mut self.config,
+                &mut self.states,
+                &shared.config,
+                &shared.states,
+                self.dragging_fader,
+            );
+            self.synced_state_rev = shared.state_rev;
+            std::mem::take(&mut shared.pending_audio_sync)
+        };
+        for id in pending_ids {
+            self.apply_channel_audio(id);
+        }
+        true
+    }
+}
+
 impl Component for RustMixWinUi {
     type Input = SharedWindowInput;
     type Message = Msg;
@@ -6475,9 +6505,14 @@ impl Component for RustMixWinUi {
     fn create(input: &SharedWindowInput, context: &ComponentContext<Self>) -> Self {
         let t_win = Instant::now();
         log_line("RustMix WinUI 3 main window opening");
-        let (runtime, config, channels, states, cached_pb, cached_cap) = {
+        let (runtime, config, channels, states, cached_pb, cached_cap, synced_state_rev) = {
             let mut shared = input.shared.borrow_mut();
             let rt = shared.runtime.take();
+            if let Some(ref r) = rt {
+                shared.live_controls = r.virtual_host.as_ref().map(VirtualAudioHost::controls);
+                shared.live_mic_config =
+                    r.dsp.as_ref().map(|d| std::sync::Arc::clone(&d.mic_config));
+            }
             let cpb = shared.config.cached_playback_names.clone();
             let ccap = shared.config.cached_capture_names.clone();
             (
@@ -6487,6 +6522,7 @@ impl Component for RustMixWinUi {
                 shared.states.clone(),
                 cpb,
                 ccap,
+                shared.state_rev,
             )
         };
 
@@ -6570,6 +6606,7 @@ impl Component for RustMixWinUi {
             open_dropdown: None,
             hovered_dropdown_item: None,
             slider_drag: Rc::new(RefCell::new(None)),
+            synced_state_rev,
             config,
             updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
         };
@@ -6593,8 +6630,15 @@ impl Component for RustMixWinUi {
         app
     }
 
+    fn input_changed(&mut self, _input: &SharedWindowInput, _context: &ComponentContext<Self>) {
+        self.pull_shared_channel_state();
+    }
+
     #[allow(clippy::too_many_lines)]
     fn update(&mut self, msg: Msg, context: &ComponentContext<Self>) {
+        if !matches!(msg, Msg::Noop) {
+            self.pull_shared_channel_state();
+        }
         let mut save_config = false;
         let mut sync_app = false;
         match msg {
@@ -6697,6 +6741,15 @@ impl Component for RustMixWinUi {
                     self.audio = rt.audio;
                     self.virtual_host = rt.virtual_host;
                     self.dsp = rt.dsp;
+                    {
+                        let mut shared = self.shared.borrow_mut();
+                        shared.live_controls =
+                            self.virtual_host.as_ref().map(VirtualAudioHost::controls);
+                        shared.live_mic_config = self
+                            .dsp
+                            .as_ref()
+                            .map(|d| std::sync::Arc::clone(&d.mic_config));
+                    }
                     if !startup_in_progress && !startup_stage.is_empty() {
                         self.virtual_status = startup_stage;
                     } else if !self.virtual_status.contains("attached") {
@@ -6822,24 +6875,6 @@ impl Component for RustMixWinUi {
                                 .to_string(),
                         );
                     }
-                }
-                // Apply any quick-volume/mute changes made from the system tray flyout
-                let pending = self
-                    .shared
-                    .borrow_mut()
-                    .pending_flyout_changes
-                    .drain(..)
-                    .collect::<Vec<_>>();
-                for (id, vol, muted) in pending {
-                    if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
-                        if let Some(v) = vol {
-                            state.set_volume(v);
-                        }
-                        if let Some(m) = muted {
-                            state.muted = m;
-                        }
-                    }
-                    self.apply_channel_audio(id);
                 }
                 let now = Instant::now();
                 let dt_s = now
@@ -7927,6 +7962,8 @@ impl Component for RustMixWinUi {
                 let mut shared = self.shared.borrow_mut();
                 shared.config = self.config.clone();
                 shared.states.clone_from(&self.states);
+                shared.state_rev = shared.state_rev.wrapping_add(1);
+                self.synced_state_rev = shared.state_rev;
             }
             let _ = self.app_sender.send(AppMsg::SyncFromWindow);
         }
@@ -9528,11 +9565,145 @@ type SharedStartup = std::sync::Arc<std::sync::Mutex<StartupProgress>>;
 
 struct SharedAudio {
     runtime: Option<AudioRuntime>,
+    /// Live virtual bridge controls handle while `RustMixWinUi` owns `virtual_host`,
+    /// so tray quick panel drags apply audio gain/mute synchronously without waiting
+    /// for a main-window tick.
+    live_controls: Option<rustmix_virtual::BridgeControls>,
+    live_mic_config: Option<std::sync::Arc<std::sync::Mutex<rustmix_dsp::MicDspConfig>>>,
     startup: SharedStartup,
     channels: Vec<Channel>,
     states: Vec<ChannelState>,
     config: WinUiConfig,
-    pending_flyout_changes: Vec<(ChannelId, Option<f32>, Option<bool>)>,
+    /// Monotonic revision bumped whenever canonical channel volumes/mutes change
+    /// from either the main window or the tray quick panel.
+    state_rev: u64,
+    /// Channels whose WASAPI session volume/mute need syncing in `RustMixWinUi`.
+    pending_audio_sync: Vec<ChannelId>,
+}
+
+/// Copies canonical channel volumes and mute states from `src` into `dst`,
+/// skipping volume overwrite for `skip_vol_id` so an active drag never fights.
+fn sync_channel_volumes_and_mutes(
+    dst_config: &mut WinUiConfig,
+    dst_states: &mut [ChannelState],
+    src_config: &WinUiConfig,
+    src_states: &[ChannelState],
+    skip_vol_id: Option<ChannelId>,
+) {
+    for (&id, &vol) in &src_config.channel_volumes {
+        if skip_vol_id == Some(id) {
+            continue;
+        }
+        let clamped = vol.clamp(0.0, 1.5);
+        dst_config.channel_volumes.insert(id, clamped);
+        if let Some(st) = dst_states.iter_mut().find(|s| s.id == id) {
+            st.set_volume(clamped.min(1.0));
+        }
+    }
+    for (&id, &muted) in &src_config.channel_mutes {
+        dst_config.channel_mutes.insert(id, muted);
+        if let Some(st) = dst_states.iter_mut().find(|s| s.id == id) {
+            st.muted = muted;
+        }
+    }
+    for src in src_states {
+        if let Some(dst) = dst_states.iter_mut().find(|s| s.id == src.id) {
+            dst.muted = src.muted;
+            if skip_vol_id != Some(src.id) && !src_config.channel_volumes.contains_key(&src.id) {
+                dst.set_volume(src.volume());
+            }
+        }
+    }
+}
+
+/// Writes a channel volume (`0..=150%`) to the single shared source of truth,
+/// bumps `state_rev`, marks the channel for WASAPI session sync, and pushes the
+/// new gain immediately to the live virtual audio host.
+fn apply_shared_channel_volume(
+    shared: &Rc<RefCell<SharedAudio>>,
+    id: ChannelId,
+    value_pct: f64,
+) -> (f32, u64) {
+    #[allow(clippy::cast_possible_truncation)]
+    let vol = (value_pct / 100.0).clamp(0.0, 1.5) as f32;
+    let mut s = shared.borrow_mut();
+    if let Some(state) = s.states.iter_mut().find(|st| st.id == id) {
+        state.set_volume(vol.min(1.0));
+    }
+    s.config.channel_volumes.insert(id, vol);
+    if !s.pending_audio_sync.contains(&id) {
+        s.pending_audio_sync.push(id);
+    }
+    let ctrl = s.live_controls.clone().or_else(|| {
+        s.runtime
+            .as_ref()
+            .and_then(|rt| rt.virtual_host.as_ref().map(VirtualAudioHost::controls))
+    });
+    if let Some(ctrl) = ctrl {
+        match id {
+            ChannelId::Master => ctrl.set_master_gain(vol),
+            _ => {
+                if let Some(rv) = to_virtual_channel(id) {
+                    ctrl.set_channel_gain(rv, vol);
+                }
+            }
+        }
+    }
+    s.state_rev = s.state_rev.wrapping_add(1);
+    let rev = s.state_rev;
+    drop(s);
+    mark_config_dirty();
+    (vol, rev)
+}
+
+/// Toggles a channel mute in the single shared source of truth, bumps `state_rev`,
+/// marks the channel for WASAPI session sync, and pushes the mute immediately to
+/// the live virtual audio host / Mic DSP.
+fn toggle_shared_channel_mute(shared: &Rc<RefCell<SharedAudio>>, id: ChannelId) -> (bool, u64) {
+    let mut s = shared.borrow_mut();
+    let mut new_muted = false;
+    if let Some(state) = s.states.iter_mut().find(|st| st.id == id) {
+        state.muted = !state.muted;
+        new_muted = state.muted;
+    }
+    s.config.channel_mutes.insert(id, new_muted);
+    if !s.pending_audio_sync.contains(&id) {
+        s.pending_audio_sync.push(id);
+    }
+    let ctrl = s.live_controls.clone().or_else(|| {
+        s.runtime
+            .as_ref()
+            .and_then(|rt| rt.virtual_host.as_ref().map(VirtualAudioHost::controls))
+    });
+    if let Some(ctrl) = ctrl {
+        match id {
+            ChannelId::Master => ctrl.set_master_mute(new_muted),
+            _ => {
+                if let Some(rv) = to_virtual_channel(id) {
+                    ctrl.set_channel_mute(rv, new_muted);
+                }
+            }
+        }
+    }
+    if id == ChannelId::Mic {
+        let mic_cfg = s.live_mic_config.clone().or_else(|| {
+            s.runtime.as_ref().and_then(|rt| {
+                rt.dsp
+                    .as_ref()
+                    .map(|d| std::sync::Arc::clone(&d.mic_config))
+            })
+        });
+        if let Some(mic_cfg) = mic_cfg
+            && let Ok(mut cfg) = mic_cfg.lock()
+        {
+            cfg.muted = new_muted;
+        }
+    }
+    s.state_rev = s.state_rev.wrapping_add(1);
+    let rev = s.state_rev;
+    drop(s);
+    mark_config_dirty();
+    (new_muted, rev)
 }
 
 #[derive(Clone)]
@@ -10216,18 +10387,116 @@ mod tray_flyout_slider_tests {
             Some(150.0)
         );
     }
+
+    #[test]
+    fn shared_state_sync_preserves_boost_and_skips_active_drag() {
+        let channels = Channel::defaults();
+        let mut src_states: Vec<ChannelState> =
+            channels.iter().map(|c| ChannelState::new(c.id)).collect();
+        let mut dst_states = src_states.clone();
+        let mut src_cfg = WinUiConfig::default();
+        let mut dst_cfg = WinUiConfig::default();
+        src_cfg.channel_volumes.insert(ChannelId::Mic, 1.38);
+        src_cfg.channel_volumes.insert(ChannelId::Game, 0.42);
+        src_cfg.channel_mutes.insert(ChannelId::Mic, true);
+        if let Some(st) = src_states.iter_mut().find(|s| s.id == ChannelId::Mic) {
+            st.muted = true;
+        }
+        dst_cfg.channel_volumes.insert(ChannelId::Game, 0.77);
+
+        // Skip Game because it is actively being dragged in the destination view.
+        sync_channel_volumes_and_mutes(
+            &mut dst_cfg,
+            &mut dst_states,
+            &src_cfg,
+            &src_states,
+            Some(ChannelId::Game),
+        );
+        assert!((dst_cfg.channel_volumes[&ChannelId::Mic] - 1.38).abs() < 1e-6);
+        assert!((dst_cfg.channel_volumes[&ChannelId::Game] - 0.77).abs() < 1e-6);
+        assert!(dst_cfg.channel_mutes[&ChannelId::Mic]);
+        assert!(
+            dst_states
+                .iter()
+                .find(|s| s.id == ChannelId::Mic)
+                .unwrap()
+                .muted
+        );
+        assert!(
+            (dst_states
+                .iter()
+                .find(|s| s.id == ChannelId::Mic)
+                .unwrap()
+                .volume()
+                - 1.0)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn apply_shared_volume_and_mute_update_shared_source_without_clamping_boost() {
+        let channels = Channel::defaults();
+        let states: Vec<ChannelState> = channels.iter().map(|c| ChannelState::new(c.id)).collect();
+        let shared = Rc::new(RefCell::new(SharedAudio {
+            runtime: None,
+            live_controls: None,
+            live_mic_config: None,
+            startup: std::sync::Arc::new(std::sync::Mutex::new(StartupProgress {
+                in_progress: false,
+                stage: String::new(),
+                started_at: Instant::now(),
+                ready_runtime: None,
+            })),
+            channels,
+            states,
+            config: WinUiConfig::default(),
+            state_rev: 0,
+            pending_audio_sync: Vec::new(),
+        }));
+
+        let (vol1, rev1) = apply_shared_channel_volume(&shared, ChannelId::Mic, 138.0);
+        let (vol2, rev2) = apply_shared_channel_volume(&shared, ChannelId::Mic, 150.0);
+        assert!((vol1 - 1.38).abs() < 1e-5);
+        assert!((vol2 - 1.50).abs() < 1e-5);
+        assert_eq!(rev1, 1);
+        assert_eq!(rev2, 2);
+        {
+            let s = shared.borrow();
+            assert!((s.config.channel_volumes[&ChannelId::Mic] - 1.50).abs() < 1e-5);
+            assert_eq!(s.pending_audio_sync, vec![ChannelId::Mic]);
+        }
+
+        let (muted, rev3) = toggle_shared_channel_mute(&shared, ChannelId::Mic);
+        assert!(muted);
+        assert_eq!(rev3, 3);
+        let s = shared.borrow();
+        assert!(s.config.channel_mutes[&ChannelId::Mic]);
+        assert!(
+            s.states
+                .iter()
+                .find(|st| st.id == ChannelId::Mic)
+                .unwrap()
+                .muted
+        );
+    }
 }
 
 struct TrayFlyout {
+    shared: Rc<RefCell<SharedAudio>>,
+    app_sender: LocalSender<AppMsg>,
     opened_at: Instant,
     hwnd: isize,
     styled: bool,
     slider_drag: Rc<RefCell<Option<SliderDragState>>>,
+    synced_state_rev: u64,
 }
 
 #[derive(Clone, Debug)]
 enum FlyoutMsg {
     CheckDismiss,
+    SetVolume { id: ChannelId, value: f64 },
+    ToggleMute(ChannelId),
     Noop,
 }
 
@@ -10235,22 +10504,40 @@ impl Component for TrayFlyout {
     type Input = SharedWindowInput;
     type Message = FlyoutMsg;
 
-    fn create(_input: &SharedWindowInput, ctx: &ComponentContext<Self>) -> Self {
+    fn create(input: &SharedWindowInput, ctx: &ComponentContext<Self>) -> Self {
+        let synced_state_rev = input.shared.borrow().state_rev;
         ctx.spawn_background(|_token| {
             std::thread::sleep(Duration::from_millis(40));
             FlyoutMsg::CheckDismiss
         });
         Self {
+            shared: Rc::clone(&input.shared),
+            app_sender: input.app_sender.clone(),
             opened_at: Instant::now(),
             hwnd: 0,
             styled: false,
             slider_drag: Rc::new(RefCell::new(None)),
+            synced_state_rev,
         }
+    }
+
+    fn input_changed(&mut self, _input: &SharedWindowInput, _ctx: &ComponentContext<Self>) {
+        self.synced_state_rev = self.shared.borrow().state_rev;
     }
 
     fn update(&mut self, msg: FlyoutMsg, ctx: &ComponentContext<Self>) {
         match msg {
             FlyoutMsg::Noop => {}
+            FlyoutMsg::SetVolume { id, value } => {
+                let (_vol, rev) = apply_shared_channel_volume(&self.shared, id, value);
+                self.synced_state_rev = rev;
+                let _ = self.app_sender.send(AppMsg::SyncFromWindow);
+            }
+            FlyoutMsg::ToggleMute(id) => {
+                let (_muted, rev) = toggle_shared_channel_mute(&self.shared, id);
+                self.synced_state_rev = rev;
+                let _ = self.app_sender.send(AppMsg::SyncFromWindow);
+            }
             FlyoutMsg::CheckDismiss => {
                 #[cfg(target_os = "windows")]
                 {
@@ -10400,8 +10687,6 @@ impl Component for TrayFlyout {
                     .or_else(|| state.map(ChannelState::volume))
                     .map_or(100.0, |v| f64::from(v.clamp(0.0, 1.5)) * 100.0);
                 let muted = state.is_some_and(|s| s.muted);
-                let app_tx_vol = input.app_sender.clone();
-                let app_tx_mute = input.app_sender.clone();
                 let pct_text = if muted {
                     "Mute".to_string()
                 } else {
@@ -10466,14 +10751,8 @@ impl Component for TrayFlyout {
                             let drag_up = Rc::clone(&self.slider_drag);
                             let drag_lost = Rc::clone(&self.slider_drag);
                             let drag_cancel = Rc::clone(&self.slider_drag);
-                            let vol_down_cb = app_tx_vol
-                                .callback(move |v: f64| AppMsg::FlyoutVolume { id, value: v });
-                            let vol_move_cb = app_tx_vol
-                                .callback(move |v: f64| AppMsg::FlyoutVolume { id, value: v });
-                            let vol_up_cb = app_tx_vol
-                                .callback(move |v: f64| AppMsg::FlyoutVolume { id, value: v });
-                            let key_cb = app_tx_vol
-                                .callback(move |v: f64| AppMsg::FlyoutVolume { id, value: v });
+                            let key_cb =
+                                ctx.callback(move |v: f64| FlyoutMsg::SetVolume { id, value: v });
                             Border::new()
                                 .width(track_w)
                                 .height(20.0)
@@ -10498,13 +10777,15 @@ impl Component for TrayFlyout {
                                         slider_id,
                                         pointer_id: ev.pointer_id,
                                     });
-                                    vol_down_cb.call(slider_x_to_value(
-                                        ev.x,
-                                        track_w,
-                                        FLYOUT_VOL_MIN,
-                                        FLYOUT_VOL_MAX,
-                                    ));
-                                    FlyoutMsg::Noop
+                                    FlyoutMsg::SetVolume {
+                                        id,
+                                        value: slider_x_to_value(
+                                            ev.x,
+                                            track_w,
+                                            FLYOUT_VOL_MIN,
+                                            FLYOUT_VOL_MAX,
+                                        ),
+                                    }
                                 }))
                                 .on_pointer_moved(ctx.callback(move |ev: PointerEventInfo| {
                                     let is_active = *drag_move.borrow()
@@ -10515,17 +10796,19 @@ impl Component for TrayFlyout {
                                     if !is_active {
                                         return FlyoutMsg::Noop;
                                     }
-                                    if !ev.is_left_button_pressed {
+                                    if !ev.is_left_button_pressed && !ev.is_captured {
                                         *drag_move.borrow_mut() = None;
                                         return FlyoutMsg::Noop;
                                     }
-                                    vol_move_cb.call(slider_x_to_value(
-                                        ev.x,
-                                        track_w,
-                                        FLYOUT_VOL_MIN,
-                                        FLYOUT_VOL_MAX,
-                                    ));
-                                    FlyoutMsg::Noop
+                                    FlyoutMsg::SetVolume {
+                                        id,
+                                        value: slider_x_to_value(
+                                            ev.x,
+                                            track_w,
+                                            FLYOUT_VOL_MIN,
+                                            FLYOUT_VOL_MAX,
+                                        ),
+                                    }
                                 }))
                                 .on_pointer_released(ctx.callback(move |ev: PointerEventInfo| {
                                     let mut slot = drag_up.borrow_mut();
@@ -10536,12 +10819,15 @@ impl Component for TrayFlyout {
                                         })
                                     {
                                         *slot = None;
-                                        vol_up_cb.call(slider_x_to_value(
-                                            ev.x,
-                                            track_w,
-                                            FLYOUT_VOL_MIN,
-                                            FLYOUT_VOL_MAX,
-                                        ));
+                                        return FlyoutMsg::SetVolume {
+                                            id,
+                                            value: slider_x_to_value(
+                                                ev.x,
+                                                track_w,
+                                                FLYOUT_VOL_MIN,
+                                                FLYOUT_VOL_MAX,
+                                            ),
+                                        };
                                     }
                                     FlyoutMsg::Noop
                                 }))
@@ -10659,9 +10945,7 @@ impl Component for TrayFlyout {
                             .horizontal_alignment(HorizontalAlignment::Center)
                             .vertical_alignment(VerticalAlignment::Center)
                             .on_pointer_pressed(
-                                app_tx_mute.callback(move |_: PointerEventInfo| {
-                                    AppMsg::FlyoutToggleMute(id)
-                                }),
+                                ctx.callback(move |_: PointerEventInfo| FlyoutMsg::ToggleMute(id)),
                             )
                             .content(
                                 FontIcon::new()
@@ -11164,11 +11448,14 @@ impl Application for RustMixApp {
             config.start_in_background || std::env::args().any(|a| a == "--background");
         let shared = Rc::new(RefCell::new(SharedAudio {
             runtime: None,
+            live_controls: None,
+            live_mic_config: None,
             startup,
             channels,
             states,
             config,
-            pending_flyout_changes: Vec::new(),
+            state_rev: 0,
+            pending_audio_sync: Vec::new(),
         }));
 
         // Register UI-thread poll timer for single-instance focus requests
@@ -11216,6 +11503,7 @@ impl Application for RustMixApp {
                 if key == Key::from("open") {
                     context.show_window("main");
                 } else if key == Key::from("quick") {
+                    self.rev = self.rev.wrapping_add(1);
                     context.show_window("tray_flyout");
                 } else if key == Key::from("quit") {
                     self.flush_config_now();
@@ -11229,65 +11517,11 @@ impl Application for RustMixApp {
                 self.flush_config_now();
             }
             AppMsg::FlyoutVolume { id, value } => {
-                #[allow(clippy::cast_possible_truncation)]
-                let vol = (value / 100.0).clamp(0.0, 1.5) as f32;
-                let mut shared = self.shared.borrow_mut();
-                if let Some(state) = shared.states.iter_mut().find(|s| s.id == id) {
-                    state.set_volume(vol.min(1.0));
-                }
-                shared.config.channel_volumes.insert(id, vol);
-                if let Some(rt) = shared.runtime.as_ref() {
-                    if let Some(host) = rt.virtual_host.as_ref() {
-                        let ctrl = host.controls();
-                        match id {
-                            ChannelId::Master => ctrl.set_master_gain(vol),
-                            _ => {
-                                if let Some(rv) = to_virtual_channel(id) {
-                                    ctrl.set_channel_gain(rv, vol);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    shared
-                        .pending_flyout_changes
-                        .push((id, Some(vol.min(1.0)), None));
-                }
-                mark_config_dirty();
+                let _ = apply_shared_channel_volume(&self.shared, id, value);
                 self.rev = self.rev.wrapping_add(1);
             }
             AppMsg::FlyoutToggleMute(id) => {
-                let mut shared = self.shared.borrow_mut();
-                let mut new_muted = false;
-                if let Some(state) = shared.states.iter_mut().find(|s| s.id == id) {
-                    state.muted = !state.muted;
-                    new_muted = state.muted;
-                }
-                shared.config.channel_mutes.insert(id, new_muted);
-                if let Some(rt) = shared.runtime.as_ref() {
-                    if let Some(host) = rt.virtual_host.as_ref() {
-                        let ctrl = host.controls();
-                        match id {
-                            ChannelId::Master => ctrl.set_master_mute(new_muted),
-                            _ => {
-                                if let Some(rv) = to_virtual_channel(id) {
-                                    ctrl.set_channel_mute(rv, new_muted);
-                                }
-                            }
-                        }
-                    }
-                    if id == ChannelId::Mic
-                        && let Some(dsp) = rt.dsp.as_ref()
-                        && let Ok(mut cfg) = dsp.mic_config.lock()
-                    {
-                        cfg.muted = new_muted;
-                    }
-                } else {
-                    shared
-                        .pending_flyout_changes
-                        .push((id, None, Some(new_muted)));
-                }
-                mark_config_dirty();
+                let _ = toggle_shared_channel_mute(&self.shared, id);
                 self.rev = self.rev.wrapping_add(1);
             }
             AppMsg::OpenMain => context.show_window("main"),
