@@ -413,7 +413,7 @@ fn sanitize_release_tag(tag: &str) -> Result<&str, UpdateError> {
         || tag.contains(':')
         || !tag
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
     {
         return Err(UpdateError::Install(format!(
             "refusing unsafe release tag '{tag}'"
@@ -477,13 +477,15 @@ pub fn updates_dir() -> PathBuf {
     base.join("RustMix").join("updates")
 }
 
-/// Downloads `RustMix-Setup.exe` and `RustMix-Setup.exe.sha256` and verifies the SHA-256 digest.
+/// Downloads `RustMix-Setup.exe` and `RustMix-Setup.exe.sha256`, verifies the SHA-256 digest,
+/// and returns `(installer_path, trusted_expected_sha256)` so the caller never needs to re-read
+/// the checksum file from a user-writable directory.
 ///
 /// Deletes the downloaded installer immediately if checksum verification fails.
 pub fn download_and_verify(
     update: &AvailableUpdate,
     base_dir: &Path,
-) -> Result<PathBuf, UpdateError> {
+) -> Result<(PathBuf, String), UpdateError> {
     let safe_tag = sanitize_release_tag(&update.tag_name)?;
     let dir = base_dir.join(safe_tag);
     fs::create_dir_all(&dir)?;
@@ -502,36 +504,38 @@ pub fn download_and_verify(
         return Err(err);
     }
 
-    Ok(setup_path)
+    Ok((setup_path, expected))
 }
 
 /// Convenience wrapper around [`launch_installer_and_restart`] using the current executable path.
-pub fn launch_silent_installer(installer_path: &Path) -> Result<(), UpdateError> {
+pub fn launch_silent_installer(
+    installer_path: &Path,
+    expected_sha256: &str,
+) -> Result<(), UpdateError> {
     let app_exe = std::env::current_exe()?;
     launch_installer_and_restart(
         installer_path,
+        expected_sha256,
         &app_exe,
         "https://github.com/Nynele/RustMix/releases",
     )
 }
 
-/// Launches the verified NSIS installer with visible progress (`/UPDATE`) via a detached helper script,
-/// waits for completion, restarts `RustMix`, and shows a rollback notice if installation fails.
+/// Launches the verified NSIS installer with visible progress (`/UPDATE`) via an inline
+/// PowerShell script anchored to the trusted in-memory `expected_sha256` digest.
 ///
 /// Caller MUST flush configuration to disk and exit `RustMix` right after this returns `Ok(())`.
 pub fn launch_installer_and_restart(
     installer_path: &Path,
+    expected_sha256: &str,
     app_exe: &Path,
     release_url: &str,
 ) -> Result<(), UpdateError> {
     let dir = installer_path
         .parent()
         .ok_or_else(|| UpdateError::Install("invalid installer path".to_owned()))?;
-    let helper_path = dir.join("apply-update.ps1");
     let log_path = dir.join("update.log");
-
-    let sha_path = dir.join(SHA256_ASSET_NAME);
-    let expected_sha256 = parse_sha256_file(&fs::read_to_string(&sha_path)?)?;
+    let trusted_sha = parse_sha256_file(expected_sha256)?;
 
     let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let esc_url = release_url.replace('\'', "''");
@@ -581,23 +585,14 @@ try {{
 }}
 "#,
         installer = esc(installer_path),
-        expected_sha = expected_sha256,
+        expected_sha = trusted_sha,
         app_exe = esc(app_exe),
         log_file = esc(&log_path),
         release_url = esc_url,
     );
 
-    fs::write(&helper_path, script)?;
-
     hidden_command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &helper_path.to_string_lossy(),
-        ])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .spawn()
         .map_err(|e| UpdateError::Install(format!("failed to spawn update helper: {e}")))?;
 
@@ -693,6 +688,7 @@ mod tests {
         assert!(validate_download_url("https://github.com@evil.example/setup.exe").is_err());
 
         assert!(sanitize_release_tag("v0.2.0-beta.2").is_ok());
+        assert!(sanitize_release_tag("v0.2.1+build.42").is_ok());
         assert!(sanitize_release_tag("").is_err());
         assert!(sanitize_release_tag("v0.3.0-..\\..\\evil").is_err());
         assert!(sanitize_release_tag("v0.3.0/evil").is_err());

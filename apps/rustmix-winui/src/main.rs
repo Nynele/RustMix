@@ -8793,7 +8793,7 @@ impl Component for RustMixWinUi {
                         .name("rustmix-update-install".to_owned())
                         .spawn(move || {
                             match updater::download_and_verify(&info, &updater::updates_dir()) {
-                                Ok(installer_path) => {
+                                Ok((installer_path, expected_sha256)) => {
                                     log_line(&format!(
                                         "Updater verified SHA-256 for {}; launching installer with visible progress (/UPDATE)",
                                         info.tag
@@ -8802,7 +8802,10 @@ impl Component for RustMixWinUi {
                                         &cfg_path,
                                         cfg_path.with_extension("json.bak"),
                                     );
-                                    match updater::launch_silent_installer(&installer_path) {
+                                    match updater::launch_silent_installer(
+                                        &installer_path,
+                                        &expected_sha256,
+                                    ) {
                                         Ok(()) => {
                                             if let Ok(mut st) = st_arc.lock() {
                                                 st.progress_pct = Some(100.0);
