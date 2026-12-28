@@ -1586,32 +1586,37 @@ impl RustMixWinUi {
                     .insert(ChannelId::Mic, dev.id.clone());
                 config_dirty = true;
             }
-            if idx_changed && let Some(dsp) = self.dsp.as_ref() {
-                let prev_mic_name = dsp
+            if let Some(dsp) = self.dsp.as_ref() {
+                let cur_mic = dsp
                     .target_mic
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                    .map(|(_, n)| n.clone());
-                dsp.set_physical_mic(dev.id.clone(), dev.name.clone());
-                log_line(&format!(
-                    "[device-manager] auto-switched Mic -> \"{}\"",
-                    dev.name
-                ));
-                if let Some(old_name) = prev_mic_name.as_deref()
-                    && !old_name.eq_ignore_ascii_case(&dev.name)
-                {
-                    let is_fallback = !live_cap_names
-                        .iter()
-                        .any(|n| n.eq_ignore_ascii_case(old_name));
-                    let (title, body) = format_device_switch_notification(
-                        self.config.language,
-                        true,
-                        Some(old_name),
-                        &dev.name,
-                        is_fallback,
-                    );
-                    native_tray::notify(&title, &body);
+                    .clone();
+                let cur_mic_id = cur_mic.as_ref().map(|(id, _)| id.as_str());
+                if cur_mic_id != Some(dev.id.as_str()) {
+                    let prev_mic_name = cur_mic.as_ref().map(|(_, n)| n.as_str());
+                    dsp.set_physical_mic(dev.id.clone(), dev.name.clone());
+                    let verb = if idx_changed {
+                        "auto-switched"
+                    } else {
+                        "rebound"
+                    };
+                    log_line(&format!("[device-manager] {verb} Mic -> \"{}\"", dev.name));
+                    if let Some(old_name) = prev_mic_name
+                        && !old_name.eq_ignore_ascii_case(&dev.name)
+                    {
+                        let is_fallback = !live_cap_names
+                            .iter()
+                            .any(|n| n.eq_ignore_ascii_case(old_name));
+                        let (title, body) = format_device_switch_notification(
+                            self.config.language,
+                            true,
+                            Some(old_name),
+                            &dev.name,
+                            is_fallback,
+                        );
+                        native_tray::notify(&title, &body);
+                    }
                 }
             }
         }
@@ -1688,6 +1693,35 @@ impl RustMixWinUi {
                 live_playback_names.as_deref(),
                 live_capture_names.as_deref(),
             );
+            // Always restore saved selections and bridge targets regardless of auto_switch_fallback.
+            if playback_ok {
+                let channels_pb: Vec<ChannelId> = self
+                    .channels
+                    .iter()
+                    .map(|ch| ch.id)
+                    .filter(|&id| id != ChannelId::Mic)
+                    .collect();
+                sync_channel_group_and_bridge(
+                    &self.devices,
+                    &channels_pb,
+                    &self.config.selected_devices,
+                    &mut self.selected_device_idx,
+                    false,
+                    &self.config.device_manager,
+                    self.dsp.as_ref(),
+                );
+            }
+            if capture_ok {
+                sync_channel_group_and_bridge(
+                    &self.capture_devices,
+                    &[ChannelId::Mic],
+                    &self.config.selected_devices,
+                    &mut self.selected_device_idx,
+                    true,
+                    &self.config.device_manager,
+                    self.dsp.as_ref(),
+                );
+            }
         }
 
         match defaults_res {
@@ -11845,6 +11879,10 @@ fn toggle_shared_channel_mute(shared: &Rc<RefCell<SharedAudio>>, id: ChannelId) 
             && let Ok(mut cfg) = mic_cfg.lock()
         {
             cfg.muted = new_muted;
+            drop(cfg);
+            if let Some(dsp) = s.runtime.as_ref().and_then(|rt| rt.dsp.as_ref()) {
+                dsp.mark_mic_dirty();
+            }
         }
     }
     s.state_rev = s.state_rev.wrapping_add(1);
@@ -13917,6 +13955,10 @@ impl Application for RustMixApp {
                                                 format!(
                                                     "Virtual devices: {done}/{total} attached ({wall_ms} ms)"
                                                 ),
+                                            );
+                                            ATTACH_COMPLETE_PENDING.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Release,
                                             );
                                         }
                                     }
