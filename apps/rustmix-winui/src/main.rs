@@ -693,6 +693,7 @@ struct RustMixWinUi {
     hovered_update_dismiss: bool,
     open_dropdown: Option<(DropdownId, f64, f64, f64, f64)>,
     hovered_dropdown_item: Option<usize>,
+    last_hovered_dropdown_item: Option<usize>,
     config: WinUiConfig,
     updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
 }
@@ -3699,45 +3700,58 @@ impl RustMixWinUi {
             (trigger_top - actual_h - 4.0).max(12.0)
         };
 
-        let mut rows: Vec<View> = Vec::with_capacity(items.len());
+        let item_count = items.len();
+        let hovered_idx = self.hovered_dropdown_item;
+        let has_configure_footer = matches!(id, DropdownId::Device(_));
+        // Same sliding accent-pill behavior as the sidebar: the single orange highlight
+        // follows hover across all options (including Configure…) instead of staying stuck
+        // on the selected item; when not hovering, it glides back to the selected item.
+        // If nothing is selected, keep the pill at its last hovered row while it fades out.
+        // The checkmark tick always stays on the selected item.
+        let (pill_target_y, pill_visible) = dropdown_pill_state(
+            hovered_idx,
+            self.last_hovered_dropdown_item,
+            selected,
+            item_count,
+            has_configure_footer,
+            row_h,
+        );
+        let hover_pill = Border::new()
+            .height(row_h)
+            .corner_radius(5.0)
+            .background(Color {
+                a: if is_dark { 46 } else { 32 },
+                r: accent.r,
+                g: accent.g,
+                b: accent.b,
+            })
+            .border_brush(Color {
+                a: if is_dark { 64 } else { 44 },
+                r: accent.r,
+                g: accent.g,
+                b: accent.b,
+            })
+            .border_thickness(1.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Top)
+            .is_hit_test_visible(false)
+            .translation(0.0, pill_target_y)
+            .translation_transition(Duration::from_millis(160))
+            .opacity(if pill_visible { 1.0 } else { 0.0 })
+            .opacity_transition(Duration::from_millis(130));
+
+        let mut rows: Vec<View> = Vec::with_capacity(item_count);
         for (idx, label) in items.into_iter().enumerate() {
             let is_sel = selected == Some(idx);
-            let is_hov = self.hovered_dropdown_item == Some(idx);
-            let row_bg = if is_sel {
-                Color {
-                    a: if is_dark { 46 } else { 32 },
-                    r: accent.r,
-                    g: accent.g,
-                    b: accent.b,
-                }
-            } else if is_hov {
-                if is_dark {
-                    Color {
-                        a: 26,
-                        r: 255,
-                        g: 255,
-                        b: 255,
-                    }
-                } else {
-                    Color {
-                        a: 16,
-                        r: 0,
-                        g: 0,
-                        b: 0,
-                    }
-                }
-            } else {
-                Color {
+            let row = Border::new()
+                .height(row_h)
+                .corner_radius(5.0)
+                .background(Color {
                     a: 0,
                     r: 0,
                     g: 0,
                     b: 0,
-                }
-            };
-            let row = Border::new()
-                .height(row_h)
-                .corner_radius(5.0)
-                .background(row_bg)
+                })
                 .padding(windows_reactor::Thickness::new(10.0, 0.0, 10.0, 0.0))
                 .pointer_cursor(InputSystemCursorShape::Arrow)
                 .on_pointer_entered(
@@ -3773,6 +3787,7 @@ impl RustMixWinUi {
             rows.push(row.into());
         }
         if let DropdownId::Device(ch_id) = id {
+            let configure_idx = item_count;
             rows.push(
                 Rectangle::new()
                     .height(1.0)
@@ -3793,6 +3808,12 @@ impl RustMixWinUi {
                         b: 0,
                     })
                     .pointer_cursor(InputSystemCursorShape::Arrow)
+                    .on_pointer_entered(ctx.callback(move |_: PointerEventInfo| {
+                        Msg::HoverDropdownItem(Some(configure_idx))
+                    }))
+                    .on_pointer_exited(
+                        ctx.callback(|_: PointerEventInfo| Msg::HoverDropdownItem(None)),
+                    )
                     .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
                         Msg::OpenDeviceManagerForChannel(ch_id)
                     }))
@@ -3827,7 +3848,7 @@ impl RustMixWinUi {
             .background(menu_bg)
             .padding(3.0)
             .pointer_cursor(InputSystemCursorShape::Arrow)
-            .content(list)
+            .content(Grid::new().children((hover_pill, list)))
             .margin(windows_reactor::Thickness::new(left, top, 0.0, 0.0))
             .horizontal_alignment(HorizontalAlignment::Left)
             .vertical_alignment(VerticalAlignment::Top);
@@ -6366,6 +6387,7 @@ impl Component for RustMixWinUi {
             hovered_update_dismiss: false,
             open_dropdown: None,
             hovered_dropdown_item: None,
+            last_hovered_dropdown_item: None,
             config,
             updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
         };
@@ -6436,6 +6458,7 @@ impl Component for RustMixWinUi {
                 if self.open_dropdown.is_some() && flyout_win32::escape_pressed() {
                     self.open_dropdown = None;
                     self.hovered_dropdown_item = None;
+                    self.last_hovered_dropdown_item = None;
                 }
                 // Handle Enter (commit) and Esc (cancel) while editing inline channel %.
                 #[cfg(target_os = "windows")]
@@ -7224,10 +7247,12 @@ impl Component for RustMixWinUi {
                 self.settings_category = cat;
                 self.open_dropdown = None;
                 self.hovered_dropdown_item = None;
+                self.last_hovered_dropdown_item = None;
             }
             Msg::OpenDeviceManagerForChannel(ch_id) => {
                 self.open_dropdown = None;
                 self.hovered_dropdown_item = None;
+                self.last_hovered_dropdown_item = None;
                 self.dm_channel = ch_id;
                 self.settings_category = Some(SettingsCategory::Devices);
                 self.page = Page::Settings;
@@ -7399,6 +7424,7 @@ impl Component for RustMixWinUi {
                 if self.open_dropdown.is_some_and(|(cur, ..)| cur == id) {
                     self.open_dropdown = None;
                     self.hovered_dropdown_item = None;
+                    self.last_hovered_dropdown_item = None;
                 } else {
                     #[cfg(target_os = "windows")]
                     let (ax, ay, ww, wh) =
@@ -7407,18 +7433,24 @@ impl Component for RustMixWinUi {
                     let (ax, ay, ww, wh) = (360.0, 220.0, 1280.0, 720.0);
                     self.open_dropdown = Some((id, ax, ay, ww, wh));
                     self.hovered_dropdown_item = None;
+                    self.last_hovered_dropdown_item = None;
                 }
             }
             Msg::CloseDropdown => {
                 self.open_dropdown = None;
                 self.hovered_dropdown_item = None;
+                self.last_hovered_dropdown_item = None;
             }
             Msg::HoverDropdownItem(idx) => {
                 self.hovered_dropdown_item = idx;
+                if let Some(i) = idx {
+                    self.last_hovered_dropdown_item = Some(i);
+                }
             }
             Msg::PickDropdownItem { id, index } => {
                 self.open_dropdown = None;
                 self.hovered_dropdown_item = None;
+                self.last_hovered_dropdown_item = None;
                 match id {
                     DropdownId::Device(ch_id) => {
                         let live_devs = if ch_id == ChannelId::Mic {
@@ -11044,5 +11076,83 @@ fn main() {
 
     if let Err(err) = App::run_application::<RustMixApp>(()) {
         log_line(&format!("WinUI 3 app failed: {err:?}"));
+    }
+}
+
+fn dropdown_pill_state(
+    hovered_idx: Option<usize>,
+    last_hovered_idx: Option<usize>,
+    selected: Option<usize>,
+    item_count: usize,
+    has_configure_footer: bool,
+    row_h: f64,
+) -> (f64, bool) {
+    let active_pill_idx = hovered_idx.or(selected);
+    let pill_target_y = active_pill_idx.or(last_hovered_idx).map_or(0.0, |i| {
+        if has_configure_footer && i >= item_count {
+            // Past the 1px hairline + 1px top + 1px bottom margin onto Configure…
+            (item_count as f64) * row_h + 3.0
+        } else {
+            (i.min(item_count.saturating_sub(1)) as f64) * row_h
+        }
+    });
+    let pill_visible = active_pill_idx
+        .is_some_and(|i| i < item_count || (has_configure_footer && i == item_count));
+    (pill_target_y, pill_visible)
+}
+
+#[cfg(test)]
+mod dropdown_pill_tests {
+    use super::dropdown_pill_state;
+
+    const ROW_H: f64 = 24.0;
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < f64::EPSILON,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn hover_moves_pill_to_hovered_row_and_shows_it() {
+        let (y, visible) = dropdown_pill_state(Some(3), Some(3), Some(1), 5, false, ROW_H);
+        assert_close(y, 3.0 * ROW_H);
+        assert!(visible);
+    }
+
+    #[test]
+    fn leaving_item_with_selection_glides_back_to_selected_row() {
+        let (y, visible) = dropdown_pill_state(None, Some(4), Some(1), 5, false, ROW_H);
+        assert_close(y, 1.0 * ROW_H);
+        assert!(visible);
+    }
+
+    #[test]
+    fn leaving_item_without_selection_stays_at_last_hovered_row_while_fading_out() {
+        let (y, visible) = dropdown_pill_state(None, Some(3), None, 5, false, ROW_H);
+        assert_close(y, 3.0 * ROW_H);
+        assert!(!visible);
+    }
+
+    #[test]
+    fn leaving_configure_footer_without_selection_stays_on_footer_while_fading_out() {
+        let (y, visible) = dropdown_pill_state(None, Some(3), None, 3, true, ROW_H);
+        assert_close(y, 3.0 * ROW_H + 3.0);
+        assert!(!visible);
+    }
+
+    #[test]
+    fn no_hover_no_history_and_no_selection_defaults_to_origin_hidden() {
+        let (y, visible) = dropdown_pill_state(None, None, None, 4, true, ROW_H);
+        assert_close(y, 0.0);
+        assert!(!visible);
+    }
+
+    #[test]
+    fn stale_last_hover_without_footer_clamps_to_last_row_hidden() {
+        let (y, visible) = dropdown_pill_state(None, Some(6), None, 4, false, ROW_H);
+        assert_close(y, 3.0 * ROW_H);
+        assert!(!visible);
     }
 }
