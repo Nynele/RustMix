@@ -2886,15 +2886,24 @@ impl RustMixWinUi {
                                                     g: if at_max_nodes { accent.g } else { 168 },
                                                     b: if at_max_nodes { accent.b } else { 184 },
                                                 })
-                                                .corner_radius(10.0)
-                                                .padding(4.0)
+                                                .corner_radius(11.0)
+                                                .min_width(56.0)
+                                                .height(22.0)
+                                                .vertical_alignment(VerticalAlignment::Center)
                                                 .grid_column(1)
                                                 .content(
                                                     TextBlock::new()
                                                         .text(format!(
-                                                            "  {node_count} / {EQ_MAX_NODES}  "
+                                                            "{node_count} / {EQ_MAX_NODES}"
                                                         ))
                                                         .font_size(10.5)
+                                                        .text_alignment(TextAlignment::Center)
+                                                        .horizontal_alignment(
+                                                            HorizontalAlignment::Center,
+                                                        )
+                                                        .vertical_alignment(
+                                                            VerticalAlignment::Center,
+                                                        )
                                                         .foreground(if at_max_nodes {
                                                             accent
                                                         } else {
