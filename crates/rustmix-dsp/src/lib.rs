@@ -18,7 +18,8 @@ pub use effects::{
 };
 pub use eq::{ParametricEqProcessor, log_frequency_axis};
 pub use hrtf::{
-    HRTF_PARTITION_LEN, HrtfDataset, HrtfError, HrtfMetadata, HrtfStereoRenderer,
+    HRTF_PARTITION_LEN, HrtfDataset, HrtfError, HrtfFilterUpdater, HrtfMetadata,
+    HrtfStereoRenderer, MAX_HRTF_DELAY_SECONDS, MAX_HRTF_FILTER_LEN, MAX_SOFA_FILE_BYTES,
     virtual_speaker_azimuth_deg,
 };
 pub use mic::{

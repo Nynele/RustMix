@@ -16,12 +16,24 @@ use std::sync::Arc;
 
 use rustmix_core::{SpatialAudio, SpatialMode, SpatialPreset};
 use sofar::reader::{Filter, OpenOptions, Sofar};
-use sofar::render::{FadeCurve, FilterTransition, Renderer, RendererPlan};
+use sofar::render::{
+    FadeCurve, FilterPublisher, FilterTransform, FilterTransition, RealtimeRenderer, Renderer,
+    RendererPlan,
+};
 use thiserror::Error;
 
 /// Partition size used by the uniformly partitioned FFT convolver.
 /// 64 samples @ 48 kHz = 1.33 ms latency.
 pub const HRTF_PARTITION_LEN: usize = 64;
+
+/// Maximum allowed `.sofa` file size in bytes (64 MiB) to bound memory usage.
+pub const MAX_SOFA_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum allowed FIR filter length per ear (4096 taps ≈ 85 ms @ 48 kHz).
+pub const MAX_HRTF_FILTER_LEN: usize = 4_096;
+
+/// Maximum allowed per-ear SOFA delay in seconds (250 ms) to bound delay lines.
+pub const MAX_HRTF_DELAY_SECONDS: f32 = 0.25;
 
 /// Crossfade length (in samples) when virtual speaker angles change live.
 const HRTF_CROSSFADE_SAMPLES: usize = 256;
@@ -34,7 +46,7 @@ static MIT_KEMAR_NORMAL_SOFA: &[u8] =
 static MIT_KEMAR_LARGE_SOFA: &[u8] =
     include_bytes!("../../../assets/hrtf/mit_kemar_large_pinna.sofa");
 
-/// Errors raised when loading or validating a SOFA/HRTF dataset.
+/// Errors raised when loading, validating, or updating a SOFA/HRTF dataset.
 #[derive(Debug, Error)]
 pub enum HrtfError {
     #[error("classic preset does not use an HRTF dataset")]
@@ -47,12 +59,32 @@ pub enum HrtfError {
         #[source]
         source: std::io::Error,
     },
+    #[error("SOFA file {path} is too large ({size_bytes} bytes; max {max_bytes} bytes)")]
+    FileTooLarge {
+        path: PathBuf,
+        size_bytes: u64,
+        max_bytes: u64,
+    },
+    #[error("SOFA buffer is too large ({size_bytes} bytes; max {max_bytes} bytes)")]
+    BufferTooLarge { size_bytes: usize, max_bytes: u64 },
     #[error("invalid SOFA dataset: {0}")]
     Sofa(#[from] sofar::reader::Error),
-    #[error("failed to initialize HRTF renderer: {0}")]
+    #[error("failed to initialize or update HRTF renderer: {0}")]
     Render(#[from] sofar::render::Error),
     #[error("SOFA dataset contains zero measurements or filter taps")]
     EmptyDataset,
+    #[error("SOFA filter length ({filter_len} taps) exceeds maximum ({max_filter_len} taps)")]
+    FilterTooLong {
+        filter_len: usize,
+        max_filter_len: usize,
+    },
+    #[error("SOFA dataset contains unsupported delay value ({value} samples)")]
+    InvalidDelay { value: f32 },
+    #[error("SOFA delay ({delay_seconds:.4} s) exceeds maximum ({max_delay_seconds:.4} s)")]
+    DelayTooLarge {
+        delay_seconds: f32,
+        max_delay_seconds: f32,
+    },
 }
 
 /// Summary metadata for a loaded SOFA/HRTF dataset.
@@ -72,14 +104,41 @@ pub struct HrtfDataset {
     pub metadata: HrtfMetadata,
     sofa: Arc<Sofar>,
     plan: RendererPlan,
+    max_delay_seconds: f32,
 }
 
 impl std::fmt::Debug for HrtfDataset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HrtfDataset")
             .field("metadata", &self.metadata)
+            .field("max_delay_seconds", &self.max_delay_seconds)
             .finish_non_exhaustive()
     }
+}
+
+/// Validate all `Data.Delay` entries (in samples) and return the bounded max delay in seconds.
+///
+/// Rejects negative, non-finite, and excessively large delays explicitly instead of
+/// silently discarding or clamping them.
+fn validate_sofa_max_delay(delay_values: &[f32], sample_rate: f32) -> Result<f32, HrtfError> {
+    let mut max_samples = 0.0_f32;
+    for &value in delay_values {
+        if !value.is_finite() || value < 0.0 {
+            return Err(HrtfError::InvalidDelay { value });
+        }
+        if value > max_samples {
+            max_samples = value;
+        }
+    }
+    let sr = sample_rate.max(1.0);
+    let max_delay_seconds = max_samples / sr;
+    if !max_delay_seconds.is_finite() || max_delay_seconds > MAX_HRTF_DELAY_SECONDS {
+        return Err(HrtfError::DelayTooLarge {
+            delay_seconds: max_delay_seconds,
+            max_delay_seconds: MAX_HRTF_DELAY_SECONDS,
+        });
+    }
+    Ok(max_delay_seconds)
 }
 
 impl HrtfDataset {
@@ -112,8 +171,20 @@ impl HrtfDataset {
         }
     }
 
-    /// Load and validate a user-provided `.sofa` file from disk.
+    /// Load and validate a user-provided `.sofa` file from disk, checking the file size
+    /// budget before reading it into memory.
     pub fn from_path(path: &Path, target_sample_rate: u32) -> Result<Self, HrtfError> {
+        let meta = std::fs::metadata(path).map_err(|source| HrtfError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if meta.len() > MAX_SOFA_FILE_BYTES {
+            return Err(HrtfError::FileTooLarge {
+                path: path.to_path_buf(),
+                size_bytes: meta.len(),
+                max_bytes: MAX_SOFA_FILE_BYTES,
+            });
+        }
         let bytes = std::fs::read(path).map_err(|source| HrtfError::ReadFile {
             path: path.to_path_buf(),
             source,
@@ -140,6 +211,13 @@ impl HrtfDataset {
         source_path: Option<PathBuf>,
         target_sample_rate: u32,
     ) -> Result<Self, HrtfError> {
+        if (bytes.len() as u64) > MAX_SOFA_FILE_BYTES {
+            return Err(HrtfError::BufferTooLarge {
+                size_bytes: bytes.len(),
+                max_bytes: MAX_SOFA_FILE_BYTES,
+            });
+        }
+
         let sr = target_sample_rate.max(8_000);
         let sofa = OpenOptions::new()
             .sample_rate(sr as f32)
@@ -149,6 +227,14 @@ impl HrtfDataset {
         if sofa.num_measurements() == 0 || sofa.filter_len() == 0 {
             return Err(HrtfError::EmptyDataset);
         }
+        if sofa.filter_len() > MAX_HRTF_FILTER_LEN {
+            return Err(HrtfError::FilterTooLong {
+                filter_len: sofa.filter_len(),
+                max_filter_len: MAX_HRTF_FILTER_LEN,
+            });
+        }
+        let max_delay_seconds =
+            validate_sofa_max_delay(&sofa.hrtf().data_delay.values, sofa.sample_rate())?;
 
         let plan = RendererPlan::builder_for(&sofa)
             .with_partition_len(HRTF_PARTITION_LEN)
@@ -167,17 +253,36 @@ impl HrtfDataset {
             metadata,
             sofa: Arc::new(sofa),
             plan,
+            max_delay_seconds,
         })
     }
 
-    /// Construct a ready-to-run real-time stereo binaural renderer using the initial
-    /// spatial parameters. Call this on a worker/UI thread so FFT setup never hits
-    /// the audio callback.
+    /// Construct a real-time stereo renderer together with its off-thread [`HrtfFilterUpdater`].
+    ///
+    /// Call this on a worker/UI thread so FFT setup, delay allocation, and initial filter
+    /// preparation never hit the audio callback.
+    pub fn build_renderer_pair(
+        &self,
+        initial_params: &SpatialAudio,
+    ) -> Result<(HrtfStereoRenderer, HrtfFilterUpdater), HrtfError> {
+        HrtfStereoRenderer::new_pair(self, initial_params)
+    }
+
+    /// Construct a standalone real-time stereo binaural renderer using the initial
+    /// spatial parameters.
+    ///
+    /// For live angle/distance updates off the audio thread, use [`Self::build_renderer_pair`].
     pub fn build_renderer(
         &self,
         initial_params: &SpatialAudio,
     ) -> Result<HrtfStereoRenderer, HrtfError> {
-        HrtfStereoRenderer::new(self, initial_params)
+        let (renderer, _updater) = self.build_renderer_pair(initial_params)?;
+        Ok(renderer)
+    }
+
+    /// Maximum validated per-ear delay in seconds for this dataset.
+    pub const fn max_delay_seconds(&self) -> f32 {
+        self.max_delay_seconds
     }
 }
 
@@ -200,16 +305,130 @@ fn azimuth_to_cartesian(azimuth_deg: f32, radius_m: f32) -> (f32, f32, f32) {
     (radius_m * rad.cos(), radius_m * rad.sin(), 0.0)
 }
 
-/// Zero-allocation stereo-to-binaural HRTF renderer backed by two `sofar`
-/// partitioned convolvers (one for virtual Left, one for virtual Right).
-pub struct HrtfStereoRenderer {
+/// Compute `(azimuth_deg, radius_m)` from spatial audio parameters.
+const fn spatial_coords(params: &SpatialAudio) -> (f32, f32) {
+    let az = virtual_speaker_azimuth_deg(params.mode, params.tuning);
+    let radius = params.distance.clamp(0.0, 1.0).mul_add(1.4, 0.8);
+    (az, radius)
+}
+
+/// Prepare and validate both stereo filters before publishing either.
+///
+/// Guarantees that if either ear's filter fails validation (e.g., non-finite tap or
+/// invalid/excessive delay), neither publisher is updated and the active stereo pair
+/// remains completely unchanged.
+fn prepare_and_publish_pair(
+    left_pub: &mut FilterPublisher,
+    right_pub: &mut FilterPublisher,
+    transform: &mut FilterTransform,
+    left_filter: &Filter,
+    right_filter: &Filter,
+) -> Result<(), HrtfError> {
+    if !left_pub.is_connected() || !right_pub.is_connected() {
+        return Err(HrtfError::Render(
+            sofar::render::Error::RendererDisconnected,
+        ));
+    }
+
+    let left_prepared = left_pub.prepare_with(transform, left_filter)?;
+    let right_prepared = right_pub.prepare_with(transform, right_filter)?;
+
+    if !left_pub.is_connected() || !right_pub.is_connected() {
+        return Err(HrtfError::Render(
+            sofar::render::Error::RendererDisconnected,
+        ));
+    }
+
+    left_pub
+        .publish(left_prepared)
+        .map_err(|e| HrtfError::Render(e.reason))?;
+    right_pub
+        .publish(right_prepared)
+        .map_err(|e| HrtfError::Render(e.reason))?;
+    Ok(())
+}
+
+/// Worker/UI-side handle that prepares and publishes live HRTF filter updates off the
+/// audio thread for its paired [`HrtfStereoRenderer`].
+pub struct HrtfFilterUpdater {
     metadata: HrtfMetadata,
     sofa: Arc<Sofar>,
-    left_src: Renderer,
-    right_src: Renderer,
-    filter_scratch: Filter,
+    transform: FilterTransform,
+    left_pub: FilterPublisher,
+    right_pub: FilterPublisher,
+    left_filter: Filter,
+    right_filter: Filter,
     last_azimuth_deg: f32,
     last_radius_m: f32,
+}
+
+impl std::fmt::Debug for HrtfFilterUpdater {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HrtfFilterUpdater")
+            .field("metadata", &self.metadata)
+            .field("last_azimuth_deg", &self.last_azimuth_deg)
+            .field("connected", &self.is_connected())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HrtfFilterUpdater {
+    pub const fn metadata(&self) -> &HrtfMetadata {
+        &self.metadata
+    }
+
+    /// Whether the paired real-time renderer is still alive.
+    pub fn is_connected(&self) -> bool {
+        self.left_pub.is_connected() && self.right_pub.is_connected()
+    }
+
+    /// Prepare and atomically publish updated L/R HRTF filters if virtual speaker
+    /// azimuth or distance moved significantly.
+    ///
+    /// Runs entirely off the audio thread. Returns `Ok(true)` if a new pair was
+    /// published, `Ok(false)` if unchanged, or `Err` without altering either ear.
+    pub fn update(&mut self, params: &SpatialAudio) -> Result<bool, HrtfError> {
+        let (az, radius) = spatial_coords(params);
+        if (az - self.last_azimuth_deg).abs() < 0.25 && (radius - self.last_radius_m).abs() < 0.05 {
+            self.reclaim();
+            return Ok(false);
+        }
+
+        let (lx, ly, lz) = azimuth_to_cartesian(az, radius);
+        self.sofa.filter(lx, ly, lz, &mut self.left_filter);
+
+        let (rx, ry, rz) = azimuth_to_cartesian(-az, radius);
+        self.sofa.filter(rx, ry, rz, &mut self.right_filter);
+
+        prepare_and_publish_pair(
+            &mut self.left_pub,
+            &mut self.right_pub,
+            &mut self.transform,
+            &self.left_filter,
+            &self.right_filter,
+        )?;
+
+        self.last_azimuth_deg = az;
+        self.last_radius_m = radius;
+        Ok(true)
+    }
+
+    /// Free returned filter storage off the audio thread when idle.
+    pub fn reclaim(&mut self) {
+        self.left_pub.reclaim();
+        self.right_pub.reclaim();
+    }
+}
+
+/// Zero-allocation stereo-to-binaural HRTF renderer backed by two `sofar`
+/// real-time partitioned convolvers (one for virtual Left, one for virtual Right).
+///
+/// Filter preparation and publication happen off the audio thread via the paired
+/// [`HrtfFilterUpdater`]. Processing never allocates or frees memory.
+pub struct HrtfStereoRenderer {
+    metadata: HrtfMetadata,
+    left_src: RealtimeRenderer,
+    right_src: RealtimeRenderer,
     lp_left: f32,
     lp_right: f32,
     // Fixed-size staging FIFOs so callers can pass arbitrary interleaved frame counts
@@ -231,32 +450,54 @@ impl std::fmt::Debug for HrtfStereoRenderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HrtfStereoRenderer")
             .field("metadata", &self.metadata)
-            .field("last_azimuth_deg", &self.last_azimuth_deg)
             .finish_non_exhaustive()
     }
 }
 
 impl HrtfStereoRenderer {
-    fn new(dataset: &HrtfDataset, initial_params: &SpatialAudio) -> Result<Self, HrtfError> {
+    fn new_pair(
+        dataset: &HrtfDataset,
+        initial_params: &SpatialAudio,
+    ) -> Result<(Self, HrtfFilterUpdater), HrtfError> {
         let transition = FilterTransition::Crossfade {
             duration_samples: HRTF_CROSSFADE_SAMPLES,
             curve: FadeCurve::CosineSquared,
         };
-        let left_src = Renderer::builder(&dataset.plan)
+        let mut left_raw = Renderer::builder(&dataset.plan)
             .with_filter_transition(transition)
+            .with_max_delay(dataset.max_delay_seconds)
             .build()?;
-        let right_src = Renderer::builder(&dataset.plan)
+        let mut right_raw = Renderer::builder(&dataset.plan)
             .with_filter_transition(transition)
+            .with_max_delay(dataset.max_delay_seconds)
             .build()?;
 
-        let mut renderer = Self {
+        let (az, radius) = spatial_coords(initial_params);
+        let mut left_filter = dataset.sofa.new_filter();
+        let mut right_filter = dataset.sofa.new_filter();
+        let (lx, ly, lz) = azimuth_to_cartesian(az, radius);
+        dataset.sofa.filter(lx, ly, lz, &mut left_filter);
+        let (rx, ry, rz) = azimuth_to_cartesian(-az, radius);
+        dataset.sofa.filter(rx, ry, rz, &mut right_filter);
+
+        // Prepare and validate both ears before installing either.
+        let mut transform = dataset.plan.filter_transform();
+        let left_prepared = transform.prepare(&left_filter)?;
+        let right_prepared = transform.prepare(&right_filter)?;
+        let _ = left_raw
+            .set_prepared_filter(left_prepared)
+            .map_err(|e| HrtfError::Render(e.reason))?;
+        let _ = right_raw
+            .set_prepared_filter(right_prepared)
+            .map_err(|e| HrtfError::Render(e.reason))?;
+
+        let (left_pub, left_src) = left_raw.into_realtime();
+        let (right_pub, right_src) = right_raw.into_realtime();
+
+        let renderer = Self {
             metadata: dataset.metadata.clone(),
-            sofa: Arc::clone(&dataset.sofa),
             left_src,
             right_src,
-            filter_scratch: dataset.sofa.new_filter(),
-            last_azimuth_deg: -1.0,
-            last_radius_m: -1.0,
             lp_left: 0.0,
             lp_right: 0.0,
             in_l: [0.0; HRTF_PARTITION_LEN],
@@ -271,15 +512,30 @@ impl HrtfStereoRenderer {
             tmp_rr: [0.0; HRTF_PARTITION_LEN],
             has_output: false,
         };
-        renderer.update_filters(initial_params)?;
-        Ok(renderer)
+
+        let updater = HrtfFilterUpdater {
+            metadata: dataset.metadata.clone(),
+            sofa: Arc::clone(&dataset.sofa),
+            transform,
+            left_pub,
+            right_pub,
+            left_filter,
+            right_filter,
+            last_azimuth_deg: az,
+            last_radius_m: radius,
+        };
+
+        Ok((renderer, updater))
     }
 
     pub const fn metadata(&self) -> &HrtfMetadata {
         &self.metadata
     }
 
-    pub const fn reset(&mut self) {
+    /// Clear staging buffers and both underlying convolvers without allocating.
+    pub fn reset(&mut self) {
+        self.left_src.reset();
+        self.right_src.reset();
         self.lp_left = 0.0;
         self.lp_right = 0.0;
         self.in_l = [0.0; HRTF_PARTITION_LEN];
@@ -289,28 +545,6 @@ impl HrtfStereoRenderer {
         self.out_r = [0.0; HRTF_PARTITION_LEN];
         self.out_pos = 0;
         self.has_output = false;
-    }
-
-    /// Re-query interpolated HRTF filters if azimuth or distance moved significantly.
-    /// Zero-allocation (reuses `self.filter_scratch`).
-    fn update_filters(&mut self, params: &SpatialAudio) -> Result<(), HrtfError> {
-        let az = virtual_speaker_azimuth_deg(params.mode, params.tuning);
-        let radius = params.distance.clamp(0.0, 1.0).mul_add(1.4, 0.8);
-        if (az - self.last_azimuth_deg).abs() < 0.25 && (radius - self.last_radius_m).abs() < 0.05 {
-            return Ok(());
-        }
-
-        let (lx, ly, lz) = azimuth_to_cartesian(az, radius);
-        self.sofa.filter(lx, ly, lz, &mut self.filter_scratch);
-        self.left_src.set_filter(&self.filter_scratch)?;
-
-        let (rx, ry, rz) = azimuth_to_cartesian(-az, radius);
-        self.sofa.filter(rx, ry, rz, &mut self.filter_scratch);
-        self.right_src.set_filter(&self.filter_scratch)?;
-
-        self.last_azimuth_deg = az;
-        self.last_radius_m = radius;
-        Ok(())
     }
 
     /// Convolve the full `HRTF_PARTITION_LEN` staging block in place with zero allocations.
@@ -345,10 +579,10 @@ impl HrtfStereoRenderer {
         self.has_output = true;
     }
 
-    /// Process interleaved stereo `[L, R, L, R, ...]` samples in place without allocating.
+    /// Process interleaved stereo `[L, R, L, R, ...]` samples in place without allocating
+    /// or freeing memory. Pending filter updates from [`HrtfFilterUpdater`] are adopted
+    /// automatically at partition boundaries.
     pub fn process_stereo(&mut self, samples: &mut [f32], params: &SpatialAudio) {
-        let _ = self.update_filters(params);
-
         for frame in samples.as_chunks_mut::<2>().0 {
             let l_in = frame[0];
             let r_in = frame[1];
@@ -394,6 +628,7 @@ mod tests {
             assert_eq!(ds.metadata.sample_rate, 48_000);
             assert!(ds.metadata.num_measurements >= 700);
             assert!(ds.metadata.filter_len > 0);
+            assert!(ds.max_delay_seconds() >= 0.0);
         }
     }
 
@@ -431,6 +666,186 @@ mod tests {
             left_energy > right_energy * 1.2,
             "expected left ear louder than right ear for left input (L={left_energy}, R={right_energy})"
         );
+    }
+
+    #[test]
+    fn hrtf_reset_clears_convolver_history() {
+        let ds = HrtfDataset::load_preset(SpatialPreset::MitKemarNormal, None, 48_000)
+            .expect("load normal pinna");
+        let params = SpatialAudio {
+            enabled: true,
+            mode: SpatialMode::Headphone,
+            preset: SpatialPreset::MitKemarNormal,
+            tuning: 0.0,
+            distance: 0.25,
+        };
+        let mut renderer = ds.build_renderer(&params).expect("build renderer");
+
+        // Process an impulse burst so multi-partition convolver history is populated.
+        let mut impulse = vec![0.0_f32; HRTF_PARTITION_LEN * 4];
+        impulse[0] = 0.9;
+        impulse[1] = 0.9;
+        renderer.process_stereo(&mut impulse, &params);
+
+        renderer.reset();
+
+        // Silence after reset must produce exact silence (no leaked convolution tail).
+        let mut silence = vec![0.0_f32; HRTF_PARTITION_LEN * 16];
+        renderer.process_stereo(&mut silence, &params);
+        let peak = silence.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+        assert!(peak < 1e-6, "expected silence after reset, got peak {peak}");
+    }
+
+    #[test]
+    fn validate_delay_accepts_valid_and_rejects_invalid_or_excessive() {
+        let ok = validate_sofa_max_delay(&[0.0, 24.0, 48.0], 48_000.0).expect("valid delays");
+        assert!((ok - (48.0 / 48_000.0)).abs() < 1e-6);
+
+        assert!(matches!(
+            validate_sofa_max_delay(&[-1.0, 0.0], 48_000.0),
+            Err(HrtfError::InvalidDelay { .. })
+        ));
+        assert!(matches!(
+            validate_sofa_max_delay(&[f32::NAN], 48_000.0),
+            Err(HrtfError::InvalidDelay { .. })
+        ));
+        assert!(matches!(
+            validate_sofa_max_delay(&[f32::INFINITY], 48_000.0),
+            Err(HrtfError::InvalidDelay { .. })
+        ));
+        assert!(matches!(
+            validate_sofa_max_delay(&[48_000.0], 48_000.0),
+            Err(HrtfError::DelayTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn filter_delay_is_preserved_when_enabled() {
+        let plan = RendererPlan::builder(64)
+            .with_sample_rate(48_000.0)
+            .with_partition_len(HRTF_PARTITION_LEN)
+            .build()
+            .expect("plan");
+        let mut left_raw = Renderer::builder(&plan)
+            .with_max_delay(24.0 / 48_000.0)
+            .build()
+            .expect("left renderer");
+        let mut filter = Filter::new(64);
+        filter.left[0] = 1.0;
+        filter.right[0] = 1.0;
+        filter.ldelay = 0.0;
+        filter.rdelay = 24.0 / 48_000.0;
+        left_raw.set_filter(&filter).expect("set filter with delay");
+
+        let mut input = [0.0_f32; HRTF_PARTITION_LEN];
+        input[0] = 1.0;
+        let mut out_l = [0.0_f32; HRTF_PARTITION_LEN];
+        let mut out_r = [0.0_f32; HRTF_PARTITION_LEN];
+        left_raw
+            .process_block(&input, &mut out_l, &mut out_r)
+            .expect("process");
+        let peak_l = out_l
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map(|(i, _)| i);
+        let peak_r = out_r
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map(|(i, _)| i);
+        assert_eq!(peak_l, Some(0));
+        assert_eq!(peak_r, Some(24));
+    }
+
+    #[test]
+    fn failed_filter_pair_update_leaves_both_sources_unchanged() {
+        let plan = RendererPlan::builder(64)
+            .with_sample_rate(48_000.0)
+            .with_partition_len(HRTF_PARTITION_LEN)
+            .build()
+            .expect("plan");
+        let mut transform = plan.filter_transform();
+
+        let mut init_filter = Filter::new(64);
+        init_filter.left[0] = 1.0;
+        init_filter.right[0] = 1.0;
+
+        let mut left_raw = Renderer::builder(&plan).build().expect("left");
+        let mut right_raw = Renderer::builder(&plan).build().expect("right");
+        left_raw.set_filter(&init_filter).expect("init left");
+        right_raw.set_filter(&init_filter).expect("init right");
+        let (mut left_pub, mut left_rt) = left_raw.into_realtime();
+        let (mut right_pub, mut right_rt) = right_raw.into_realtime();
+
+        // Valid left filter, malformed right filter (NaN tap).
+        let mut new_left = Filter::new(64);
+        new_left.left[0] = 0.25;
+        new_left.right[0] = 0.25;
+        let mut bad_right = Filter::new(64);
+        bad_right.left[0] = f32::NAN;
+        bad_right.right[0] = 0.25;
+
+        let res = prepare_and_publish_pair(
+            &mut left_pub,
+            &mut right_pub,
+            &mut transform,
+            &new_left,
+            &bad_right,
+        );
+        assert!(res.is_err(), "expected error for NaN tap in right filter");
+
+        // Neither source should have changed; both still output unity impulse (1.0).
+        let mut input = [0.0_f32; HRTF_PARTITION_LEN];
+        input[0] = 1.0;
+        let mut ll = [0.0_f32; HRTF_PARTITION_LEN];
+        let mut lr = [0.0_f32; HRTF_PARTITION_LEN];
+        let mut rl = [0.0_f32; HRTF_PARTITION_LEN];
+        let mut rr = [0.0_f32; HRTF_PARTITION_LEN];
+        left_rt.process_block(&input, &mut ll, &mut lr).expect("l");
+        right_rt.process_block(&input, &mut rl, &mut rr).expect("r");
+        assert!((ll[0] - 1.0).abs() < 1e-5);
+        assert!((rl[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn updater_publishes_live_angle_change_off_audio_thread() {
+        let ds = HrtfDataset::load_preset(SpatialPreset::MitKemarNormal, None, 48_000)
+            .expect("load normal pinna");
+        let params = SpatialAudio {
+            enabled: true,
+            mode: SpatialMode::Headphone,
+            preset: SpatialPreset::MitKemarNormal,
+            tuning: -1.0,
+            distance: 0.2,
+        };
+        let (mut renderer, mut updater) = ds.build_renderer_pair(&params).expect("pair");
+        assert!(updater.is_connected());
+        assert!(!updater.update(&params).expect("unchanged"));
+
+        let widened = SpatialAudio {
+            tuning: 1.0,
+            distance: 0.6,
+            ..params
+        };
+        assert!(updater.update(&widened).expect("published update"));
+
+        let mut buf = vec![0.0_f32; HRTF_PARTITION_LEN * 8];
+        for i in 0..64_u16 {
+            buf[usize::from(i) * 2] = 0.7 * (f32::from(i) * 0.3).sin();
+        }
+        renderer.process_stereo(&mut buf, &widened);
+        updater.reclaim();
+        assert!(buf.iter().any(|s| s.abs() > 1e-4));
+    }
+
+    #[test]
+    fn oversized_buffer_is_rejected_before_parsing() {
+        let big = vec![0_u8; usize::try_from(MAX_SOFA_FILE_BYTES).expect("fits") + 1];
+        assert!(matches!(
+            HrtfDataset::from_bytes(&big, SpatialPreset::Custom, "big".to_owned(), None, 48_000),
+            Err(HrtfError::BufferTooLarge { .. })
+        ));
     }
 
     #[test]

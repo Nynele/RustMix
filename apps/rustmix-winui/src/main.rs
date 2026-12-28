@@ -66,7 +66,8 @@ use rustmix_core::{
     ParametricEq, SpatialAudio, SpatialMode, SpatialPreset,
 };
 use rustmix_dsp::{
-    HrtfDataset, HrtfMetadata, HrtfStereoRenderer, MicMeters, virtual_speaker_azimuth_deg,
+    HrtfDataset, HrtfFilterUpdater, HrtfMetadata, HrtfStereoRenderer, MicMeters,
+    virtual_speaker_azimuth_deg,
 };
 use rustmix_virtual::{BridgeControlsState, RustMixChannel, VirtualAudioHost};
 use serde::{Deserialize, Serialize};
@@ -704,23 +705,453 @@ struct RustMixWinUi {
     hovered_update_dismiss: bool,
     open_dropdown: Option<(DropdownId, f64, f64, f64, f64)>,
     hovered_dropdown_item: Option<usize>,
-    hrtf_cache: std::sync::Arc<std::sync::Mutex<HashMap<String, HrtfDataset>>>,
-    hrtf_meta: HashMap<ChannelId, HrtfMetadata>,
-    hrtf_errors: HashMap<ChannelId, String>,
-    hrtf_loading: HashMap<ChannelId, bool>,
-    hrtf_result_tx: std::sync::mpsc::Sender<HrtfLoadResult>,
-    hrtf_result_rx: std::sync::mpsc::Receiver<HrtfLoadResult>,
-    sofa_pick_tx: std::sync::mpsc::Sender<(ChannelId, Option<String>)>,
-    sofa_pick_rx: std::sync::mpsc::Receiver<(ChannelId, Option<String>)>,
     config: WinUiConfig,
     updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
 }
 
+const MAX_HRTF_CACHE_ENTRIES: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HrtfFileFingerprint {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl HrtfFileFingerprint {
+    fn from_path(path: &std::path::Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+struct CachedHrtfDataset {
+    dataset: HrtfDataset,
+    fingerprint: Option<HrtfFileFingerprint>,
+}
+
+struct HrtfDatasetCache {
+    entries: HashMap<String, CachedHrtfDataset>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl HrtfDatasetCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str, current_fp: Option<&HrtfFileFingerprint>) -> Option<HrtfDataset> {
+        let matches = self
+            .entries
+            .get(key)
+            .is_some_and(|e| e.fingerprint.as_ref() == current_fp);
+        if !matches {
+            self.remove(key);
+            return None;
+        }
+        let ds = self.entries.get(key)?.dataset.clone();
+        self.touch(key);
+        Some(ds)
+    }
+
+    fn insert(
+        &mut self,
+        key: String,
+        dataset: HrtfDataset,
+        fingerprint: Option<HrtfFileFingerprint>,
+    ) {
+        if self.entries.contains_key(&key) {
+            self.touch(&key);
+        } else {
+            while self.entries.len() >= MAX_HRTF_CACHE_ENTRIES {
+                if let Some(evict) = self.order.pop_front() {
+                    self.entries.remove(&evict);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(
+            key,
+            CachedHrtfDataset {
+                dataset,
+                fingerprint,
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+        self.order.retain(|k| k != key);
+    }
+
+    fn touch(&mut self, key: &str) {
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.to_owned());
+    }
+}
+
 struct HrtfLoadResult {
     channel: ChannelId,
+    request_id: u64,
     preset: SpatialPreset,
     custom_path: Option<String>,
-    result: Result<(HrtfMetadata, Box<HrtfStereoRenderer>), String>,
+    result: Result<(HrtfMetadata, Box<HrtfStereoRenderer>, HrtfFilterUpdater), String>,
+}
+
+struct SofaPickResult {
+    channel: ChannelId,
+    epoch: u64,
+    path: Option<String>,
+}
+
+struct HrtfFilterErrorEvent {
+    channel: ChannelId,
+    request_id: u64,
+    error: String,
+}
+
+const fn should_accept_hrtf_result(
+    expected_request_id: u64,
+    result_request_id: u64,
+    preset_matches: bool,
+    path_matches: bool,
+) -> bool {
+    result_request_id == expected_request_id && preset_matches && path_matches
+}
+
+const fn should_accept_picker_reply(current_epoch: u64, reply_epoch: u64) -> bool {
+    reply_epoch == current_epoch
+}
+
+struct HrtfManager {
+    cache: std::sync::Arc<std::sync::Mutex<HrtfDatasetCache>>,
+    meta: HashMap<ChannelId, HrtfMetadata>,
+    errors: HashMap<ChannelId, String>,
+    loading: HashMap<ChannelId, bool>,
+    request_ids: HashMap<ChannelId, u64>,
+    selection_epochs: HashMap<ChannelId, u64>,
+    updaters: std::sync::Arc<std::sync::Mutex<HashMap<ChannelId, (u64, HrtfFilterUpdater)>>>,
+    update_tx: std::sync::mpsc::Sender<(ChannelId, u64, SpatialAudio)>,
+    filter_err_rx: std::sync::mpsc::Receiver<HrtfFilterErrorEvent>,
+    result_tx: std::sync::mpsc::Sender<HrtfLoadResult>,
+    result_rx: std::sync::mpsc::Receiver<HrtfLoadResult>,
+    pick_tx: std::sync::mpsc::Sender<SofaPickResult>,
+    pick_rx: std::sync::mpsc::Receiver<SofaPickResult>,
+}
+
+impl HrtfManager {
+    fn new() -> Self {
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (pick_tx, pick_rx) = std::sync::mpsc::channel();
+        let (update_tx, update_rx) = std::sync::mpsc::channel::<(ChannelId, u64, SpatialAudio)>();
+        let (filter_err_tx, filter_err_rx) = std::sync::mpsc::channel::<HrtfFilterErrorEvent>();
+        let updaters: std::sync::Arc<
+            std::sync::Mutex<HashMap<ChannelId, (u64, HrtfFilterUpdater)>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let updaters_bg = std::sync::Arc::clone(&updaters);
+
+        let _ = std::thread::Builder::new()
+            .name("rustmix-hrtf-filter-updater".to_owned())
+            .spawn(move || {
+                while let Ok((ch, req_id, params)) = update_rx.recv() {
+                    let res = {
+                        let Ok(mut guard) = updaters_bg.lock() else {
+                            continue;
+                        };
+                        match guard.get_mut(&ch) {
+                            Some((stored_id, updater)) if *stored_id == req_id => {
+                                Some(updater.update(&params))
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(Err(err)) = res {
+                        let _ = filter_err_tx.send(HrtfFilterErrorEvent {
+                            channel: ch,
+                            request_id: req_id,
+                            error: format!("Failed to update HRTF filter: {err}"),
+                        });
+                        HRTF_POLL_PENDING.store(true, Ordering::Release);
+                    }
+                }
+            });
+
+        Self {
+            cache: std::sync::Arc::new(std::sync::Mutex::new(HrtfDatasetCache::new())),
+            meta: HashMap::new(),
+            errors: HashMap::new(),
+            loading: HashMap::new(),
+            request_ids: HashMap::new(),
+            selection_epochs: HashMap::new(),
+            updaters,
+            update_tx,
+            filter_err_rx,
+            result_tx,
+            result_rx,
+            pick_tx,
+            pick_rx,
+        }
+    }
+
+    fn bump_request_id(&mut self, id: ChannelId) -> u64 {
+        let entry = self.request_ids.entry(id).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        *entry
+    }
+
+    fn current_request_id(&self, id: ChannelId) -> u64 {
+        self.request_ids.get(&id).copied().unwrap_or(0)
+    }
+
+    fn bump_selection_epoch(&mut self, id: ChannelId) -> u64 {
+        let entry = self.selection_epochs.entry(id).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        *entry
+    }
+
+    fn current_selection_epoch(&self, id: ChannelId) -> u64 {
+        self.selection_epochs.get(&id).copied().unwrap_or(0)
+    }
+
+    fn clear_updater(&self, id: ChannelId) {
+        let removed = self.updaters.lock().ok().and_then(|mut g| g.remove(&id));
+        drop(removed);
+    }
+
+    fn sync_channel(
+        &mut self,
+        config: &WinUiConfig,
+        dsp: Option<&DspHookControls>,
+        id: ChannelId,
+        force_reload: bool,
+    ) {
+        let Some(idx) = channel_dsp_index(id) else {
+            return;
+        };
+        let req_id = self.bump_request_id(id);
+        self.clear_updater(id);
+        if let Some(dsp) = dsp {
+            dsp.set_channel_hrtf_expected_gen(idx, req_id);
+        }
+
+        let page = config.playback_pages.get(&id).cloned().unwrap_or_default();
+        let preset = page.spatial_preset;
+        let custom_path = page.spatial_custom_sofa_path.clone();
+
+        if preset == SpatialPreset::Classic {
+            if let Some(dsp) = dsp {
+                dsp.set_channel_hrtf_with_gen(idx, req_id, None);
+            }
+            self.meta.remove(&id);
+            self.errors.remove(&id);
+            self.loading.remove(&id);
+            return;
+        }
+
+        if preset == SpatialPreset::Custom
+            && custom_path.as_deref().is_none_or(|p| p.trim().is_empty())
+        {
+            if let Some(dsp) = dsp {
+                dsp.set_channel_hrtf_with_gen(idx, req_id, None);
+            }
+            self.meta.remove(&id);
+            self.errors.insert(
+                id,
+                config
+                    .language
+                    .tr(
+                        "No SOFA file selected — using Classic fallback",
+                        "Sin archivo SOFA — usando modo Classic",
+                    )
+                    .to_owned(),
+            );
+            self.loading.remove(&id);
+            return;
+        }
+
+        let key = spatial_cache_key(preset, custom_path.as_deref());
+        if force_reload && let Ok(mut g) = self.cache.lock() {
+            g.remove(&key);
+        }
+
+        // Fall back to Classic (metadata cleared) while the new dataset loads so UI
+        // matches the paired bridge generation guard.
+        self.meta.remove(&id);
+        self.loading.insert(id, true);
+        self.errors.remove(&id);
+
+        let initial_params = build_spatial_params(&page);
+        let cache = std::sync::Arc::clone(&self.cache);
+        let tx = self.result_tx.clone();
+
+        std::thread::spawn(move || {
+            let path_ref = custom_path.as_deref().map(std::path::Path::new);
+            let fp = if preset == SpatialPreset::Custom {
+                path_ref.and_then(HrtfFileFingerprint::from_path)
+            } else {
+                None
+            };
+            let loaded = if force_reload {
+                None
+            } else {
+                cache.lock().ok().and_then(|mut g| g.get(&key, fp.as_ref()))
+            };
+            let ds_res = if let Some(ds) = loaded {
+                Ok(ds)
+            } else {
+                let res = HrtfDataset::load_preset(preset, path_ref, SPATIAL_ENGINE_SAMPLE_RATE);
+                if let Ok(ref ds) = res
+                    && let Ok(mut g) = cache.lock()
+                {
+                    let post_fp = if preset == SpatialPreset::Custom {
+                        path_ref.and_then(HrtfFileFingerprint::from_path)
+                    } else {
+                        None
+                    };
+                    g.insert(key, ds.clone(), post_fp);
+                }
+                res
+            };
+
+            let result = ds_res.and_then(|ds| {
+                let meta = ds.metadata.clone();
+                let (renderer, updater) = ds.build_renderer_pair(&initial_params)?;
+                Ok((meta, Box::new(renderer), updater))
+            });
+
+            let _ = tx.send(HrtfLoadResult {
+                channel: id,
+                request_id: req_id,
+                preset,
+                custom_path,
+                result: result.map_err(|e| e.to_string()),
+            });
+            HRTF_POLL_PENDING.store(true, Ordering::Release);
+        });
+    }
+
+    fn sync_all(&mut self, config: &WinUiConfig, dsp: Option<&DspHookControls>) {
+        for id in [
+            ChannelId::Game,
+            ChannelId::Chat,
+            ChannelId::Media,
+            ChannelId::Aux,
+        ] {
+            let should_load = config
+                .playback_pages
+                .get(&id)
+                .is_some_and(|p| p.spatial_enabled && p.spatial_preset.is_hrtf());
+            if should_load {
+                self.sync_channel(config, dsp, id, false);
+            }
+        }
+    }
+
+    fn spawn_picker(&mut self, id: ChannelId) {
+        let epoch = self.bump_selection_epoch(id);
+        let tx = self.pick_tx.clone();
+        std::thread::spawn(move || {
+            let picked = pick_sofa_file_dialog();
+            let _ = tx.send(SofaPickResult {
+                channel: id,
+                epoch,
+                path: picked,
+            });
+            HRTF_POLL_PENDING.store(true, Ordering::Release);
+        });
+    }
+
+    fn schedule_filter_update(&self, id: ChannelId, page: &ChannelPageState) {
+        if !page.spatial_enabled || !page.spatial_preset.is_hrtf() {
+            return;
+        }
+        let req_id = self.current_request_id(id);
+        if req_id == 0 {
+            return;
+        }
+        let params = build_spatial_params(page);
+        let _ = self.update_tx.send((id, req_id, params));
+    }
+
+    /// Process completed HRTF loads, picker replies, and live filter update errors.
+    /// Returns `true` if `config` changed and should be saved.
+    fn poll_results(&mut self, config: &mut WinUiConfig, dsp: Option<&DspHookControls>) -> bool {
+        let mut save_config = false;
+
+        if let Some(dsp) = dsp {
+            let _ = dsp.drain_retired_hrtf();
+        }
+
+        while let Ok(res) = self.result_rx.try_recv() {
+            let expected_id = self.current_request_id(res.channel);
+            let page = config.playback_pages.get(&res.channel);
+            let preset_matches = page.is_some_and(|p| p.spatial_preset == res.preset);
+            let path_matches = page.is_some_and(|p| p.spatial_custom_sofa_path == res.custom_path);
+            if !should_accept_hrtf_result(expected_id, res.request_id, preset_matches, path_matches)
+            {
+                continue;
+            }
+            self.loading.remove(&res.channel);
+            let Some(idx) = channel_dsp_index(res.channel) else {
+                continue;
+            };
+            match res.result {
+                Ok((meta, renderer, updater)) => {
+                    if let Ok(mut guard) = self.updaters.lock() {
+                        guard.insert(res.channel, (res.request_id, updater));
+                    }
+                    if let Some(dsp) = dsp {
+                        dsp.set_channel_hrtf_with_gen(idx, res.request_id, Some(renderer));
+                    }
+                    self.errors.remove(&res.channel);
+                    self.meta.insert(res.channel, meta);
+                }
+                Err(err) => {
+                    self.clear_updater(res.channel);
+                    if let Some(dsp) = dsp {
+                        dsp.set_channel_hrtf_with_gen(idx, res.request_id, None);
+                    }
+                    self.meta.remove(&res.channel);
+                    self.errors
+                        .insert(res.channel, format!("Failed to load SOFA: {err}"));
+                }
+            }
+        }
+
+        while let Ok(ev) = self.filter_err_rx.try_recv() {
+            if ev.request_id == self.current_request_id(ev.channel) {
+                self.errors.insert(ev.channel, ev.error);
+            }
+        }
+
+        while let Ok(reply) = self.pick_rx.try_recv() {
+            if !should_accept_picker_reply(self.current_selection_epoch(reply.channel), reply.epoch)
+            {
+                continue;
+            }
+            if let Some(path) = reply.path {
+                let page = config.playback_pages.entry(reply.channel).or_default();
+                page.spatial_custom_sofa_path = Some(path);
+                page.spatial_preset = SpatialPreset::Custom;
+                if let Some(dsp) = dsp {
+                    apply_channel_dsp(dsp, config, reply.channel);
+                }
+                // Explicit Load… always invalidates the custom cache entry so a replaced
+                // file at the same path reloads cleanly.
+                self.sync_channel(config, dsp, reply.channel, true);
+                save_config = true;
+            }
+        }
+
+        save_config
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1360,111 +1791,24 @@ impl RustMixWinUi {
         }
     }
 
-    fn sync_channel_hrtf(&mut self, id: ChannelId) {
-        let Some(idx) = channel_dsp_index(id) else {
-            return;
-        };
-        let page = self
-            .config
-            .playback_pages
-            .get(&id)
-            .cloned()
-            .unwrap_or_default();
-        let preset = page.spatial_preset;
-        let custom_path = page.spatial_custom_sofa_path.clone();
-
-        if preset == SpatialPreset::Classic {
-            if let Some(dsp) = self.dsp.as_ref() {
-                dsp.set_channel_hrtf(idx, None);
-            }
-            self.hrtf_meta.remove(&id);
-            self.hrtf_errors.remove(&id);
-            self.hrtf_loading.remove(&id);
-            return;
-        }
-
-        if preset == SpatialPreset::Custom
-            && custom_path.as_deref().is_none_or(|p| p.trim().is_empty())
-        {
-            if let Some(dsp) = self.dsp.as_ref() {
-                dsp.set_channel_hrtf(idx, None);
-            }
-            self.hrtf_meta.remove(&id);
-            self.hrtf_errors.insert(
-                id,
-                self.config
-                    .language
-                    .tr(
-                        "No SOFA file selected — using Classic fallback",
-                        "Sin archivo SOFA — usando modo Classic",
-                    )
-                    .to_owned(),
-            );
-            self.hrtf_loading.remove(&id);
-            return;
-        }
-
-        let initial_params = build_spatial_params(&page);
-        let cache = std::sync::Arc::clone(&self.hrtf_cache);
-        let tx = self.hrtf_result_tx.clone();
-        self.hrtf_loading.insert(id, true);
-        self.hrtf_errors.remove(&id);
-
-        std::thread::spawn(move || {
-            let key = spatial_cache_key(preset, custom_path.as_deref());
-            let loaded = cache.lock().ok().and_then(|g| g.get(&key).cloned());
-            let ds_res = if let Some(ds) = loaded {
-                Ok(ds)
-            } else {
-                let path_ref = custom_path.as_deref().map(std::path::Path::new);
-                let res = HrtfDataset::load_preset(preset, path_ref, SPATIAL_ENGINE_SAMPLE_RATE);
-                if let Ok(ref ds) = res
-                    && let Ok(mut g) = cache.lock()
-                {
-                    g.insert(key, ds.clone());
-                }
-                res
-            };
-
-            let result = ds_res.and_then(|ds| {
-                let meta = ds.metadata.clone();
-                let renderer = ds.build_renderer(&initial_params)?;
-                Ok((meta, Box::new(renderer)))
-            });
-
-            let _ = tx.send(HrtfLoadResult {
-                channel: id,
-                preset,
-                custom_path,
-                result: result.map_err(|e| e.to_string()),
-            });
-        });
+    fn sync_channel_hrtf(&self, id: ChannelId, force_reload: bool) {
+        self.shared.borrow_mut().hrtf.sync_channel(
+            &self.config,
+            self.dsp.as_ref(),
+            id,
+            force_reload,
+        );
     }
 
-    fn sync_all_hrtf(&mut self) {
-        for id in [
-            ChannelId::Game,
-            ChannelId::Chat,
-            ChannelId::Media,
-            ChannelId::Aux,
-        ] {
-            let preset = self
-                .config
-                .playback_pages
-                .get(&id)
-                .map_or(SpatialPreset::Classic, |p| p.spatial_preset);
-            if preset.is_hrtf() {
-                self.sync_channel_hrtf(id);
-            }
-        }
+    fn sync_all_hrtf(&self) {
+        self.shared
+            .borrow_mut()
+            .hrtf
+            .sync_all(&self.config, self.dsp.as_ref());
     }
 
     fn spawn_sofa_file_picker(&self, id: ChannelId) {
-        let tx = self.sofa_pick_tx.clone();
-        std::thread::spawn(move || {
-            let picked = pick_sofa_file_dialog();
-            let _ = tx.send((id, picked));
-        });
+        self.shared.borrow_mut().hrtf.spawn_picker(id);
     }
 
     fn sync_mic_dsp(&self) {
@@ -2771,9 +3115,14 @@ impl RustMixWinUi {
         let spatial_card = self.settings_card({
             let lang = self.config.language;
             let preset_label = spatial_preset_label(&page);
-            let hrtf_loading = self.hrtf_loading.get(&id).copied().unwrap_or(false);
-            let hrtf_error = self.hrtf_errors.get(&id);
-            let hrtf_meta = self.hrtf_meta.get(&id);
+            let (hrtf_loading, hrtf_error, hrtf_meta) = {
+                let shared = self.shared.borrow();
+                (
+                    shared.hrtf.loading.get(&id).copied().unwrap_or(false),
+                    shared.hrtf.errors.get(&id).cloned(),
+                    shared.hrtf.meta.get(&id).cloned(),
+                )
+            };
             let status_color = if hrtf_error.is_some() {
                 Color {
                     a: 255,
@@ -2787,9 +3136,9 @@ impl RustMixWinUi {
             let status_text = if hrtf_loading {
                 lang.tr("Loading HRTF dataset…", "Cargando conjunto HRTF…")
                     .to_owned()
-            } else if let Some(err) = hrtf_error {
+            } else if let Some(ref err) = hrtf_error {
                 err.clone()
-            } else if let Some(meta) = hrtf_meta {
+            } else if let Some(ref meta) = hrtf_meta {
                 format!(
                     "{} · {} pos · {} taps @ {} kHz",
                     page.spatial_preset.attribution(),
@@ -2877,7 +3226,9 @@ impl RustMixWinUi {
                                     page.spatial_enabled,
                                     page.spatial_distance,
                                     az_deg,
-                                    page.spatial_preset.is_hrtf(),
+                                    page.spatial_preset.is_hrtf()
+                                        && hrtf_meta.is_some()
+                                        && hrtf_error.is_none(),
                                     accent,
                                 )),
                             StackPanel::new()
@@ -6556,6 +6907,8 @@ impl Drop for RustMixWinUi {
             });
         }
         log_line("Main window closed; config saved and audio runtime handed back to tray host");
+        MAIN_WINDOW_OPEN.store(false, Ordering::Release);
+        HRTF_POLL_PENDING.store(true, Ordering::Release);
     }
 }
 
@@ -6564,6 +6917,7 @@ impl Component for RustMixWinUi {
     type Message = Msg;
 
     fn create(input: &SharedWindowInput, context: &ComponentContext<Self>) -> Self {
+        MAIN_WINDOW_OPEN.store(true, Ordering::Release);
         let t_win = Instant::now();
         log_line("RustMix WinUI 3 main window opening");
         let (runtime, config, channels, states, cached_pb, cached_cap) = {
@@ -6597,9 +6951,6 @@ impl Component for RustMixWinUi {
                 "Starting audio engine...".to_string(),
             ),
         };
-
-        let (hrtf_result_tx, hrtf_result_rx) = std::sync::mpsc::channel();
-        let (sofa_pick_tx, sofa_pick_rx) = std::sync::mpsc::channel();
 
         let mut app = Self {
             shared: Rc::clone(&input.shared),
@@ -6663,14 +7014,6 @@ impl Component for RustMixWinUi {
             hovered_update_dismiss: false,
             open_dropdown: None,
             hovered_dropdown_item: None,
-            hrtf_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-            hrtf_meta: HashMap::new(),
-            hrtf_errors: HashMap::new(),
-            hrtf_loading: HashMap::new(),
-            hrtf_result_tx,
-            hrtf_result_rx,
-            sofa_pick_tx,
-            sofa_pick_rx,
             config,
             updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
         };
@@ -6679,7 +7022,11 @@ impl Component for RustMixWinUi {
         }
         if app.audio.is_some() {
             app.sync_all_dsp();
-            app.sync_all_hrtf();
+            let needs_hrtf_sync = app.shared.borrow().hrtf.meta.is_empty()
+                && app.shared.borrow().hrtf.loading.is_empty();
+            if needs_hrtf_sync {
+                app.sync_all_hrtf();
+            }
             app.refresh_audio();
         }
         log_line(&format!(
@@ -6702,48 +7049,15 @@ impl Component for RustMixWinUi {
         match msg {
             Msg::Noop => {}
             Msg::Tick => {
-                // Poll completed background SOFA/HRTF dataset loads.
-                while let Ok(res) = self.hrtf_result_rx.try_recv() {
-                    let page = self.config.playback_pages.get(&res.channel);
-                    let still_current = page.is_some_and(|p| {
-                        p.spatial_preset == res.preset
-                            && p.spatial_custom_sofa_path == res.custom_path
-                    });
-                    if !still_current {
-                        continue;
-                    }
-                    self.hrtf_loading.remove(&res.channel);
-                    let Some(idx) = channel_dsp_index(res.channel) else {
-                        continue;
-                    };
-                    match res.result {
-                        Ok((meta, renderer)) => {
-                            if let Some(dsp) = self.dsp.as_ref() {
-                                dsp.set_channel_hrtf(idx, Some(renderer));
-                            }
-                            self.hrtf_errors.remove(&res.channel);
-                            self.hrtf_meta.insert(res.channel, meta);
-                        }
-                        Err(err) => {
-                            if let Some(dsp) = self.dsp.as_ref() {
-                                dsp.set_channel_hrtf(idx, None);
-                            }
-                            self.hrtf_meta.remove(&res.channel);
-                            self.hrtf_errors
-                                .insert(res.channel, format!("Failed to load SOFA: {err}"));
-                        }
-                    }
-                }
-                // Poll user-selected .sofa file from native Windows open dialog.
-                while let Ok((ch_id, picked)) = self.sofa_pick_rx.try_recv() {
-                    if let Some(path) = picked {
-                        let page = self.config.playback_pages.entry(ch_id).or_default();
-                        page.spatial_custom_sofa_path = Some(path);
-                        page.spatial_preset = SpatialPreset::Custom;
-                        self.sync_channel_dsp(ch_id);
-                        self.sync_channel_hrtf(ch_id);
-                        save_config = true;
-                    }
+                // Poll completed background SOFA/HRTF dataset loads, picker replies,
+                // live filter update errors, and drain retired renderers off-thread.
+                if self
+                    .shared
+                    .borrow_mut()
+                    .hrtf
+                    .poll_results(&mut self.config, self.dsp.as_ref())
+                {
+                    save_config = true;
                 }
                 // Poll non-blocking Auto-set defaults reply without freezing the UI thread.
                 if let Some(rx) = self.pending_defaults_rx.take() {
@@ -7978,21 +8292,23 @@ impl Component for RustMixWinUi {
                 self.sync_channel_dsp(id);
                 if on {
                     let needs_load = self.config.playback_pages.get(&id).is_some_and(|p| {
-                        p.spatial_preset.is_hrtf() && !self.hrtf_meta.contains_key(&id)
+                        p.spatial_preset.is_hrtf()
+                            && !self.shared.borrow().hrtf.meta.contains_key(&id)
                     });
                     if needs_load {
-                        self.sync_channel_hrtf(id);
+                        self.sync_channel_hrtf(id, false);
                     }
                 }
                 save_config = true;
             }
             Msg::SetSpatialHeadphones(id, on) => {
-                self.config
-                    .playback_pages
-                    .entry(id)
-                    .or_default()
-                    .spatial_headphones = on;
+                let page = {
+                    let p = self.config.playback_pages.entry(id).or_default();
+                    p.spatial_headphones = on;
+                    p.clone()
+                };
                 self.sync_channel_dsp(id);
+                self.shared.borrow().hrtf.schedule_filter_update(id, &page);
                 save_config = true;
             }
             Msg::SetSpatialPreset(id, preset) => {
@@ -8008,34 +8324,38 @@ impl Component for RustMixWinUi {
                         return;
                     }
                 }
+                // Supersede any pending file picker reply for this channel.
+                self.shared.borrow_mut().hrtf.bump_selection_epoch(id);
                 self.config
                     .playback_pages
                     .entry(id)
                     .or_default()
                     .spatial_preset = preset;
                 self.sync_channel_dsp(id);
-                self.sync_channel_hrtf(id);
+                self.sync_channel_hrtf(id, false);
                 save_config = true;
             }
             Msg::BrowseSpatialSofa(id) => {
                 self.spawn_sofa_file_picker(id);
             }
             Msg::SetSpatialImmersion(id, val) => {
-                self.config
-                    .playback_pages
-                    .entry(id)
-                    .or_default()
-                    .spatial_immersion = val;
+                let page = {
+                    let p = self.config.playback_pages.entry(id).or_default();
+                    p.spatial_immersion = val;
+                    p.clone()
+                };
                 self.sync_channel_dsp(id);
+                self.shared.borrow().hrtf.schedule_filter_update(id, &page);
                 save_config = true;
             }
             Msg::SetSpatialDistance(id, val) => {
-                self.config
-                    .playback_pages
-                    .entry(id)
-                    .or_default()
-                    .spatial_distance = val;
+                let page = {
+                    let p = self.config.playback_pages.entry(id).or_default();
+                    p.spatial_distance = val;
+                    p.clone()
+                };
                 self.sync_channel_dsp(id);
+                self.shared.borrow().hrtf.schedule_filter_update(id, &page);
                 save_config = true;
             }
             Msg::ToggleBoost(id, on) => {
@@ -9750,6 +10070,7 @@ struct SharedAudio {
     channels: Vec<Channel>,
     states: Vec<ChannelState>,
     config: WinUiConfig,
+    hrtf: HrtfManager,
     pending_flyout_changes: Vec<(ChannelId, Option<f32>, Option<bool>)>,
 }
 
@@ -9775,6 +10096,7 @@ enum AppMsg {
     TrayMenu(Key),
     SyncFromWindow,
     FlushConfig,
+    PollBackground,
     FlyoutVolume { id: ChannelId, value: f64 },
     FlyoutToggleMute(ChannelId),
     OpenMain,
@@ -11087,6 +11409,7 @@ impl Application for RustMixApp {
                             virtual_status,
                             status: status_text,
                         });
+                        RUNTIME_ADOPT_PENDING.store(true, Ordering::Release);
                     }
                 });
         }
@@ -11099,6 +11422,7 @@ impl Application for RustMixApp {
             channels,
             states,
             config,
+            hrtf: HrtfManager::new(),
             pending_flyout_changes: Vec::new(),
         }));
 
@@ -11158,6 +11482,43 @@ impl Application for RustMixApp {
             }
             AppMsg::FlushConfig => {
                 self.flush_config_now();
+            }
+            AppMsg::PollBackground => {
+                // While the main window is open it owns `self.dsp` and `self.config` and
+                // polls HRTF results itself in `Msg::Tick`.
+                if MAIN_WINDOW_OPEN.load(Ordering::Acquire) {
+                    return;
+                }
+                let save_config = {
+                    let mut shared = self.shared.borrow_mut();
+                    // During tray-only startup (no main window open), adopt the ready
+                    // audio runtime here and restore enabled HRTF presets immediately.
+                    let ready_rt = if shared.runtime.is_none() {
+                        shared
+                            .startup
+                            .lock()
+                            .ok()
+                            .and_then(|mut st| st.ready_runtime.take())
+                    } else {
+                        None
+                    };
+                    if let Some(rt) = ready_rt {
+                        let dsp_opt = rt.dsp.clone();
+                        shared.runtime = Some(rt);
+                        let cfg = shared.config.clone();
+                        shared.hrtf.sync_all(&cfg, dsp_opt.as_ref());
+                    }
+                    let dsp_opt = shared.runtime.as_ref().and_then(|rt| rt.dsp.clone());
+                    let SharedAudio {
+                        ref mut hrtf,
+                        ref mut config,
+                        ..
+                    } = *shared;
+                    hrtf.poll_results(config, dsp_opt.as_ref())
+                };
+                if save_config {
+                    self.flush_config_now();
+                }
             }
             AppMsg::FlyoutVolume { id, value } => {
                 #[allow(clippy::cast_possible_truncation)]
@@ -11281,6 +11642,9 @@ const CONFIG_DEBOUNCE_MS: u64 = 350;
 static SHOW_MAIN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
+static HRTF_POLL_PENDING: AtomicBool = AtomicBool::new(false);
+static RUNTIME_ADOPT_PENDING: AtomicBool = AtomicBool::new(false);
+static MAIN_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static APP_SENDER: RefCell<Option<LocalSender<AppMsg>>> = const { RefCell::new(None) };
@@ -11418,6 +11782,18 @@ fn register_app_poll_timer(sender: LocalSender<AppMsg>) {
             APP_SENDER.with(|slot| {
                 if let Some(tx) = slot.borrow().as_ref() {
                     let _ = tx.send(AppMsg::Quit);
+                }
+            });
+        }
+        static POLL_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tick = POLL_TICKS.fetch_add(1, Ordering::Relaxed);
+        if HRTF_POLL_PENDING.swap(false, Ordering::AcqRel)
+            || RUNTIME_ADOPT_PENDING.swap(false, Ordering::AcqRel)
+            || tick.is_multiple_of(5)
+        {
+            APP_SENDER.with(|slot| {
+                if let Some(tx) = slot.borrow().as_ref() {
+                    let _ = tx.send(AppMsg::PollBackground);
                 }
             });
         }
@@ -11601,6 +11977,51 @@ mod spatial_tests {
                 decoded.spatial_custom_sofa_path.as_deref()
             ),
             r"custom:C:\HRTF\SADIE_D1_KU100.sofa"
+        );
+    }
+
+    #[test]
+    fn hrtf_request_id_and_picker_epoch_reject_stale_replies() {
+        // Same preset/path with an older request ID must be rejected.
+        assert!(!should_accept_hrtf_result(4, 3, true, true));
+        assert!(should_accept_hrtf_result(4, 4, true, true));
+        assert!(!should_accept_hrtf_result(4, 4, false, true));
+        assert!(!should_accept_hrtf_result(4, 4, true, false));
+
+        // Picker reply from an earlier selection epoch must not overwrite a newer choice.
+        assert!(!should_accept_picker_reply(2, 1));
+        assert!(should_accept_picker_reply(2, 2));
+    }
+
+    #[test]
+    fn hrtf_dataset_cache_bounds_capacity_and_invalidates_on_fingerprint_change() {
+        let mut cache = HrtfDatasetCache::new();
+        let ds = HrtfDataset::load_preset(SpatialPreset::MitKemarNormal, None, 48_000)
+            .expect("load normal pinna");
+        let fp1 = HrtfFileFingerprint {
+            len: 100,
+            modified: Some(std::time::UNIX_EPOCH),
+        };
+        let fp2 = HrtfFileFingerprint {
+            len: 200,
+            modified: Some(std::time::UNIX_EPOCH),
+        };
+
+        cache.insert("custom:a.sofa".to_owned(), ds.clone(), Some(fp1.clone()));
+        assert!(cache.get("custom:a.sofa", Some(&fp1)).is_some());
+        // Changed file size invalidates cached dataset.
+        assert!(cache.get("custom:a.sofa", Some(&fp2)).is_none());
+
+        // Inserting more than MAX_HRTF_CACHE_ENTRIES evicts the oldest entry.
+        for i in 0..=MAX_HRTF_CACHE_ENTRIES {
+            cache.insert(format!("custom:{i}.sofa"), ds.clone(), Some(fp1.clone()));
+        }
+        assert_eq!(cache.entries.len(), MAX_HRTF_CACHE_ENTRIES);
+        assert!(cache.get("custom:0.sofa", Some(&fp1)).is_none());
+        assert!(
+            cache
+                .get(&format!("custom:{MAX_HRTF_CACHE_ENTRIES}.sofa"), Some(&fp1))
+                .is_some()
         );
     }
 }
