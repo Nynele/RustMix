@@ -10084,15 +10084,151 @@ mod flyout_win32 {
     }
 }
 
+const FLYOUT_CLIENT_W: f64 = 348.0;
+const FLYOUT_CLIENT_H: f64 = 356.0;
+const FLYOUT_PADDING: f64 = 14.0;
+const FLYOUT_LABEL_W: f64 = 56.0;
+const FLYOUT_TRACK_W: f64 = 160.0;
+const FLYOUT_VALUE_W: f64 = 48.0;
+const FLYOUT_MUTE_W: f64 = 32.0;
+const FLYOUT_COL_GAP: f64 = 8.0;
+const FLYOUT_VOL_MIN: f64 = 0.0;
+const FLYOUT_VOL_MAX: f64 = 150.0;
+const FLYOUT_THUMB_D: f64 = 12.0;
+
+#[cfg(test)]
+mod tray_flyout_slider_tests {
+    use super::*;
+
+    #[test]
+    fn tray_flyout_layout_fits_without_clipping() {
+        let inner_w = FLYOUT_CLIENT_W - 2.0 * FLYOUT_PADDING;
+        let row_w =
+            FLYOUT_LABEL_W + FLYOUT_TRACK_W + FLYOUT_VALUE_W + FLYOUT_MUTE_W + 3.0 * FLYOUT_COL_GAP;
+        assert!(
+            row_w <= inner_w + 1e-9,
+            "row width {row_w} exceeds flyout inner width {inner_w}"
+        );
+        // Track at 138% leaves a clearly visible unfilled segment up to 150%.
+        let frac_138 = (138.0 / FLYOUT_VOL_MAX).clamp(0.0, 1.0);
+        let left_138 = frac_138 * FLYOUT_TRACK_W;
+        let right_138 = FLYOUT_TRACK_W - left_138;
+        let thumb_138 =
+            (left_138 - FLYOUT_THUMB_D / 2.0).clamp(0.0, FLYOUT_TRACK_W - FLYOUT_THUMB_D);
+        assert!((frac_138 - 0.92).abs() < 1e-9);
+        assert!(right_138 > 12.0);
+        assert!(thumb_138 + FLYOUT_THUMB_D <= FLYOUT_TRACK_W);
+        // Track at 150% keeps thumb fully inside [0, FLYOUT_TRACK_W].
+        let thumb_150 =
+            (FLYOUT_TRACK_W - FLYOUT_THUMB_D / 2.0).clamp(0.0, FLYOUT_TRACK_W - FLYOUT_THUMB_D);
+        assert!((thumb_150 + FLYOUT_THUMB_D - FLYOUT_TRACK_W).abs() < 1e-9);
+        // Value column fits "138%", "150%", and "Mute".
+        const { assert!(FLYOUT_VALUE_W >= 44.0) };
+    }
+
+    #[test]
+    fn tray_flyout_slider_drag_ids_are_unique_per_channel() {
+        let channels = Channel::defaults();
+        let mut ids = Vec::new();
+        for ch in &channels {
+            let id = slider_drag_id(
+                &format!("tray-{}", ch.label),
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX,
+                FLYOUT_TRACK_W,
+            );
+            assert!(!ids.contains(&id), "duplicate slider id for {}", ch.label);
+            ids.push(id);
+        }
+    }
+
+    #[test]
+    fn tray_flyout_slider_maps_and_steps_full_0_to_150_range() {
+        assert!(
+            (slider_x_to_value(-20.0, FLYOUT_TRACK_W, FLYOUT_VOL_MIN, FLYOUT_VOL_MAX) - 0.0).abs()
+                < 1e-9
+        );
+        assert!(
+            (slider_x_to_value(147.2, FLYOUT_TRACK_W, FLYOUT_VOL_MIN, FLYOUT_VOL_MAX) - 138.0)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (slider_x_to_value(
+                FLYOUT_TRACK_W,
+                FLYOUT_TRACK_W,
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX
+            ) - 150.0)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (slider_x_to_value(300.0, FLYOUT_TRACK_W, FLYOUT_VOL_MIN, FLYOUT_VOL_MAX) - 150.0)
+                .abs()
+                < 1e-9
+        );
+
+        let none = InputModifiers::NONE;
+        let shift = InputModifiers::SHIFT;
+        assert_eq!(
+            slider_key_step(
+                VirtualKey::RIGHT,
+                none,
+                138.0,
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX
+            ),
+            Some(145.5)
+        );
+        assert_eq!(
+            slider_key_step(
+                VirtualKey::RIGHT,
+                shift,
+                138.0,
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX
+            ),
+            Some(139.5)
+        );
+        assert_eq!(
+            slider_key_step(
+                VirtualKey::PAGE_UP,
+                none,
+                140.0,
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX
+            ),
+            Some(150.0)
+        );
+        assert_eq!(
+            slider_key_step(
+                VirtualKey::HOME,
+                none,
+                138.0,
+                FLYOUT_VOL_MIN,
+                FLYOUT_VOL_MAX
+            ),
+            Some(0.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::END, none, 138.0, FLYOUT_VOL_MIN, FLYOUT_VOL_MAX),
+            Some(150.0)
+        );
+    }
+}
+
 struct TrayFlyout {
     opened_at: Instant,
     hwnd: isize,
     styled: bool,
+    slider_drag: Rc<RefCell<Option<SliderDragState>>>,
 }
 
 #[derive(Clone, Debug)]
 enum FlyoutMsg {
     CheckDismiss,
+    Noop,
 }
 
 impl Component for TrayFlyout {
@@ -10108,11 +10244,13 @@ impl Component for TrayFlyout {
             opened_at: Instant::now(),
             hwnd: 0,
             styled: false,
+            slider_drag: Rc::new(RefCell::new(None)),
         }
     }
 
     fn update(&mut self, msg: FlyoutMsg, ctx: &ComponentContext<Self>) {
         match msg {
+            FlyoutMsg::Noop => {}
             FlyoutMsg::CheckDismiss => {
                 #[cfg(target_os = "windows")]
                 {
@@ -10249,183 +10387,331 @@ impl Component for TrayFlyout {
             b: 86,
         };
 
-        let rows: Vec<View> =
-            channels
-                .iter()
-                .map(|ch| {
-                    let id = ch.id;
-                    let state = states.iter().find(|s| s.id == id);
-                    let vol_pct = config
-                        .channel_volumes
-                        .get(&id)
-                        .copied()
-                        .or_else(|| state.map(ChannelState::volume))
-                        .map_or(100.0, |v| f64::from(v.clamp(0.0, 1.5)) * 100.0);
-                    let muted = state.is_some_and(|s| s.muted);
-                    let app_tx_vol = input.app_sender.clone();
-                    let app_tx_mute = input.app_sender.clone();
-                    let pct_text = if muted {
-                        "Mute".to_string()
-                    } else {
-                        format!("{vol_pct:.0}%")
-                    };
-                    Grid::new()
-                        .columns([
-                            GridLength::Pixel(54.0),
-                            GridLength::Star(1.0),
-                            GridLength::Pixel(38.0),
-                            GridLength::Pixel(32.0),
-                        ])
-                        .column_spacing(8.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .children((
-                            TextBlock::new()
-                                .text(ch.label.clone())
-                                .font_size(12.5)
-                                .foreground(label_fg)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(0),
-                            {
-                                let track_w: f64 = 160.0;
-                                let frac = (vol_pct / 150.0).clamp(0.0, 1.0);
-                                let left_w = (frac * track_w).clamp(0.0, track_w);
-                                let right_w = (track_w - left_w).max(0.0);
-                                let thumb_x = (left_w - 6.0).clamp(0.0, (track_w - 12.0).max(0.0));
-                                let fill_col = if muted {
-                                    Color {
-                                        a: 72,
-                                        r: 255,
-                                        g: 255,
-                                        b: 255,
-                                    }
-                                } else {
-                                    accent
-                                };
-                                let track_col = if is_dark {
-                                    Color {
-                                        a: 52,
-                                        r: 255,
-                                        g: 255,
-                                        b: 255,
-                                    }
-                                } else {
-                                    Color {
-                                        a: 42,
-                                        r: 0,
-                                        g: 0,
-                                        b: 0,
-                                    }
-                                };
-                                let app_tx_click = app_tx_vol.clone();
-                                Border::new()
-                                    .width(track_w)
-                                    .height(20.0)
-                                    .background(Color {
-                                        a: 1,
-                                        r: 0,
-                                        g: 0,
-                                        b: 0,
-                                    })
-                                    .opacity(if muted { 0.5 } else { 1.0 })
-                                    .pointer_cursor(InputSystemCursorShape::Arrow)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .on_pointer_pressed(app_tx_click.callback(
-                                        move |ev: PointerEventInfo| {
-                                            let v = ((ev.x / track_w).clamp(0.0, 1.0)) * 150.0;
-                                            AppMsg::FlyoutVolume { id, value: v }
-                                        },
-                                    ))
-                                    .content(
-                                        Canvas::new()
-                                            .width(track_w)
-                                            .height(20.0)
-                                            .is_hit_test_visible(false)
-                                            .children((
-                                                Rectangle::new()
-                                                    .width(left_w)
-                                                    .height(4.0)
-                                                    .radius_x(2.0)
-                                                    .radius_y(2.0)
-                                                    .fill(fill_col)
-                                                    .canvas_left(0.0)
-                                                    .canvas_top(8.0),
-                                                Rectangle::new()
-                                                    .width(right_w)
-                                                    .height(4.0)
-                                                    .radius_x(2.0)
-                                                    .radius_y(2.0)
-                                                    .fill(track_col)
-                                                    .canvas_left(left_w)
-                                                    .canvas_top(8.0),
-                                                Border::new()
-                                                    .width(12.0)
-                                                    .height(12.0)
-                                                    .corner_radius(6.0)
-                                                    .background(if muted {
-                                                        Color {
-                                                            a: 180,
-                                                            r: 150,
-                                                            g: 154,
-                                                            b: 162,
-                                                        }
-                                                    } else {
-                                                        accent
-                                                    })
-                                                    .border_brush(Color {
-                                                        a: 255,
-                                                        r: 240,
-                                                        g: 242,
-                                                        b: 246,
-                                                    })
-                                                    .border_thickness(1.5)
-                                                    .canvas_left(thumb_x)
-                                                    .canvas_top(4.0),
-                                            )),
-                                    )
-                                    .grid_column(1)
-                            },
-                            TextBlock::new()
-                                .text(pct_text)
-                                .font_size(11.5)
-                                .foreground(if muted { muted_fg } else { value_fg })
-                                .horizontal_alignment(HorizontalAlignment::Right)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(2),
+        let tick_100_x = FLYOUT_TRACK_W * (100.0 / FLYOUT_VOL_MAX);
+        let rows: Vec<View> = channels
+            .iter()
+            .map(|ch| {
+                let id = ch.id;
+                let state = states.iter().find(|s| s.id == id);
+                let vol_pct = config
+                    .channel_volumes
+                    .get(&id)
+                    .copied()
+                    .or_else(|| state.map(ChannelState::volume))
+                    .map_or(100.0, |v| f64::from(v.clamp(0.0, 1.5)) * 100.0);
+                let muted = state.is_some_and(|s| s.muted);
+                let app_tx_vol = input.app_sender.clone();
+                let app_tx_mute = input.app_sender.clone();
+                let pct_text = if muted {
+                    "Mute".to_string()
+                } else {
+                    format!("{vol_pct:.0}%")
+                };
+                Grid::new()
+                    .columns([
+                        GridLength::Pixel(FLYOUT_LABEL_W),
+                        GridLength::Pixel(FLYOUT_TRACK_W),
+                        GridLength::Pixel(FLYOUT_VALUE_W),
+                        GridLength::Pixel(FLYOUT_MUTE_W),
+                    ])
+                    .column_spacing(FLYOUT_COL_GAP)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        TextBlock::new()
+                            .text(ch.label.clone())
+                            .font_size(12.5)
+                            .foreground(label_fg)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(0),
+                        {
+                            let track_w = FLYOUT_TRACK_W;
+                            let frac = (vol_pct / FLYOUT_VOL_MAX).clamp(0.0, 1.0);
+                            let left_w = (frac * track_w).clamp(0.0, track_w);
+                            let right_w = (track_w - left_w).max(0.0);
+                            let thumb_x = (left_w - FLYOUT_THUMB_D / 2.0)
+                                .clamp(0.0, (track_w - FLYOUT_THUMB_D).max(0.0));
+                            let fill_col = if muted {
+                                Color {
+                                    a: 72,
+                                    r: 255,
+                                    g: 255,
+                                    b: 255,
+                                }
+                            } else {
+                                accent
+                            };
+                            let track_col = if is_dark {
+                                Color {
+                                    a: 52,
+                                    r: 255,
+                                    g: 255,
+                                    b: 255,
+                                }
+                            } else {
+                                Color {
+                                    a: 42,
+                                    r: 0,
+                                    g: 0,
+                                    b: 0,
+                                }
+                            };
+                            let slider_id = slider_drag_id(
+                                &format!("tray-{}", ch.label),
+                                FLYOUT_VOL_MIN,
+                                FLYOUT_VOL_MAX,
+                                track_w,
+                            );
+                            let drag_down = Rc::clone(&self.slider_drag);
+                            let drag_move = Rc::clone(&self.slider_drag);
+                            let drag_up = Rc::clone(&self.slider_drag);
+                            let drag_lost = Rc::clone(&self.slider_drag);
+                            let drag_cancel = Rc::clone(&self.slider_drag);
+                            let vol_down_cb = app_tx_vol
+                                .callback(move |v: f64| AppMsg::FlyoutVolume { id, value: v });
+                            let vol_move_cb = app_tx_vol
+                                .callback(move |v: f64| AppMsg::FlyoutVolume { id, value: v });
+                            let vol_up_cb = app_tx_vol
+                                .callback(move |v: f64| AppMsg::FlyoutVolume { id, value: v });
+                            let key_cb = app_tx_vol
+                                .callback(move |v: f64| AppMsg::FlyoutVolume { id, value: v });
                             Border::new()
-                                .background(if muted {
-                                    Color {
-                                        a: 42,
-                                        r: 236,
-                                        g: 83,
-                                        b: 86,
-                                    }
-                                } else {
-                                    Color {
-                                        a: 0,
-                                        r: 0,
-                                        g: 0,
-                                        b: 0,
-                                    }
+                                .width(track_w)
+                                .height(20.0)
+                                .background(Color {
+                                    a: 1,
+                                    r: 0,
+                                    g: 0,
+                                    b: 0,
                                 })
-                                .corner_radius(6.0)
-                                .padding(4.0)
-                                .pointer_cursor(InputSystemCursorShape::Hand)
-                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .opacity(if muted { 0.5 } else { 1.0 })
+                                .pointer_cursor(InputSystemCursorShape::Arrow)
                                 .vertical_alignment(VerticalAlignment::Center)
-                                .on_pointer_pressed(app_tx_mute.callback(
-                                    move |_: PointerEventInfo| AppMsg::FlyoutToggleMute(id),
+                                .capture_pointer_on_press(true)
+                                .is_tab_stop(true)
+                                .allow_focus_on_interaction(true)
+                                .focus_on_pointer_release(true)
+                                .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
+                                    if ev.is_right_button_pressed || ev.is_middle_button_pressed {
+                                        return FlyoutMsg::Noop;
+                                    }
+                                    *drag_down.borrow_mut() = Some(SliderDragState {
+                                        slider_id,
+                                        pointer_id: ev.pointer_id,
+                                    });
+                                    vol_down_cb.call(slider_x_to_value(
+                                        ev.x,
+                                        track_w,
+                                        FLYOUT_VOL_MIN,
+                                        FLYOUT_VOL_MAX,
+                                    ));
+                                    FlyoutMsg::Noop
+                                }))
+                                .on_pointer_moved(ctx.callback(move |ev: PointerEventInfo| {
+                                    let is_active = *drag_move.borrow()
+                                        == Some(SliderDragState {
+                                            slider_id,
+                                            pointer_id: ev.pointer_id,
+                                        });
+                                    if !is_active {
+                                        return FlyoutMsg::Noop;
+                                    }
+                                    if !ev.is_left_button_pressed {
+                                        *drag_move.borrow_mut() = None;
+                                        return FlyoutMsg::Noop;
+                                    }
+                                    vol_move_cb.call(slider_x_to_value(
+                                        ev.x,
+                                        track_w,
+                                        FLYOUT_VOL_MIN,
+                                        FLYOUT_VOL_MAX,
+                                    ));
+                                    FlyoutMsg::Noop
+                                }))
+                                .on_pointer_released(ctx.callback(move |ev: PointerEventInfo| {
+                                    let mut slot = drag_up.borrow_mut();
+                                    if *slot
+                                        == Some(SliderDragState {
+                                            slider_id,
+                                            pointer_id: ev.pointer_id,
+                                        })
+                                    {
+                                        *slot = None;
+                                        vol_up_cb.call(slider_x_to_value(
+                                            ev.x,
+                                            track_w,
+                                            FLYOUT_VOL_MIN,
+                                            FLYOUT_VOL_MAX,
+                                        ));
+                                    }
+                                    FlyoutMsg::Noop
+                                }))
+                                .on_pointer_capture_lost(ctx.callback(move |()| {
+                                    let mut slot = drag_lost.borrow_mut();
+                                    if slot.is_some_and(|d| d.slider_id == slider_id) {
+                                        *slot = None;
+                                    }
+                                    FlyoutMsg::Noop
+                                }))
+                                .on_pointer_canceled(ctx.callback(move |()| {
+                                    let mut slot = drag_cancel.borrow_mut();
+                                    if slot.is_some_and(|d| d.slider_id == slider_id) {
+                                        *slot = None;
+                                    }
+                                    FlyoutMsg::Noop
+                                }))
+                                .on_preview_key_down(RoutedCallback::new(
+                                    move |ev: KeyEventInfo| {
+                                        if let Some(next) = slider_key_step(
+                                            ev.key,
+                                            ev.modifiers,
+                                            vol_pct,
+                                            FLYOUT_VOL_MIN,
+                                            FLYOUT_VOL_MAX,
+                                        ) {
+                                            key_cb.call(next);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
                                 ))
                                 .content(
-                                    FontIcon::new()
-                                        .glyph(if muted { "\u{E74F}" } else { "\u{E767}" })
-                                        .font_size(14.0)
-                                        .foreground(if muted { muted_fg } else { label_fg }),
+                                    Canvas::new()
+                                        .width(track_w)
+                                        .height(20.0)
+                                        .is_hit_test_visible(false)
+                                        .children((
+                                            Rectangle::new()
+                                                .width(left_w)
+                                                .height(4.0)
+                                                .radius_x(2.0)
+                                                .radius_y(2.0)
+                                                .fill(fill_col)
+                                                .canvas_left(0.0)
+                                                .canvas_top(8.0),
+                                            Rectangle::new()
+                                                .width(right_w)
+                                                .height(4.0)
+                                                .radius_x(2.0)
+                                                .radius_y(2.0)
+                                                .fill(track_col)
+                                                .canvas_left(left_w)
+                                                .canvas_top(8.0),
+                                            Rectangle::new()
+                                                .width(1.0)
+                                                .height(8.0)
+                                                .fill(divider_bg)
+                                                .canvas_left(tick_100_x - 0.5)
+                                                .canvas_top(6.0),
+                                            Border::new()
+                                                .width(FLYOUT_THUMB_D)
+                                                .height(FLYOUT_THUMB_D)
+                                                .corner_radius(FLYOUT_THUMB_D / 2.0)
+                                                .background(if muted {
+                                                    Color {
+                                                        a: 180,
+                                                        r: 150,
+                                                        g: 154,
+                                                        b: 162,
+                                                    }
+                                                } else {
+                                                    accent
+                                                })
+                                                .border_brush(Color {
+                                                    a: 255,
+                                                    r: 240,
+                                                    g: 242,
+                                                    b: 246,
+                                                })
+                                                .border_thickness(1.5)
+                                                .canvas_left(thumb_x)
+                                                .canvas_top(4.0),
+                                        )),
                                 )
-                                .grid_column(3),
-                        ))
-                        .into()
-                })
-                .collect();
+                                .grid_column(1)
+                        },
+                        TextBlock::new()
+                            .text(pct_text)
+                            .font_size(11.5)
+                            .foreground(if muted { muted_fg } else { value_fg })
+                            .horizontal_alignment(HorizontalAlignment::Right)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(2),
+                        Border::new()
+                            .background(if muted {
+                                Color {
+                                    a: 42,
+                                    r: 236,
+                                    g: 83,
+                                    b: 86,
+                                }
+                            } else {
+                                Color {
+                                    a: 0,
+                                    r: 0,
+                                    g: 0,
+                                    b: 0,
+                                }
+                            })
+                            .corner_radius(6.0)
+                            .padding(4.0)
+                            .pointer_cursor(InputSystemCursorShape::Hand)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .on_pointer_pressed(
+                                app_tx_mute.callback(move |_: PointerEventInfo| {
+                                    AppMsg::FlyoutToggleMute(id)
+                                }),
+                            )
+                            .content(
+                                FontIcon::new()
+                                    .glyph(if muted { "\u{E74F}" } else { "\u{E767}" })
+                                    .font_size(14.0)
+                                    .foreground(if muted { muted_fg } else { label_fg }),
+                            )
+                            .grid_column(3),
+                    ))
+                    .into()
+            })
+            .collect();
+
+        let scale_row = Grid::new()
+            .columns([
+                GridLength::Pixel(FLYOUT_LABEL_W),
+                GridLength::Pixel(FLYOUT_TRACK_W),
+                GridLength::Pixel(FLYOUT_VALUE_W),
+                GridLength::Pixel(FLYOUT_MUTE_W),
+            ])
+            .column_spacing(FLYOUT_COL_GAP)
+            .children((Canvas::new()
+                .width(FLYOUT_TRACK_W)
+                .height(14.0)
+                .is_hit_test_visible(false)
+                .children((
+                    TextBlock::new()
+                        .text("0")
+                        .font_size(10.0)
+                        .foreground(label_fg)
+                        .canvas_left(0.0)
+                        .canvas_top(0.0),
+                    TextBlock::new()
+                        .text("100%")
+                        .font_size(10.0)
+                        .foreground(label_fg)
+                        .width(32.0)
+                        .text_alignment(TextAlignment::Center)
+                        .canvas_left((tick_100_x - 16.0).max(0.0))
+                        .canvas_top(0.0),
+                    TextBlock::new()
+                        .text("150%")
+                        .font_size(10.0)
+                        .foreground(label_fg)
+                        .width(34.0)
+                        .text_alignment(TextAlignment::Right)
+                        .canvas_left(FLYOUT_TRACK_W - 34.0)
+                        .canvas_top(0.0),
+                ))
+                .grid_column(1),));
 
         let header = Grid::new()
             .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
@@ -10466,7 +10752,7 @@ impl Component for TrayFlyout {
                     .grid_column(2),
             ));
 
-        let _ = (panel_bg, divider_bg);
+        let _ = panel_bg;
         let footer = StackPanel::new().spacing(2.0).children((
             TextBlock::new()
                 .text("Click: quick panel · Double-click: open window")
@@ -10478,13 +10764,14 @@ impl Component for TrayFlyout {
                 .foreground(label_fg),
         ));
         let body = Border::new()
-            .padding(14.0)
+            .padding(FLYOUT_PADDING)
             .pointer_cursor(InputSystemCursorShape::Arrow)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
             .content(StackPanel::new().spacing(8.0).children((
                 header,
                 StackPanel::new().spacing(4.0).children(rows),
+                scale_row,
                 footer,
             )));
 
@@ -10496,13 +10783,13 @@ impl Component for TrayFlyout {
         let mut visuals = WindowVisuals::new()
             .backdrop(SystemBackdrop::Acrylic)
             .theme(theme)
-            .client_size(324.0, 348.0)
+            .client_size(FLYOUT_CLIENT_W, FLYOUT_CLIENT_H)
             .always_on_top(true)
             .minimizable(false)
             .maximizable(false);
         if let Some(pt) = input.flyout_anchor {
             visuals = visuals
-                .initial_position(ScreenPoint::new((pt.x - 288).max(16), (pt.y - 372).max(16)));
+                .initial_position(ScreenPoint::new((pt.x - 312).max(16), (pt.y - 380).max(16)));
         }
         if let Some(icon_path) = ensure_accent_ico(config.accent_rgb) {
             visuals = visuals.icon(icon_path);
