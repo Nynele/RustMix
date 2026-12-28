@@ -3,7 +3,9 @@
 //! Ready to slot into the Phase 2 virtual audio device pipeline, and also used
 //! directly to compute the exact ±12 dB visual curve from a [`ParametricEq`].
 
-use rustmix_core::{EQ_MAX_FREQ_HZ, EQ_MIN_FREQ_HZ, FilterKind, ParametricEq};
+use rustmix_core::{
+    EQ_MAX_FREQ_HZ, EQ_MAX_GAIN_DB, EQ_MIN_FREQ_HZ, EQ_MIN_GAIN_DB, FilterKind, ParametricEq,
+};
 
 use crate::DspError;
 use crate::biquad::{BiquadCoeffs, BiquadState};
@@ -18,6 +20,8 @@ pub struct ParametricEqProcessor {
     sample_rate: u32,
     channels: usize,
     enabled: bool,
+    preamp_db: f32,
+    preamp_linear: f32,
     filters: Vec<BiquadCoeffs>,
     /// Flat `[channel * filters.len() + filter_idx]` state buffer.
     states: Vec<BiquadState>,
@@ -32,6 +36,8 @@ impl ParametricEqProcessor {
             sample_rate,
             channels: channels.max(1),
             enabled: false,
+            preamp_db: 0.0,
+            preamp_linear: 1.0,
             filters: Vec::new(),
             states: Vec::new(),
         })
@@ -43,6 +49,12 @@ impl ParametricEqProcessor {
 
     pub fn update_params(&mut self, eq: &ParametricEq) {
         self.enabled = eq.enabled;
+        self.preamp_db = eq.preamp_db.clamp(EQ_MIN_GAIN_DB, EQ_MAX_GAIN_DB);
+        self.preamp_linear = if self.preamp_db.abs() < 1e-4 {
+            1.0
+        } else {
+            10.0_f32.powf(self.preamp_db / 20.0)
+        };
         let sr = f64::from(self.sample_rate);
         let mut coeffs = Vec::with_capacity(eq.bands.len() + 3);
 
@@ -103,14 +115,23 @@ impl ParametricEqProcessor {
 
     /// Process interleaved `f32` audio samples in place.
     pub fn process_interleaved(&mut self, samples: &mut [f32]) {
-        if !self.enabled || self.filters.is_empty() {
+        if !self.enabled {
+            return;
+        }
+        let apply_preamp = (self.preamp_linear - 1.0).abs() > 1e-6;
+        if self.filters.is_empty() && !apply_preamp {
             return;
         }
         let num_filters = self.filters.len();
         let channels = self.channels;
+        let preamp = self.preamp_linear;
         for frame in samples.chunks_exact_mut(channels) {
             for (ch, sample) in frame.iter_mut().enumerate() {
-                let mut x = *sample;
+                let mut x = if apply_preamp {
+                    *sample * preamp
+                } else {
+                    *sample
+                };
                 let base = ch * num_filters;
                 for (i, coeffs) in self.filters.iter().enumerate() {
                     x = self.states[base + i].process_sample(coeffs, x);
@@ -123,8 +144,12 @@ impl ParametricEqProcessor {
     /// Evaluate the combined EQ magnitude response (dB) across `frequencies_hz`.
     #[allow(clippy::cast_possible_truncation)]
     pub fn response_curve_db(&self, frequencies_hz: &[f32]) -> Vec<f32> {
-        if !self.enabled || self.filters.is_empty() {
+        if !self.enabled {
             return vec![0.0; frequencies_hz.len()];
+        }
+        let preamp = f64::from(self.preamp_db);
+        if self.filters.is_empty() {
+            return vec![self.preamp_db; frequencies_hz.len()];
         }
         let sr = f64::from(self.sample_rate);
         frequencies_hz
@@ -136,7 +161,7 @@ impl ParametricEqProcessor {
                     .iter()
                     .map(|coeffs| coeffs.magnitude_db(f, sr))
                     .sum();
-                sum_db as f32
+                (preamp + sum_db) as f32
             })
             .collect()
     }
@@ -213,5 +238,31 @@ mod tests {
     #[test]
     fn rejects_zero_sample_rate() {
         assert!(ParametricEqProcessor::new(0, 2).is_err());
+    }
+
+    #[test]
+    fn preamp_and_12_band_eq_shape_audio_and_curve() {
+        let mut proc = ParametricEqProcessor::new(48_000, 2).expect("valid sr");
+        let mut eq = ParametricEq::flat_12();
+        eq.enabled = true;
+        eq.set_preamp_db(6.0);
+        assert_eq!(eq.bands.len(), 12);
+        proc.update_params(&eq);
+
+        let curve = proc.response_curve_db(&[100.0, 1_000.0, 10_000.0]);
+        assert!(curve.iter().all(|&db| (db - 6.0).abs() < 0.05));
+
+        let mut buf = [0.1_f32, -0.1, 0.2, -0.2];
+        proc.process_interleaved(&mut buf);
+        assert!((buf[0] - 0.199_526).abs() < 0.005);
+
+        eq.set_band_gain_db(5, -6.0); // 1 kHz peaking cut cancels +6 dB preamp
+        proc.update_params(&eq);
+        let cancelled = proc.response_curve_db(&[1_000.0]);
+        assert!(
+            cancelled[0].abs() < 0.15,
+            "expected ~0 dB at 1 kHz, got {}",
+            cancelled[0]
+        );
     }
 }

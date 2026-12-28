@@ -96,6 +96,44 @@ pub enum FilterKind {
     LowPass,
 }
 
+impl FilterKind {
+    /// All supported filter topologies in UI display order.
+    pub const ALL: [Self; 5] = [
+        Self::LowShelf,
+        Self::Peaking,
+        Self::HighShelf,
+        Self::HighPass,
+        Self::LowPass,
+    ];
+
+    /// Human-readable filter type label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LowShelf => "Low Shelf",
+            Self::Peaking => "Peaking",
+            Self::HighShelf => "High Shelf",
+            Self::HighPass => "High Pass",
+            Self::LowPass => "Low Pass",
+        }
+    }
+
+    /// Compact 2-character badge label for tight UI slots.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::LowShelf => "LS",
+            Self::Peaking => "PK",
+            Self::HighShelf => "HS",
+            Self::HighPass => "HP",
+            Self::LowPass => "LP",
+        }
+    }
+
+    /// Returns `true` when this filter topology uses the band's `gain_db` parameter.
+    pub const fn uses_gain(self) -> bool {
+        !matches!(self, Self::HighPass | Self::LowPass)
+    }
+}
+
 /// A single editable band on the parametric EQ curve.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EqBand {
@@ -190,6 +228,9 @@ impl EqMacroSliders {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParametricEq {
     pub enabled: bool,
+    /// Input preamp gain applied before the filter cascade (`-12.0..=12.0` dB).
+    #[serde(default)]
+    pub preamp_db: f32,
     pub bands: Vec<EqBand>,
     pub macros: EqMacroSliders,
 }
@@ -205,6 +246,7 @@ impl ParametricEq {
     pub fn flat() -> Self {
         Self {
             enabled: false,
+            preamp_db: 0.0,
             bands: vec![
                 EqBand::new(1, FilterKind::LowShelf, 40.0, 0.0, 0.707),
                 EqBand::new(2, FilterKind::Peaking, 125.0, 0.0, 1.0),
@@ -217,8 +259,37 @@ impl ParametricEq {
         }
     }
 
-    /// Reset all bands and macro sliders back to flat `0.0 dB`.
+    /// Default flat 12-node parametric curve spanning 31 Hz to 16 kHz.
+    pub fn flat_12() -> Self {
+        Self {
+            enabled: false,
+            preamp_db: 0.0,
+            bands: vec![
+                EqBand::new(1, FilterKind::LowShelf, 31.0, 0.0, 0.707),
+                EqBand::new(2, FilterKind::Peaking, 63.0, 0.0, 1.0),
+                EqBand::new(3, FilterKind::Peaking, 125.0, 0.0, 1.0),
+                EqBand::new(4, FilterKind::Peaking, 250.0, 0.0, 1.0),
+                EqBand::new(5, FilterKind::Peaking, 500.0, 0.0, 1.0),
+                EqBand::new(6, FilterKind::Peaking, 1_000.0, 0.0, 1.0),
+                EqBand::new(7, FilterKind::Peaking, 2_000.0, 0.0, 1.0),
+                EqBand::new(8, FilterKind::Peaking, 3_500.0, 0.0, 1.0),
+                EqBand::new(9, FilterKind::Peaking, 6_000.0, 0.0, 1.0),
+                EqBand::new(10, FilterKind::Peaking, 10_000.0, 0.0, 1.0),
+                EqBand::new(11, FilterKind::Peaking, 14_000.0, 0.0, 1.0),
+                EqBand::new(12, FilterKind::HighShelf, 16_000.0, 0.0, 0.707),
+            ],
+            macros: EqMacroSliders::default(),
+        }
+    }
+
+    /// Clamp and set input preamp gain (dB).
+    pub const fn set_preamp_db(&mut self, preamp_db: f32) {
+        self.preamp_db = preamp_db.clamp(EQ_MIN_GAIN_DB, EQ_MAX_GAIN_DB);
+    }
+
+    /// Reset all bands, preamp, and macro sliders back to flat `0.0 dB`.
     pub fn reset(&mut self) {
+        self.preamp_db = 0.0;
         for band in &mut self.bands {
             band.gain_db = 0.0;
             band.enabled = true;
@@ -231,9 +302,10 @@ impl ParametricEq {
         self.bands.iter().filter(move |b| b.region() == region)
     }
 
-    /// True if every enabled band and every macro slider is at `0.0 dB`.
+    /// True if preamp, every enabled band, and every macro slider is at `0.0 dB`.
     pub fn is_flat(&self) -> bool {
-        self.macros.is_flat()
+        self.preamp_db.abs() < f32::EPSILON
+            && self.macros.is_flat()
             && self
                 .bands
                 .iter()
