@@ -44,7 +44,7 @@ mod updater;
 #[path = "../../rustmix/src/virtual_bridge.rs"]
 mod virtual_bridge;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fs::{self, OpenOptions};
@@ -75,9 +75,9 @@ use windows_reactor::{
     App, Application, ApplicationContext, ApplicationView, ApplicationViewContext, Border, Button,
     Canvas, Color, Component, ComponentContext, CornerRadius, Ellipse, FontIcon, Grid, GridLength,
     HorizontalAlignment, Image, InputSystemCursorShape, Key, Line, LocalSender, Menu, MenuItem,
-    NotifyIcon, Orientation, PointerEventInfo, Rectangle, ScreenPoint, ScrollBarVisibility,
-    ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextBox,
-    TextWrapping, TitleBar, VerticalAlignment, View, ViewContext, WindowTheme,
+    NotifyIcon, Orientation, PointerEventInfo, Rectangle, RoutedCallback, ScreenPoint,
+    ScrollBarVisibility, ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment,
+    TextBlock, TextBox, TextWrapping, TitleBar, VerticalAlignment, View, ViewContext, WindowTheme,
     WindowTitleBarHeight, WindowVisuals,
 };
 
@@ -472,6 +472,76 @@ fn fader_drag_matches(active: Option<FaderDragState>, channel: ChannelId, pointe
         })
 }
 
+fn fader_clear_drag(slot: &mut Option<FaderDragState>, generation: &Cell<u64>) {
+    if slot.take().is_some() {
+        generation.set(generation.get().wrapping_add(1));
+    }
+}
+
+fn fader_pointer_pressed(
+    slot: &mut Option<FaderDragState>,
+    generation: &Cell<u64>,
+    channel: ChannelId,
+    pointer_id: u32,
+    right_pressed: bool,
+    middle_pressed: bool,
+) -> bool {
+    if !should_start_fader_drag(right_pressed, middle_pressed) {
+        return false;
+    }
+    *slot = Some(FaderDragState {
+        channel,
+        pointer_id,
+    });
+    generation.set(generation.get().wrapping_add(1));
+    true
+}
+
+fn fader_pointer_moved(
+    slot: &mut Option<FaderDragState>,
+    generation: &Cell<u64>,
+    channel: ChannelId,
+    pointer_id: u32,
+    left_pressed: bool,
+) -> (bool, bool) {
+    if !fader_drag_matches(*slot, channel, pointer_id) {
+        return (false, false);
+    }
+    if !left_pressed {
+        fader_clear_drag(slot, generation);
+        return (false, true);
+    }
+    (true, false)
+}
+
+fn fader_pointer_released(
+    slot: &mut Option<FaderDragState>,
+    generation: &Cell<u64>,
+    channel: ChannelId,
+    pointer_id: u32,
+) -> bool {
+    if fader_drag_matches(*slot, channel, pointer_id) {
+        fader_clear_drag(slot, generation);
+        return true;
+    }
+    false
+}
+
+/// Clears `slot` on queued `PointerCaptureLost` / `PointerCanceled` only if it
+/// still belongs to the same channel and gesture generation that queued the event.
+fn fader_pointer_interrupted(
+    slot: &mut Option<FaderDragState>,
+    generation: &Cell<u64>,
+    channel: ChannelId,
+    expected_gen: u64,
+) -> bool {
+    if slot.is_some_and(|d| d.channel == channel) && generation.get() == expected_gen {
+        fader_clear_drag(slot, generation);
+        return true;
+    }
+    false
+}
+
 #[derive(Clone, Debug)]
 enum Msg {
     Noop,
@@ -690,7 +760,8 @@ struct RustMixWinUi {
     drag: Option<DragState>,
     editing_vol: Option<ChannelId>,
     editing_vol_text: String,
-    dragging_fader: Option<FaderDragState>,
+    dragging_fader: Rc<RefCell<Option<FaderDragState>>>,
+    fader_drag_gen: Rc<Cell<u64>>,
     dragging_eq: Option<(ChannelId, usize)>,
     chat_mix: ChatMix,
     defaults: DefaultEndpointStatus,
@@ -2007,7 +2078,42 @@ impl RustMixWinUi {
                         .canvas_top((thumb_y - thumb_size * 0.5).clamp(0.0, meter_h - thumb_size))
                         .into(),
                 );
-                let fader_canvas = Border::new()
+                let fader_active_gen = self
+                    .dragging_fader
+                    .borrow()
+                    .filter(|d| d.channel == ch_id)
+                    .map(|_| self.fader_drag_gen.get());
+                let fader_down_slot = Rc::clone(&self.dragging_fader);
+                let fader_move_slot = Rc::clone(&self.dragging_fader);
+                let fader_up_slot = Rc::clone(&self.dragging_fader);
+                let fader_down_gen = Rc::clone(&self.fader_drag_gen);
+                let fader_move_gen = Rc::clone(&self.fader_drag_gen);
+                let fader_up_gen = Rc::clone(&self.fader_drag_gen);
+                let fader_press_cb =
+                    ctx.callback(move |(pointer_id, y): (u32, f64)| Msg::FaderPointerDown {
+                        id: ch_id,
+                        pointer_id,
+                        y,
+                    });
+                let fader_move_cb =
+                    ctx.callback(move |(pointer_id, y): (u32, f64)| Msg::FaderPointerMove {
+                        id: ch_id,
+                        pointer_id,
+                        y,
+                        pressed: true,
+                    });
+                let fader_release_cb =
+                    ctx.callback(move |(pointer_id, y): (u32, f64)| Msg::FaderPointerUp {
+                        id: ch_id,
+                        pointer_id,
+                        y,
+                    });
+                let fader_cancel_cb = ctx.callback(move |()| Msg::FaderPointerCancel(ch_id));
+                let fader_cancel_cb_move = fader_cancel_cb.clone();
+                // Use routed callbacks so idle hover never triggers a full `view()` rebuild
+                // and so release commits synchronously before any queued `PointerCaptureLost`
+                // raised by `ReleasePointerCapture`.
+                let mut fader_canvas = Border::new()
                     .background(Color {
                         a: 1,
                         r: 0,
@@ -2019,43 +2125,86 @@ impl RustMixWinUi {
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
                     .capture_pointer_on_press(true)
-                    .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
-                        if !should_start_fader_drag(
+                    .on_pointer_pressed(RoutedCallback::new(move |ev: PointerEventInfo| {
+                        let accepted = fader_pointer_pressed(
+                            &mut fader_down_slot.borrow_mut(),
+                            &fader_down_gen,
+                            ch_id,
+                            ev.pointer_id,
                             ev.is_right_button_pressed,
                             ev.is_middle_button_pressed,
-                        ) {
-                            return Msg::Noop;
+                        );
+                        if accepted {
+                            fader_press_cb.call((ev.pointer_id, ev.y));
                         }
-                        Msg::FaderPointerDown {
-                            id: ch_id,
-                            pointer_id: ev.pointer_id,
-                            y: ev.y,
+                        accepted
+                    }))
+                    .on_pointer_moved(RoutedCallback::new(move |ev: PointerEventInfo| {
+                        let (emit_move, emit_cancel) = fader_pointer_moved(
+                            &mut fader_move_slot.borrow_mut(),
+                            &fader_move_gen,
+                            ch_id,
+                            ev.pointer_id,
+                            ev.is_left_button_pressed,
+                        );
+                        if emit_move {
+                            fader_move_cb.call((ev.pointer_id, ev.y));
+                            true
+                        } else if emit_cancel {
+                            fader_cancel_cb_move.call(());
+                            false
+                        } else {
+                            false
                         }
                     }))
-                    .on_pointer_moved(ctx.callback(move |ev: PointerEventInfo| {
-                        Msg::FaderPointerMove {
-                            id: ch_id,
-                            pointer_id: ev.pointer_id,
-                            y: ev.y,
-                            pressed: ev.is_left_button_pressed,
+                    .on_pointer_released(RoutedCallback::new(move |ev: PointerEventInfo| {
+                        let accepted = fader_pointer_released(
+                            &mut fader_up_slot.borrow_mut(),
+                            &fader_up_gen,
+                            ch_id,
+                            ev.pointer_id,
+                        );
+                        if accepted {
+                            fader_release_cb.call((ev.pointer_id, ev.y));
                         }
-                    }))
-                    .on_pointer_released(ctx.callback(move |ev: PointerEventInfo| {
-                        Msg::FaderPointerUp {
-                            id: ch_id,
-                            pointer_id: ev.pointer_id,
-                            y: ev.y,
-                        }
-                    }))
-                    .on_pointer_capture_lost(ctx.callback(move |()| Msg::FaderPointerCancel(ch_id)))
-                    .on_pointer_canceled(ctx.callback(move |()| Msg::FaderPointerCancel(ch_id)))
-                    .grid_column(0)
-                    .content(
-                        Canvas::new()
-                            .width(fader_w)
-                            .height(meter_h)
-                            .children(fader_children),
-                    );
+                        accepted
+                    }));
+                if let Some(expected_gen) = fader_active_gen {
+                    let lost_slot = Rc::clone(&self.dragging_fader);
+                    let cancel_slot = Rc::clone(&self.dragging_fader);
+                    let lost_gen = Rc::clone(&self.fader_drag_gen);
+                    let cancel_gen = Rc::clone(&self.fader_drag_gen);
+                    let lost_cb = fader_cancel_cb.clone();
+                    fader_canvas = fader_canvas
+                        .on_pointer_capture_lost(ctx.callback(move |()| {
+                            if fader_pointer_interrupted(
+                                &mut lost_slot.borrow_mut(),
+                                &lost_gen,
+                                ch_id,
+                                expected_gen,
+                            ) {
+                                lost_cb.call(());
+                            }
+                            Msg::Noop
+                        }))
+                        .on_pointer_canceled(ctx.callback(move |()| {
+                            if fader_pointer_interrupted(
+                                &mut cancel_slot.borrow_mut(),
+                                &cancel_gen,
+                                ch_id,
+                                expected_gen,
+                            ) {
+                                fader_cancel_cb.call(());
+                            }
+                            Msg::Noop
+                        }));
+                }
+                let fader_canvas = fader_canvas.grid_column(0).content(
+                    Canvas::new()
+                        .width(fader_w)
+                        .height(meter_h)
+                        .children(fader_children),
+                );
                 let fader_row = Grid::new()
                     .columns([GridLength::Auto, GridLength::Auto])
                     .column_spacing(10.0)
@@ -6378,7 +6527,8 @@ impl Component for RustMixWinUi {
             drag: None,
             editing_vol: None,
             editing_vol_text: String::new(),
-            dragging_fader: None,
+            dragging_fader: Rc::new(RefCell::new(None)),
+            fader_drag_gen: Rc::new(Cell::new(0)),
             dragging_eq: None,
             chat_mix: ChatMix::new(config.chat_mix_balance),
             defaults: DefaultEndpointStatus::default(),
@@ -7043,11 +7193,11 @@ impl Component for RustMixWinUi {
                     self.editing_vol_text.clear();
                 }
             }
-            Msg::FaderPointerDown { id, pointer_id, y } => {
-                self.dragging_fader = Some(FaderDragState {
-                    channel: id,
-                    pointer_id,
-                });
+            Msg::FaderPointerDown {
+                id,
+                pointer_id: _,
+                y,
+            } => {
                 let val = fader_y_to_pct(y);
                 #[allow(clippy::cast_possible_truncation)]
                 let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
@@ -7061,30 +7211,11 @@ impl Component for RustMixWinUi {
             }
             Msg::FaderPointerMove {
                 id,
-                pointer_id,
+                pointer_id: _,
                 y,
                 pressed,
             } => {
-                if fader_drag_matches(self.dragging_fader, id, pointer_id) {
-                    if pressed {
-                        let val = fader_y_to_pct(y);
-                        #[allow(clippy::cast_possible_truncation)]
-                        let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
-                        if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
-                            state.set_volume(vol.min(1.0));
-                        }
-                        self.config.channel_volumes.insert(id, vol);
-                        self.apply_channel_audio(id);
-                        save_config = true;
-                        sync_app = true;
-                    } else {
-                        self.dragging_fader = None;
-                    }
-                }
-            }
-            Msg::FaderPointerUp { id, pointer_id, y } => {
-                if fader_drag_matches(self.dragging_fader, id, pointer_id) {
-                    self.dragging_fader = None;
+                if pressed {
                     let val = fader_y_to_pct(y);
                     #[allow(clippy::cast_possible_truncation)]
                     let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
@@ -7095,11 +7226,33 @@ impl Component for RustMixWinUi {
                     self.apply_channel_audio(id);
                     save_config = true;
                     sync_app = true;
+                } else {
+                    fader_clear_drag(&mut self.dragging_fader.borrow_mut(), &self.fader_drag_gen);
                 }
             }
+            Msg::FaderPointerUp {
+                id,
+                pointer_id: _,
+                y,
+            } => {
+                let val = fader_y_to_pct(y);
+                #[allow(clippy::cast_possible_truncation)]
+                let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
+                if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
+                    state.set_volume(vol.min(1.0));
+                }
+                self.config.channel_volumes.insert(id, vol);
+                self.apply_channel_audio(id);
+                save_config = true;
+                sync_app = true;
+            }
             Msg::FaderPointerCancel(id) => {
-                if self.dragging_fader.is_some_and(|d| d.channel == id) {
-                    self.dragging_fader = None;
+                if self
+                    .dragging_fader
+                    .borrow()
+                    .is_some_and(|d| d.channel == id)
+                {
+                    fader_clear_drag(&mut self.dragging_fader.borrow_mut(), &self.fader_drag_gen);
                 }
             }
             Msg::EqGraphPointerDown { id, x, y } => {
@@ -11148,5 +11301,78 @@ mod fader_drag_tests {
         assert!((fader_y_to_pct_with_height(h + 250.0, h) - 0.0).abs() < 1e-9);
         // Zero-height guard
         assert!(fader_y_to_pct_with_height(10.0, 0.0).is_finite());
+    }
+
+    #[test]
+    fn fader_pointer_skips_idle_hover_and_ignores_stale_capture_lost() {
+        let mut slot = None;
+        let generation = Cell::new(0);
+
+        assert_eq!(
+            fader_pointer_moved(&mut slot, &generation, ChannelId::Game, 1, false),
+            (false, false)
+        );
+        assert_eq!(
+            fader_pointer_moved(&mut slot, &generation, ChannelId::Game, 1, true),
+            (false, false)
+        );
+
+        assert!(fader_pointer_pressed(
+            &mut slot,
+            &generation,
+            ChannelId::Game,
+            1,
+            false,
+            false
+        ));
+        let gen1 = generation.get();
+        assert!(fader_pointer_released(
+            &mut slot,
+            &generation,
+            ChannelId::Game,
+            1
+        ));
+        assert_eq!(slot, None);
+
+        assert!(fader_pointer_pressed(
+            &mut slot,
+            &generation,
+            ChannelId::Game,
+            1,
+            false,
+            false
+        ));
+        let gen2 = generation.get();
+        assert_ne!(gen1, gen2);
+        assert!(!fader_pointer_interrupted(
+            &mut slot,
+            &generation,
+            ChannelId::Game,
+            gen1
+        ));
+        assert_eq!(
+            fader_pointer_moved(&mut slot, &generation, ChannelId::Game, 1, true),
+            (true, false)
+        );
+        assert!(fader_pointer_interrupted(
+            &mut slot,
+            &generation,
+            ChannelId::Game,
+            gen2
+        ));
+        assert_eq!(slot, None);
+        assert!(fader_pointer_pressed(
+            &mut slot,
+            &generation,
+            ChannelId::Game,
+            1,
+            false,
+            false
+        ));
+        assert_eq!(
+            fader_pointer_moved(&mut slot, &generation, ChannelId::Game, 1, false),
+            (false, true)
+        );
+        assert_eq!(slot, None);
     }
 }
