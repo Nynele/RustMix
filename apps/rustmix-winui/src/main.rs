@@ -400,7 +400,7 @@ impl WinUiConfig {
             let live = st.volume();
             let entry = self.channel_volumes.entry(st.id).or_insert(live);
             // Preserve >100% boost values when ChannelState::volume() is clamped at 1.0.
-            if !(*entry > 1.005 && live >= 0.995) {
+            if !(*entry > 1.0 && live >= 0.995) {
                 *entry = live;
             }
             self.channel_mutes.insert(st.id, st.muted);
@@ -10981,7 +10981,6 @@ mod native_tray {
     const IDM_RESTART: usize = 1003;
     const IDM_QUIT: usize = 1004;
 
-    const HWND_MESSAGE: Hwnd = (-3isize) as Hwnd;
     const PREFERRED_APP_MODE_ALLOW_DARK: i32 = 1;
 
     #[repr(C)]
@@ -11212,13 +11211,13 @@ mod native_tray {
                 0,
                 0,
                 0,
-                HWND_MESSAGE,
+                ptr::null_mut(),
                 ptr::null_mut(),
                 instance,
                 ptr::null_mut(),
             );
             if hwnd.is_null() {
-                log_line("native_tray: failed to create message-only window");
+                log_line("native_tray: failed to create tray host window");
                 return false;
             }
             let tb = wide("TaskbarCreated");
