@@ -50,3 +50,26 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - **`tarekwasfy01/Virtual-Cables`** — BSD-2-Clause (<https://github.com/tarekwasfy01/Virtual-Cables>)
 - **`network-audio/usbip-audio`** — MIT (<https://github.com/network-audio/usbip-audio>)
 - **`Niklas970/Faderust`** — MIT (<https://github.com/Niklas970/Faderust>)
+
+---
+
+## sofar (Rust Crate)
+
+- **Upstream:** <https://github.com/andreiltd/sofar>
+- **Version:** `0.4.2`
+- **License:** Dual-licensed under MIT OR Apache-2.0 (used under MIT / Apache-2.0 terms)
+- **Usage:** Pure-Rust AES69 SOFA reader and partitioned HRTF convolution engine in `crates/rustmix-dsp`.
+
+---
+
+## MIT KEMAR HRTF Dataset
+
+- **Files bundled:**
+  - `assets/hrtf/mit_kemar_normal_pinna.sofa` (SHA-256: `e7035994f5fd754058424c061380ee92b1d5ed58fccef2887a4266916616acdf`)
+  - `assets/hrtf/mit_kemar_large_pinna.sofa` (SHA-256: `93a6f4e1a21fb2f16162fbe49508c35e5ddbcc60acfe7e3c4aa2847364d066d7`)
+- **Source:** SOFA Conventions mirror of the MIT Media Lab KEMAR dataset (<https://sofacoustics.org/data/database/mit/>)
+- **Authors / Citation:**
+  > Gardner, W. G., and Martin, K. D. (1994). *HRTF Measurements of a KEMAR Dummy-Head Microphone*. MIT Media Lab Perceptual Computing Technical Report #280.
+- **License Terms (MIT Media Laboratory, 1994):**
+  > This data is Copyright 1994 by the MIT Media Laboratory. It is provided free with no restrictions on use, provided the authors are cited when the data is used in any research or commercial application.
+- **Note on other datasets:** ShareAlike datasets (e.g., ARI, CC BY-SA 3.0) and restricted academic/proprietary HRTF datasets are **not** bundled in RustMix. Users may load any local AES69 `.sofa` file they hold rights to use via the **Load…** button in the Spatial Audio section.

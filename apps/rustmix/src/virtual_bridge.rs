@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 use rustmix_audio::{AudioCaptureStream, AudioDevice, AudioRenderStream};
 use rustmix_core::{ChannelEffects, ParametricEq};
 use rustmix_dsp::{
-    MicDspChain, MicDspConfig, MicMeters, MicTestRecorder, ParametricEqProcessor,
-    SmartVolumeProcessor, SpatialProcessor, TestLoopbackState, apply_volume_boost,
+    HrtfStereoRenderer, MicDspChain, MicDspConfig, MicMeters, MicTestRecorder,
+    ParametricEqProcessor, SmartVolumeProcessor, SpatialProcessor, TestLoopbackState,
+    apply_volume_boost,
 };
 use rustmix_virtual::{
     BridgeControlsState, ChannelDspHook, DEFAULT_SAMPLE_RATE, HostConfig, MicDspHook, PcmSink,
@@ -338,12 +339,19 @@ impl PcmSource for WasapiSourceAdapter {
     }
 }
 
-/// Shared live handles to per-channel EQ, effects, Mic DSP, waveform, test tones,
-/// Mic test loopback, and physical endpoint selections plugged into [`VirtualAudioHost`].
+/// Pending swap command for a channel's real-time HRTF renderer.
+///
+/// Built entirely off the audio thread; `Some(renderer)` installs a new SOFA/HRTF
+/// renderer and `None` reverts the channel to the Classic stereo-width processor.
+pub type HrtfRendererUpdate = Option<Box<HrtfStereoRenderer>>;
+
+/// Shared live handles to per-channel EQ, effects, HRTF renderers, Mic DSP, waveform,
+/// test tones, Mic test loopback, and physical endpoint selections plugged into [`VirtualAudioHost`].
 #[derive(Clone)]
 pub struct DspHookControls {
     pub channel_eqs: Arc<Mutex<[ParametricEq; 4]>>,
     pub channel_effects: Arc<Mutex<[ChannelEffects; 4]>>,
+    pub channel_hrtf_updates: Arc<Mutex<[Option<HrtfRendererUpdate>; 4]>>,
     pub mic_config: Arc<Mutex<MicDspConfig>>,
     pub mic_waveform: Arc<Mutex<VecDeque<f32>>>,
     pub mic_meters: Arc<Mutex<MicMeters>>,
@@ -367,6 +375,7 @@ impl Default for DspHookControls {
                 ParametricEq::flat(),
             ])),
             channel_effects: Arc::new(Mutex::new([ChannelEffects::default(); 4])),
+            channel_hrtf_updates: Arc::new(Mutex::new([None, None, None, None])),
             mic_config: Arc::new(Mutex::new(MicDspConfig::default())),
             mic_waveform: Arc::new(Mutex::new(wf)),
             mic_meters: Arc::new(Mutex::new(MicMeters::default())),
@@ -381,6 +390,17 @@ impl Default for DspHookControls {
 }
 
 impl DspHookControls {
+    /// Queue a pre-built HRTF renderer (or `None` to revert to Classic) for `channel_idx`.
+    /// Safe to call from UI/worker threads; the audio thread swaps via non-blocking `try_lock`.
+    pub fn set_channel_hrtf(&self, channel_idx: usize, renderer: Option<Box<HrtfStereoRenderer>>) {
+        if channel_idx >= 4 {
+            return;
+        }
+        if let Ok(mut guard) = self.channel_hrtf_updates.lock() {
+            guard[channel_idx] = Some(renderer);
+        }
+    }
+
     pub fn set_physical_output(&self, id: String, name: String) {
         if is_virtual_device(&name) {
             return;
@@ -674,6 +694,7 @@ where
     // Per-channel playback DSP processors (48 kHz stereo): EQ + Spatial + Boost + Smart Volume.
     let eq_shared = Arc::clone(&dsp_controls.channel_eqs);
     let fx_shared = Arc::clone(&dsp_controls.channel_effects);
+    let hrtf_shared = Arc::clone(&dsp_controls.channel_hrtf_updates);
     let tone_shared = Arc::clone(&dsp_controls.test_tone);
     let mic_play_shared = Arc::clone(&dsp_controls.mic_playback_queue);
 
@@ -724,6 +745,15 @@ where
         if let Ok(guard) = fx_shared.try_lock() {
             last_fxs[idx] = guard[idx];
         }
+
+        // Swap in any newly prepared SOFA/HRTF renderer without blocking or allocating.
+        let mut dropped_hrtf: Option<Box<HrtfStereoRenderer>> = None;
+        if let Ok(mut guard) = hrtf_shared.try_lock()
+            && let Some(update) = guard[idx].take()
+        {
+            dropped_hrtf = spatial_procs[idx].set_hrtf_renderer(update);
+        }
+        drop(dropped_hrtf);
 
         // Inject short test tone into this channel before DSP when triggered from UI.
         if let Ok(mut guard) = tone_shared.try_lock()

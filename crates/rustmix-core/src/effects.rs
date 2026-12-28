@@ -40,6 +40,92 @@ impl DspCapability {
     }
 }
 
+/// Built-in or user-supplied spatial processing / HRTF preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpatialPreset {
+    /// Original stereo width / crossfeed processor (no HRTF dataset required).
+    #[default]
+    Classic,
+    /// Built-in MIT KEMAR dummy-head dataset (normal pinna, Gardner & Martin 1994).
+    MitKemarNormal,
+    /// Built-in MIT KEMAR dummy-head dataset (large pinna, Gardner & Martin 1994).
+    MitKemarLarge,
+    /// User-supplied AES69 `.sofa` file (path persisted alongside channel/profile state).
+    Custom,
+}
+
+impl SpatialPreset {
+    pub const ALL: [Self; 4] = [
+        Self::Classic,
+        Self::MitKemarNormal,
+        Self::MitKemarLarge,
+        Self::Custom,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::MitKemarNormal => "mit_kemar_normal",
+            Self::MitKemarLarge => "mit_kemar_large",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic (Stereo Width)",
+            Self::MitKemarNormal => "MIT KEMAR (Normal Pinna)",
+            Self::MitKemarLarge => "MIT KEMAR (Large Pinna)",
+            Self::Custom => "Custom SOFA…",
+        }
+    }
+
+    pub const fn is_hrtf(self) -> bool {
+        !matches!(self, Self::Classic)
+    }
+
+    /// Attribution/origin notice for built-in presets.
+    pub const fn attribution(self) -> &'static str {
+        match self {
+            Self::Classic => "Built-in stereo width & crossfeed",
+            Self::MitKemarNormal | Self::MitKemarLarge => {
+                "MIT Media Lab KEMAR (Gardner & Martin, 1994)"
+            }
+            Self::Custom => "User-provided AES69 SOFA file",
+        }
+    }
+
+    /// Return the preset corresponding to a dropdown index in [`Self::ALL`].
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Classic),
+            1 => Some(Self::MitKemarNormal),
+            2 => Some(Self::MitKemarLarge),
+            3 => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Classic => 0,
+            Self::MitKemarNormal => 1,
+            Self::MitKemarLarge => 2,
+            Self::Custom => 3,
+        }
+    }
+}
+
+/// Persisted preset selection + optional custom `.sofa` file path for a channel/profile.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SpatialPresetConfig {
+    #[serde(default)]
+    pub preset: SpatialPreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_sofa_path: Option<String>,
+}
+
 /// Output target mode for spatial audio processing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,6 +140,8 @@ pub enum SpatialMode {
 pub struct SpatialAudio {
     pub enabled: bool,
     pub mode: SpatialMode,
+    #[serde(default)]
+    pub preset: SpatialPreset,
     /// Performance (`-1.0`) to Immersion (`+1.0`) balance; `0.0` is neutral.
     pub tuning: f32,
     /// Perceived soundstage distance (`0.0` = near, `1.0` = far).
@@ -65,6 +153,7 @@ impl Default for SpatialAudio {
         Self {
             enabled: false,
             mode: SpatialMode::Headphone,
+            preset: SpatialPreset::Classic,
             tuning: 0.0,
             distance: 0.25,
         }
@@ -174,10 +263,28 @@ mod tests {
         let mut effects = ChannelEffects::default();
         effects.spatial.enabled = true;
         effects.spatial.mode = SpatialMode::Speaker;
+        effects.spatial.preset = SpatialPreset::MitKemarNormal;
         effects.volume_boost.enabled = true;
         effects.volume_boost.set_gain_db(4.0);
         let json = serde_json::to_string(&effects).expect("serialize");
         let decoded: ChannelEffects = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(effects, decoded);
+    }
+
+    #[test]
+    fn legacy_spatial_json_defaults_to_classic_preset() {
+        let json = r#"{"enabled":true,"mode":"headphone","tuning":0.2,"distance":0.5}"#;
+        let decoded: SpatialAudio = serde_json::from_str(json).expect("deserialize legacy");
+        assert_eq!(decoded.preset, SpatialPreset::Classic);
+        assert!(!decoded.preset.is_hrtf());
+    }
+
+    #[test]
+    fn spatial_preset_indices_roundtrip() {
+        for (i, preset) in SpatialPreset::ALL.iter().copied().enumerate() {
+            assert_eq!(preset.index(), i);
+            assert_eq!(SpatialPreset::from_index(i), Some(preset));
+        }
+        assert_eq!(SpatialPreset::from_index(99), None);
     }
 }

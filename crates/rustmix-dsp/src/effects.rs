@@ -1,11 +1,13 @@
-//! Pure-Rust implementations of per-channel audio effects (RMX-9).
+//! Pure-Rust implementations of per-channel audio effects (RMX-9, RMX-50).
 //!
 //! These processors operate solely on interleaved `f32` sample slices and carry
-//! no Windows COM dependency. Note: [`SpatialProcessor`] provides basic stereo
-//! width / crossfeed / distance filtering; it does NOT claim proprietary HRTF
-//! or virtual 7.1 surround processing.
+//! no Windows COM dependency. [`SpatialProcessor`] supports both the built-in
+//! Classic stereo width / crossfeed / distance processor and real-time binaural
+//! HRTF convolution via [`crate::hrtf::HrtfStereoRenderer`] (powered by `sofar`).
 
 use rustmix_core::{SmartVolume, SpatialAudio, SpatialMode, VolumeBoost};
+
+use crate::hrtf::HrtfStereoRenderer;
 
 /// Convert decibels to linear amplitude gain.
 pub fn db_to_linear(db: f32) -> f32 {
@@ -73,11 +75,13 @@ impl SmartVolumeProcessor {
     }
 }
 
-/// Basic stereo width / crossfeed / distance attenuation processor.
-#[derive(Debug, Clone, Default)]
+/// Spatial processor supporting both Classic stereo width/crossfeed and
+/// SOFA/HRTF binaural rendering (when an [`HrtfStereoRenderer`] is installed).
+#[derive(Debug, Default)]
 pub struct SpatialProcessor {
     lp_left: f32,
     lp_right: f32,
+    hrtf: Option<Box<HrtfStereoRenderer>>,
 }
 
 impl SpatialProcessor {
@@ -85,12 +89,29 @@ impl SpatialProcessor {
         Self {
             lp_left: 0.0,
             lp_right: 0.0,
+            hrtf: None,
         }
+    }
+
+    /// Install or clear an active real-time HRTF renderer (returning the previous one
+    /// so the caller can drop it off the audio thread if desired).
+    pub const fn set_hrtf_renderer(
+        &mut self,
+        renderer: Option<Box<HrtfStereoRenderer>>,
+    ) -> Option<Box<HrtfStereoRenderer>> {
+        std::mem::replace(&mut self.hrtf, renderer)
+    }
+
+    pub const fn has_hrtf_renderer(&self) -> bool {
+        self.hrtf.is_some()
     }
 
     pub const fn reset(&mut self) {
         self.lp_left = 0.0;
         self.lp_right = 0.0;
+        if let Some(ref mut r) = self.hrtf {
+            r.reset();
+        }
     }
 
     /// Process interleaved stereo `[L, R, L, R, ...]` samples in place.
@@ -98,6 +119,13 @@ impl SpatialProcessor {
         if !params.enabled {
             return;
         }
+        if params.preset.is_hrtf()
+            && let Some(ref mut hrtf) = self.hrtf
+        {
+            hrtf.process_stereo(samples, params);
+            return;
+        }
+        // Classic preset (or fallback while a custom SOFA dataset failed to load).
         // Tuning: -1.0 (Performance, tighter image) -> +1.0 (Immersion, wider image).
         let base_width = match params.mode {
             SpatialMode::Headphone => 1.0,
