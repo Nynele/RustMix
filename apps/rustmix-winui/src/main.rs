@@ -44,7 +44,7 @@ mod updater;
 #[path = "../../rustmix/src/virtual_bridge.rs"]
 mod virtual_bridge;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fs::{self, OpenOptions};
@@ -74,10 +74,11 @@ use virtual_bridge::{
 use windows_reactor::{
     App, Application, ApplicationContext, ApplicationView, ApplicationViewContext, Border, Button,
     Canvas, Color, Component, ComponentContext, CornerRadius, Ellipse, FontIcon, Grid, GridLength,
-    HorizontalAlignment, Image, InputSystemCursorShape, Key, Line, LocalSender, Orientation,
-    PointerEventInfo, Rectangle, ScreenPoint, ScrollBarVisibility, ScrollViewer, Slider,
-    StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextBox, TextWrapping, TitleBar,
-    VerticalAlignment, View, ViewContext, WindowTheme, WindowTitleBarHeight, WindowVisuals,
+    HorizontalAlignment, Image, InputModifiers, InputSystemCursorShape, Key, KeyEventInfo, Line,
+    LocalSender, Orientation, PointerEventInfo, Rectangle, RoutedCallback, ScreenPoint,
+    ScrollBarVisibility, ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment,
+    TextBlock, TextBox, TextWrapping, TitleBar, VerticalAlignment, View, ViewContext, VirtualKey,
+    WindowTheme, WindowTitleBarHeight, WindowVisuals,
 };
 
 const DEFAULT_ACCENT: [u8; 3] = [245, 148, 66];
@@ -546,6 +547,447 @@ struct DmDragState {
     start_y: f64,
 }
 
+/// Active pointer drag state for the shared `build_accent_slider` control.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SliderDragState {
+    slider_id: u64,
+    pointer_id: u32,
+}
+
+/// Stable identifier for a slider across re-renders while its label readout updates.
+fn slider_drag_id(header: &str, min: f64, max: f64, track_w: f64) -> u64 {
+    let prefix = header.split([':', '·']).next().unwrap_or(header).trim();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in prefix.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for word in [min.to_bits(), max.to_bits(), track_w.to_bits()] {
+        for byte in word.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Maps an element-local pointer X position (DIPs) to a clamped slider value.
+fn slider_x_to_value(x: f64, track_w: f64, min: f64, max: f64) -> f64 {
+    let range = (max - min).max(1e-6);
+    let frac = (x / track_w.max(1.0)).clamp(0.0, 1.0);
+    min + frac * range
+}
+
+/// Computes the next slider value for keyboard navigation, returning `None` for unhandled keys.
+fn slider_key_step(
+    key: VirtualKey,
+    modifiers: InputModifiers,
+    value: f64,
+    min: f64,
+    max: f64,
+) -> Option<f64> {
+    let range = (max - min).max(1e-6);
+    let step = if modifiers.contains(InputModifiers::SHIFT) {
+        range * 0.01
+    } else {
+        range * 0.05
+    };
+    let big_step = range * 0.1;
+    let next = match key {
+        VirtualKey::LEFT | VirtualKey::DOWN => value - step,
+        VirtualKey::RIGHT | VirtualKey::UP => value + step,
+        VirtualKey::PAGE_DOWN => value - big_step,
+        VirtualKey::PAGE_UP => value + big_step,
+        VirtualKey::HOME => min,
+        VirtualKey::END => max,
+        _ => return None,
+    };
+    Some(next.clamp(min, max))
+}
+
+fn slider_clear_drag(slot: &mut Option<SliderDragState>, generation: &Cell<u64>) {
+    if slot.take().is_some() {
+        generation.set(generation.get().wrapping_add(1));
+    }
+}
+
+fn slider_pointer_pressed(
+    slot: &mut Option<SliderDragState>,
+    generation: &Cell<u64>,
+    slider_id: u64,
+    pointer_id: u32,
+    enabled: bool,
+    is_right_button_pressed: bool,
+    is_middle_button_pressed: bool,
+) -> bool {
+    if !enabled || is_right_button_pressed || is_middle_button_pressed {
+        if !enabled && slot.is_some_and(|d| d.slider_id == slider_id) {
+            slider_clear_drag(slot, generation);
+        }
+        return false;
+    }
+    *slot = Some(SliderDragState {
+        slider_id,
+        pointer_id,
+    });
+    generation.set(generation.get().wrapping_add(1));
+    true
+}
+
+fn slider_pointer_moved(
+    slot: &mut Option<SliderDragState>,
+    generation: &Cell<u64>,
+    slider_id: u64,
+    pointer_id: u32,
+    enabled: bool,
+    is_left_button_pressed: bool,
+) -> bool {
+    if *slot
+        != Some(SliderDragState {
+            slider_id,
+            pointer_id,
+        })
+    {
+        return false;
+    }
+    if !enabled || !is_left_button_pressed {
+        slider_clear_drag(slot, generation);
+        return false;
+    }
+    true
+}
+
+fn slider_pointer_released(
+    slot: &mut Option<SliderDragState>,
+    generation: &Cell<u64>,
+    slider_id: u64,
+    pointer_id: u32,
+    enabled: bool,
+) -> bool {
+    if *slot
+        == Some(SliderDragState {
+            slider_id,
+            pointer_id,
+        })
+    {
+        slider_clear_drag(slot, generation);
+        return enabled;
+    }
+    false
+}
+
+/// Clears `slot` on queued `PointerCaptureLost` / `PointerCanceled` only if it
+/// still belongs to the same slider and gesture generation that queued the event.
+fn slider_pointer_interrupted(
+    slot: &mut Option<SliderDragState>,
+    generation: &Cell<u64>,
+    slider_id: u64,
+    expected_gen: u64,
+) -> bool {
+    if slot.is_some_and(|d| d.slider_id == slider_id) && generation.get() == expected_gen {
+        slider_clear_drag(slot, generation);
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod slider_tests {
+    use super::*;
+
+    #[test]
+    fn slider_x_to_value_clamps_outside_track_bounds() {
+        assert!((slider_x_to_value(-50.0, 340.0, 0.0, 100.0) - 0.0).abs() < 1e-9);
+        assert!((slider_x_to_value(0.0, 340.0, 0.0, 100.0) - 0.0).abs() < 1e-9);
+        assert!((slider_x_to_value(170.0, 340.0, 0.0, 100.0) - 50.0).abs() < 1e-9);
+        assert!((slider_x_to_value(340.0, 340.0, 0.0, 100.0) - 100.0).abs() < 1e-9);
+        assert!((slider_x_to_value(600.0, 340.0, 0.0, 100.0) - 100.0).abs() < 1e-9);
+        // Negative range (Noise gate threshold -80..-20 dB)
+        assert!((slider_x_to_value(0.0, 490.0, -80.0, -20.0) - (-80.0)).abs() < 1e-9);
+        assert!((slider_x_to_value(245.0, 490.0, -80.0, -20.0) - (-50.0)).abs() < 1e-9);
+        assert!((slider_x_to_value(999.0, 490.0, -80.0, -20.0) - (-20.0)).abs() < 1e-9);
+        // Zero-width track stays safe
+        assert!((slider_x_to_value(10.0, 0.0, 0.0, 12.0) - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn slider_drag_id_is_stable_across_value_updates_and_distinct_by_range() {
+        let a1 = slider_drag_id("Distance:  20", 0.0, 100.0, 340.0);
+        let a2 = slider_drag_id("Distance:  85", 0.0, 100.0, 340.0);
+        assert_eq!(a1, a2);
+
+        let eq_gain = slider_drag_id("Gain  ·  +1.5 dB", -12.0, 12.0, 220.0);
+        let eq_gain_moved = slider_drag_id("Gain  ·  -3.0 dB", -12.0, 12.0, 220.0);
+        let boost_gain = slider_drag_id("Gain:  3.0 dB", 0.0, 12.0, 420.0);
+        assert_eq!(eq_gain, eq_gain_moved);
+        assert_ne!(eq_gain, boost_gain);
+    }
+
+    #[test]
+    fn slider_key_step_handles_arrows_shift_pages_home_end_and_clamping() {
+        let none = InputModifiers::NONE;
+        let shift = InputModifiers::SHIFT;
+        assert_eq!(
+            slider_key_step(VirtualKey::RIGHT, none, 50.0, 0.0, 100.0),
+            Some(55.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::UP, none, 50.0, 0.0, 100.0),
+            Some(55.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::LEFT, none, 50.0, 0.0, 100.0),
+            Some(45.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::DOWN, shift, 50.0, 0.0, 100.0),
+            Some(49.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::PAGE_UP, none, 95.0, 0.0, 100.0),
+            Some(100.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::PAGE_DOWN, none, 5.0, 0.0, 100.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::HOME, none, 50.0, -80.0, -20.0),
+            Some(-80.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::END, none, 50.0, -80.0, -20.0),
+            Some(-20.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::TAB, none, 50.0, 0.0, 100.0),
+            None
+        );
+    }
+
+    #[test]
+    fn slider_pointer_transitions_skip_idle_hover_and_commit_release() {
+        let id = slider_drag_id("Distance: 20", 0.0, 100.0, 340.0);
+        let other_id = slider_drag_id("Gain: 3.0 dB", 0.0, 12.0, 420.0);
+        let mut slot = None;
+        let generation = Cell::new(0);
+
+        // Idle hover over the track does not trigger an update.
+        assert!(!slider_pointer_moved(
+            &mut slot,
+            &generation,
+            id,
+            1,
+            true,
+            false
+        ));
+        assert!(!slider_pointer_moved(
+            &mut slot,
+            &generation,
+            id,
+            1,
+            true,
+            true
+        ));
+        assert_eq!(slot, None);
+
+        // Right/middle presses do not start a drag.
+        assert!(!slider_pointer_pressed(
+            &mut slot,
+            &generation,
+            id,
+            1,
+            true,
+            true,
+            false
+        ));
+        assert!(!slider_pointer_pressed(
+            &mut slot,
+            &generation,
+            id,
+            1,
+            true,
+            false,
+            true
+        ));
+        assert_eq!(slot, None);
+
+        // Valid press starts drag; matching move updates; other slider/pointer ignored.
+        assert!(slider_pointer_pressed(
+            &mut slot,
+            &generation,
+            id,
+            7,
+            true,
+            false,
+            false
+        ));
+        assert_eq!(
+            slot,
+            Some(SliderDragState {
+                slider_id: id,
+                pointer_id: 7,
+            })
+        );
+        assert!(!slider_pointer_moved(
+            &mut slot,
+            &generation,
+            other_id,
+            7,
+            true,
+            true
+        ));
+        assert!(!slider_pointer_moved(
+            &mut slot,
+            &generation,
+            id,
+            8,
+            true,
+            true
+        ));
+        assert!(slider_pointer_moved(
+            &mut slot,
+            &generation,
+            id,
+            7,
+            true,
+            true
+        ));
+
+        // Release clears state and commits the final value; duplicate release is ignored.
+        assert!(slider_pointer_released(&mut slot, &generation, id, 7, true));
+        assert_eq!(slot, None);
+        assert!(!slider_pointer_released(
+            &mut slot,
+            &generation,
+            id,
+            7,
+            true
+        ));
+
+        // Move after button was released clears stale state without emitting an update.
+        assert!(slider_pointer_pressed(
+            &mut slot,
+            &generation,
+            id,
+            7,
+            true,
+            false,
+            false
+        ));
+        assert!(!slider_pointer_moved(
+            &mut slot,
+            &generation,
+            id,
+            7,
+            true,
+            false
+        ));
+        assert_eq!(slot, None);
+
+        // Disabled slider clears any stale active drag for that slider.
+        assert!(slider_pointer_pressed(
+            &mut slot,
+            &generation,
+            id,
+            7,
+            true,
+            false,
+            false
+        ));
+        assert!(!slider_pointer_pressed(
+            &mut slot,
+            &generation,
+            id,
+            7,
+            false,
+            false,
+            false
+        ));
+        assert_eq!(slot, None);
+    }
+
+    #[test]
+    fn slider_stale_capture_lost_or_canceled_does_not_clear_new_repress() {
+        let id = slider_drag_id("Distance: 20", 0.0, 100.0, 340.0);
+        let mut slot = None;
+        let generation = Cell::new(0);
+
+        // Gesture #1 starts with mouse pointer_id=1.
+        assert!(slider_pointer_pressed(
+            &mut slot,
+            &generation,
+            id,
+            1,
+            true,
+            false,
+            false
+        ));
+        let gesture1_gen = generation.get();
+
+        // Gesture #1 releases (WinUI queues capture-lost/canceled carrying gesture1_gen).
+        assert!(slider_pointer_released(&mut slot, &generation, id, 1, true));
+        assert_eq!(slot, None);
+
+        // User immediately re-presses the same slider with the same pointer_id=1 (gesture #2).
+        assert!(slider_pointer_pressed(
+            &mut slot,
+            &generation,
+            id,
+            1,
+            true,
+            false,
+            false
+        ));
+        let gesture2_gen = generation.get();
+        assert_ne!(gesture1_gen, gesture2_gen);
+
+        // Stale queued capture-lost and canceled from gesture #1 must NOT clear gesture #2.
+        assert!(!slider_pointer_interrupted(
+            &mut slot,
+            &generation,
+            id,
+            gesture1_gen
+        ));
+        assert!(!slider_pointer_interrupted(
+            &mut slot,
+            &generation,
+            id,
+            gesture1_gen
+        ));
+        assert_eq!(
+            slot,
+            Some(SliderDragState {
+                slider_id: id,
+                pointer_id: 1,
+            })
+        );
+        assert!(slider_pointer_moved(
+            &mut slot,
+            &generation,
+            id,
+            1,
+            true,
+            true
+        ));
+
+        // Legitimate capture-lost/canceled for gesture #2 DOES clear it, and duplicates no-op.
+        assert!(slider_pointer_interrupted(
+            &mut slot,
+            &generation,
+            id,
+            gesture2_gen
+        ));
+        assert_eq!(slot, None);
+        assert!(!slider_pointer_interrupted(
+            &mut slot,
+            &generation,
+            id,
+            gesture2_gen
+        ));
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Msg {
     Noop,
@@ -789,6 +1231,8 @@ struct RustMixWinUi {
     open_dropdown: Option<(DropdownId, f64, f64, f64, f64)>,
     hovered_dropdown_item: Option<usize>,
     last_hovered_dropdown_item: Option<usize>,
+    slider_drag: Rc<RefCell<Option<SliderDragState>>>,
+    slider_drag_gen: Rc<Cell<u64>>,
     config: WinUiConfig,
     updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
 }
@@ -3594,16 +4038,27 @@ impl RustMixWinUi {
         let left_w = (t * track_w).clamp(0.0, track_w);
         let right_w = (track_w - left_w).max(0.0);
         let thumb_x = (left_w - 8.0).clamp(0.0, (track_w - 16.0).max(0.0));
+        let header_text = header.into();
+        let slider_id = slider_drag_id(&header_text, min, max, track_w);
 
-        let pick = move |x: f64| -> Msg {
-            if !enabled {
-                return Msg::Noop;
-            }
-            let frac = (x / track_w.max(1.0)).clamp(0.0, 1.0);
-            on_change(min + frac * range)
-        };
+        let active_gen = self
+            .slider_drag
+            .borrow()
+            .filter(|d| d.slider_id == slider_id)
+            .map(|_| self.slider_drag_gen.get());
+        let drag_down = Rc::clone(&self.slider_drag);
+        let drag_move = Rc::clone(&self.slider_drag);
+        let drag_up = Rc::clone(&self.slider_drag);
+        let gen_down = Rc::clone(&self.slider_drag_gen);
+        let gen_move = Rc::clone(&self.slider_drag_gen);
+        let gen_up = Rc::clone(&self.slider_drag_gen);
+        let value_cb = ctx.callback(move |v: f64| on_change(v));
+        let press_cb = value_cb.clone();
+        let move_cb = value_cb.clone();
+        let release_cb = value_cb.clone();
+        let key_cb = value_cb;
 
-        let bar = Border::new()
+        let mut bar = Border::new()
             .width(track_w)
             .height(22.0)
             .background(Color {
@@ -3613,47 +4068,129 @@ impl RustMixWinUi {
                 b: 0,
             })
             .pointer_cursor(InputSystemCursorShape::Arrow)
-            .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| pick(ev.x)))
-            .content(
-                Canvas::new()
-                    .width(track_w)
-                    .height(22.0)
-                    .is_hit_test_visible(false)
-                    .children((
-                        Rectangle::new()
-                            .width(left_w)
-                            .height(4.0)
-                            .radius_x(2.0)
-                            .radius_y(2.0)
-                            .fill(fill_col)
-                            .canvas_left(0.0)
-                            .canvas_top(9.0),
-                        Rectangle::new()
-                            .width(right_w)
-                            .height(4.0)
-                            .radius_x(2.0)
-                            .radius_y(2.0)
-                            .fill(track_col)
-                            .canvas_left(left_w)
-                            .canvas_top(9.0),
-                        Border::new()
-                            .width(16.0)
-                            .height(16.0)
-                            .corner_radius(8.0)
-                            .background(thumb_bg)
-                            .border_brush(thumb_border)
-                            .border_thickness(2.0)
-                            .canvas_left(thumb_x)
-                            .canvas_top(3.0),
-                    )),
-            );
+            .capture_pointer_on_press(enabled)
+            .is_tab_stop(enabled)
+            .allow_focus_on_interaction(enabled)
+            .focus_on_pointer_release(enabled)
+            // Use routed callbacks so idle pointer hover never queues `Msg::Noop`
+            // (which triggers a full view rebuild) and so release runs synchronously
+            // before any queued `PointerCaptureLost` raised by `ReleasePointerCapture`.
+            .on_pointer_pressed(RoutedCallback::new(move |ev: PointerEventInfo| {
+                let accepted = {
+                    let mut slot = drag_down.borrow_mut();
+                    slider_pointer_pressed(
+                        &mut slot,
+                        &gen_down,
+                        slider_id,
+                        ev.pointer_id,
+                        enabled,
+                        ev.is_right_button_pressed,
+                        ev.is_middle_button_pressed,
+                    )
+                };
+                if accepted {
+                    press_cb.call(slider_x_to_value(ev.x, track_w, min, max));
+                }
+                accepted
+            }))
+            .on_pointer_moved(RoutedCallback::new(move |ev: PointerEventInfo| {
+                let accepted = {
+                    let mut slot = drag_move.borrow_mut();
+                    slider_pointer_moved(
+                        &mut slot,
+                        &gen_move,
+                        slider_id,
+                        ev.pointer_id,
+                        enabled,
+                        ev.is_left_button_pressed,
+                    )
+                };
+                if accepted {
+                    move_cb.call(slider_x_to_value(ev.x, track_w, min, max));
+                }
+                accepted
+            }))
+            .on_pointer_released(RoutedCallback::new(move |ev: PointerEventInfo| {
+                let accepted = {
+                    let mut slot = drag_up.borrow_mut();
+                    slider_pointer_released(&mut slot, &gen_up, slider_id, ev.pointer_id, enabled)
+                };
+                if accepted {
+                    release_cb.call(slider_x_to_value(ev.x, track_w, min, max));
+                }
+                accepted
+            }))
+            .on_preview_key_down(RoutedCallback::new(move |ev: KeyEventInfo| {
+                if !enabled {
+                    return false;
+                }
+                if let Some(next) = slider_key_step(ev.key, ev.modifiers, value, min, max) {
+                    key_cb.call(next);
+                    true
+                } else {
+                    false
+                }
+            }));
+        // `windows-reactor` only exposes queued `Callback<()>` for capture-lost and cancel
+        // events. Attach them only while this slider has an active gesture and bind them to
+        // its generation so a stale queued event cannot clear a newer press on the same slider.
+        if let Some(expected_gen) = active_gen {
+            let drag_lost = Rc::clone(&self.slider_drag);
+            let drag_cancel = Rc::clone(&self.slider_drag);
+            let gen_lost = Rc::clone(&self.slider_drag_gen);
+            let gen_cancel = Rc::clone(&self.slider_drag_gen);
+            bar = bar
+                .on_pointer_capture_lost(ctx.callback(move |()| {
+                    let mut slot = drag_lost.borrow_mut();
+                    slider_pointer_interrupted(&mut slot, &gen_lost, slider_id, expected_gen);
+                    Msg::Noop
+                }))
+                .on_pointer_canceled(ctx.callback(move |()| {
+                    let mut slot = drag_cancel.borrow_mut();
+                    slider_pointer_interrupted(&mut slot, &gen_cancel, slider_id, expected_gen);
+                    Msg::Noop
+                }));
+        }
+        let bar = bar.content(
+            Canvas::new()
+                .width(track_w)
+                .height(22.0)
+                .is_hit_test_visible(false)
+                .children((
+                    Rectangle::new()
+                        .width(left_w)
+                        .height(4.0)
+                        .radius_x(2.0)
+                        .radius_y(2.0)
+                        .fill(fill_col)
+                        .canvas_left(0.0)
+                        .canvas_top(9.0),
+                    Rectangle::new()
+                        .width(right_w)
+                        .height(4.0)
+                        .radius_x(2.0)
+                        .radius_y(2.0)
+                        .fill(track_col)
+                        .canvas_left(left_w)
+                        .canvas_top(9.0),
+                    Border::new()
+                        .width(16.0)
+                        .height(16.0)
+                        .corner_radius(8.0)
+                        .background(thumb_bg)
+                        .border_brush(thumb_border)
+                        .border_thickness(2.0)
+                        .canvas_left(thumb_x)
+                        .canvas_top(3.0),
+                )),
+        );
 
         StackPanel::new()
             .spacing(4.0)
             .opacity(if enabled { 1.0 } else { 0.55 })
             .children((
                 TextBlock::new()
-                    .text(header.into())
+                    .text(header_text)
                     .font_size(12.0)
                     .foreground(self.muted_text()),
                 bar,
@@ -6483,6 +7020,8 @@ impl Component for RustMixWinUi {
             open_dropdown: None,
             hovered_dropdown_item: None,
             last_hovered_dropdown_item: None,
+            slider_drag: Rc::new(RefCell::new(None)),
+            slider_drag_gen: Rc::new(Cell::new(0)),
             config,
             updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
         };
@@ -6897,6 +7436,7 @@ impl Component for RustMixWinUi {
             Msg::OpenChannel(id) => {
                 if id != ChannelId::Master {
                     self.page = Page::Channel(id);
+                    slider_clear_drag(&mut self.slider_drag.borrow_mut(), &self.slider_drag_gen);
                 }
             }
             Msg::StartDrag {
@@ -7012,6 +7552,10 @@ impl Component for RustMixWinUi {
                     };
                     if self.page != prev_page {
                         self.page_opacity = 1.0;
+                        slider_clear_drag(
+                            &mut self.slider_drag.borrow_mut(),
+                            &self.slider_drag_gen,
+                        );
                     }
                 }
             }
