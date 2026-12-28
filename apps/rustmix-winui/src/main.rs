@@ -8557,10 +8557,11 @@ impl RustMixWinUi {
     fn build_copy_logs_caption_control(&self, ctx: &ViewContext<Self>, height: f64) -> View {
         let is_dark = self.config.effective_theme() != ThemeMode::Light;
         let expanded = self.hovered_copy_logs || self.dev_copy_feedback.is_some();
-        let (glyph, label, fg) = match self.dev_copy_feedback {
+        let (glyph, label, label_w, fg) = match self.dev_copy_feedback {
             Some((true, _)) => (
                 "\u{E73E}",
                 "Logs copied",
+                68.0,
                 Color {
                     a: 255,
                     r: if is_dark { 118 } else { 28 },
@@ -8571,6 +8572,7 @@ impl RustMixWinUi {
             Some((false, _)) => (
                 "\u{E783}",
                 "Copy failed",
+                64.0,
                 Color {
                     a: 255,
                     r: if is_dark { 255 } else { 176 },
@@ -8581,6 +8583,7 @@ impl RustMixWinUi {
             None => (
                 "\u{E8C8}",
                 "Copy logs",
+                56.0,
                 if is_dark {
                     Color {
                         a: if self.hovered_copy_logs { 255 } else { 220 },
@@ -8600,18 +8603,30 @@ impl RustMixWinUi {
         };
 
         // Single rigid group: icon + label translate together with zero overlap or clipping.
-        const LABEL_SLOT_W: f64 = 74.0;
+        // Right margin anchors the trailing text right beside Minimize (fromRight = 156px,
+        // 12px gap before the 144px native caption area), while the closed shift keeps the
+        // 12px icon centered inside the 4th 48px caption slot (fromRight = 168px).
         const GROUP_GAP: f64 = 6.0;
-        const CLOSED_SHIFT_X: f64 = LABEL_SLOT_W + GROUP_GAP; // keeps icon centered at fromRight = 168px
-        let hit_w = if expanded { 122.0 } else { 48.0 };
+        const OPEN_RIGHT_MARGIN: f64 = 156.0;
+        let closed_shift_x: f64 = (label_w + GROUP_GAP) + (OPEN_RIGHT_MARGIN - 162.0);
+        let hit_w = if expanded {
+            label_w + GROUP_GAP + 30.0
+        } else {
+            48.0
+        };
 
         let visual_group = Border::new()
             .height(height)
-            .margin(windows_reactor::Thickness::new(0.0, 0.0, 162.0, 0.0))
+            .margin(windows_reactor::Thickness::new(
+                0.0,
+                0.0,
+                OPEN_RIGHT_MARGIN,
+                0.0,
+            ))
             .horizontal_alignment(HorizontalAlignment::Right)
             .vertical_alignment(VerticalAlignment::Center)
             .is_hit_test_visible(false)
-            .translation(if expanded { 0.0 } else { CLOSED_SHIFT_X }, 0.0)
+            .translation(if expanded { 0.0 } else { closed_shift_x }, 0.0)
             .translation_transition(Duration::from_millis(210))
             .content(
                 StackPanel::new()
@@ -8625,7 +8640,7 @@ impl RustMixWinUi {
                             .foreground(fg)
                             .vertical_alignment(VerticalAlignment::Center),
                         Border::new()
-                            .width(LABEL_SLOT_W)
+                            .width(label_w)
                             .vertical_alignment(VerticalAlignment::Center)
                             .opacity(if expanded { 1.0 } else { 0.0 })
                             .opacity_transition(Duration::from_millis(if expanded {
@@ -8638,7 +8653,7 @@ impl RustMixWinUi {
                                     .text(label)
                                     .font_size(11.5)
                                     .foreground(fg)
-                                    .horizontal_alignment(HorizontalAlignment::Left)
+                                    .horizontal_alignment(HorizontalAlignment::Right)
                                     .vertical_alignment(VerticalAlignment::Center),
                             ),
                     )),
