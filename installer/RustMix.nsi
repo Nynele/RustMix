@@ -180,7 +180,7 @@ Section "${APP_NAME} (required)" SecCore
   File "${ROOT_DIR}\LICENSE"
   File "${ROOT_DIR}\THIRD_PARTY_NOTICES.md"
   File "/oname=icon.ico" "${ROOT_DIR}\assets\icon.ico"
-  File "${ROOT_DIR}\installer\detach-rustmix.ps1"
+  File "${ROOT_DIR}\installer\detach-rustmix-devices.ps1"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -290,7 +290,7 @@ Section "Uninstall"
 
 detach_devices:
   DetailPrint "Detaching ${APP_NAME} virtual USB/IP devices (1209:524*)..."
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\detach-rustmix.ps1"'
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\detach-rustmix-devices.ps1"'
   Goto after_detach
 
 skip_detach:
