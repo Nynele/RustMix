@@ -66,6 +66,11 @@ Every PR must meet the following before merging:
 - **Unsafe code:** Keep Win32/COM/`unsafe` isolated inside the audio adapter crate behind safe traits.
 - **No bloat:** Native Rust only; do not introduce WebView/Tauri or always-on telemetry without written justification and maintainer approval.
 
+## UI Design Rules
+
+- **No left vertical accent/indicator bars:** Never place left vertical accent or indicator bars inside alerts, banners, menus, hover states, or cards anywhere in the app (including red/accent bars on Mixer infobars or context-menu hover pills). Use clean full-width borders, subtle background tints, and rounded pill highlights instead.
+- **User accent everywhere:** All interactive accents (toggles, sliders, active pills, dropdown hover/selection) must use the user's configured accent color — never hardcoded native blue.
+
 ## Running Tests
 
 From the repository root on Windows (`x86_64-pc-windows-msvc`):
