@@ -472,6 +472,7 @@ enum Msg {
     HoverDragColumn(ChannelId),
     EndDrag(Option<ChannelId>),
     RefreshAudio,
+    CycleDevBannerOverride,
     AutoSetDefaults,
     ChannelVolume {
         id: ChannelId,
@@ -670,6 +671,8 @@ struct RustMixWinUi {
     last_defaults_check: Option<Instant>,
     banner_anim: f64,
     banner_last_is_startup: bool,
+    #[cfg(debug_assertions)]
+    dev_banner_override: Option<bool>,
     banner_note: Option<String>,
     pending_auto_defaults_until: Option<Instant>,
     pending_defaults_rx:
@@ -1495,13 +1498,25 @@ impl RustMixWinUi {
             .map(|st| (st.stage.clone(), st.started_at.elapsed().as_millis()))
     }
 
+    fn dev_banner_override_state(&self) -> Option<bool> {
+        #[cfg(debug_assertions)]
+        {
+            self.dev_banner_override
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
+    }
+
     fn infobar_target_visible(&self) -> bool {
-        self.startup_banner_info().is_some()
-            || should_show_defaults_banner(
-                self.defaults_checked,
-                self.audio.is_some(),
-                &self.defaults,
-            )
+        should_show_banner_with_override(
+            self.dev_banner_override_state(),
+            self.startup_banner_info().is_some(),
+            self.defaults_checked,
+            self.audio.is_some(),
+            &self.defaults,
+        )
     }
 
     fn current_mixer_fader_height(&self) -> f64 {
@@ -1516,13 +1531,15 @@ impl RustMixWinUi {
         let slot_h = (MIXER_INFOBAR_HEIGHT * anim).max(0.0);
         let bottom_gap = MIXER_INFOBAR_GAP * anim;
         let startup_info = self.startup_banner_info();
-        let show_startup = startup_info.as_ref().is_some()
-            || (self.banner_last_is_startup
-                && !should_show_defaults_banner(
-                    self.defaults_checked,
-                    self.audio.is_some(),
-                    &self.defaults,
-                ));
+        let forced_on = self.dev_banner_override_state() == Some(true);
+        let show_startup = !forced_on
+            && (startup_info.as_ref().is_some()
+                || (self.banner_last_is_startup
+                    && !should_show_defaults_banner(
+                        self.defaults_checked,
+                        self.audio.is_some(),
+                        &self.defaults,
+                    )));
         let card: Border = if show_startup {
             let (stage, elapsed_ms) =
                 startup_info.unwrap_or_else(|| ("Virtual devices ready".to_owned(), 0));
@@ -2450,6 +2467,95 @@ impl RustMixWinUi {
                                         .horizontal_alignment(HorizontalAlignment::Center)
                                         .vertical_alignment(VerticalAlignment::Center),
                                 );
+                            let dev_toggle_btn: View = if is_dev_alert_toggle_enabled() {
+                                let ovr = self.dev_banner_override_state();
+                                let (label, bg, border_col, fg) = match ovr {
+                                    Some(true) => (
+                                        "Dev: Alert (On)",
+                                        Color {
+                                            a: if self.config.dark_mode { 46 } else { 30 },
+                                            r: 236,
+                                            g: 83,
+                                            b: 86,
+                                        },
+                                        Color {
+                                            a: 180,
+                                            r: 236,
+                                            g: 83,
+                                            b: 86,
+                                        },
+                                        Color {
+                                            a: 255,
+                                            r: if self.config.dark_mode { 255 } else { 180 },
+                                            g: if self.config.dark_mode { 152 } else { 44 },
+                                            b: if self.config.dark_mode { 154 } else { 46 },
+                                        },
+                                    ),
+                                    Some(false) => (
+                                        "Dev: Alert (Off)",
+                                        Color {
+                                            a: if self.config.dark_mode { 42 } else { 26 },
+                                            r: 56,
+                                            g: 178,
+                                            b: 104,
+                                        },
+                                        Color {
+                                            a: 165,
+                                            r: 56,
+                                            g: 178,
+                                            b: 104,
+                                        },
+                                        Color {
+                                            a: 255,
+                                            r: if self.config.dark_mode { 126 } else { 28 },
+                                            g: if self.config.dark_mode { 222 } else { 126 },
+                                            b: if self.config.dark_mode { 156 } else { 66 },
+                                        },
+                                    ),
+                                    None => (
+                                        "Dev: Alert (Auto)",
+                                        if self.config.effective_theme() != ThemeMode::Light {
+                                            Color {
+                                                a: 24,
+                                                r: 255,
+                                                g: 255,
+                                                b: 255,
+                                            }
+                                        } else {
+                                            Color {
+                                                a: 18,
+                                                r: 0,
+                                                g: 0,
+                                                b: 0,
+                                            }
+                                        },
+                                        self.card_border(),
+                                        self.muted_text(),
+                                    ),
+                                };
+                                Border::new()
+                                    .height(32.0)
+                                    .corner_radius(6.0)
+                                    .background(bg)
+                                    .border_brush(border_col)
+                                    .border_thickness(1.0)
+                                    .padding(windows_reactor::Thickness::new(10.0, 0.0, 10.0, 0.0))
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .pointer_cursor(InputSystemCursorShape::Arrow)
+                                    .on_pointer_pressed(ctx.callback(|_: PointerEventInfo| {
+                                        Msg::CycleDevBannerOverride
+                                    }))
+                                    .content(
+                                        TextBlock::new()
+                                            .text(label)
+                                            .font_size(12.0)
+                                            .foreground(fg)
+                                            .vertical_alignment(VerticalAlignment::Center),
+                                    )
+                                    .into()
+                            } else {
+                                Rectangle::new().width(0.0).height(0.0).into()
+                            };
                             Grid::new()
                                 .columns([
                                     GridLength::Auto,
@@ -2479,7 +2585,7 @@ impl RustMixWinUi {
                                         .horizontal_alignment(HorizontalAlignment::Right)
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .grid_column(1)
-                                        .children((debug_text,)),
+                                        .children((debug_text, dev_toggle_btn)),
                                     refresh_btn.grid_column(2),
                                 ))
                         },
@@ -6463,6 +6569,8 @@ impl Component for RustMixWinUi {
             last_defaults_check: None,
             banner_anim: 0.0,
             banner_last_is_startup: false,
+            #[cfg(debug_assertions)]
+            dev_banner_override: None,
             banner_note: None,
             pending_auto_defaults_until: None,
             pending_defaults_rx: None,
@@ -6847,8 +6955,11 @@ impl Component for RustMixWinUi {
                 self.last_meter_tick = now;
 
                 let mut any_meter_active = false;
-                let startup_vis = self.startup_banner_info().is_some();
-                if startup_vis {
+                let forced_on = self.dev_banner_override_state() == Some(true);
+                let startup_vis = !forced_on && self.startup_banner_info().is_some();
+                if forced_on {
+                    self.banner_last_is_startup = false;
+                } else if startup_vis {
                     self.banner_last_is_startup = true;
                 } else if should_show_defaults_banner(
                     self.defaults_checked,
@@ -7115,6 +7226,22 @@ impl Component for RustMixWinUi {
                 }
             }
             Msg::RefreshAudio => self.refresh_audio(),
+            Msg::CycleDevBannerOverride => {
+                #[cfg(debug_assertions)]
+                {
+                    let next = cycle_dev_banner_override(self.dev_banner_override);
+                    self.dev_banner_override = next;
+                    if next == Some(true) {
+                        self.banner_last_is_startup = false;
+                    }
+                    log_line(&format!("[dev] defaults alert override -> {next:?}"));
+                    context.spawn_background(|token| {
+                        std::thread::sleep(Duration::from_millis(16));
+                        let _ = token;
+                        Msg::Tick
+                    });
+                }
+            }
             Msg::AutoSetDefaults => {
                 const AUTO_DEFAULTS_TIMEOUT_SECS: u64 = 30;
                 if let Some(audio) = self.audio.as_ref() {
@@ -8989,6 +9116,35 @@ const MIXER_CARD_CHROME_HEIGHT: f64 = 278.0;
 const MIXER_FADER_PAD_Y: f64 = 14.0;
 const MIXER_FADER_MIN_HEIGHT: f64 = 140.0;
 const MIXER_FADER_MAX_HEIGHT: f64 = 760.0;
+
+const fn is_dev_alert_toggle_enabled() -> bool {
+    cfg!(debug_assertions)
+}
+
+#[cfg(any(debug_assertions, test))]
+const fn cycle_dev_banner_override(current: Option<bool>) -> Option<bool> {
+    match current {
+        None => Some(true),
+        Some(true) => Some(false),
+        Some(false) => None,
+    }
+}
+
+fn should_show_banner_with_override(
+    override_state: Option<bool>,
+    startup_in_progress: bool,
+    defaults_checked: bool,
+    audio_available: bool,
+    status: &DefaultEndpointStatus,
+) -> bool {
+    match override_state {
+        Some(forced) => forced,
+        None => {
+            startup_in_progress
+                || should_show_defaults_banner(defaults_checked, audio_available, status)
+        }
+    }
+}
 
 fn step_banner_anim(cur: f64, target_visible: bool, dt_s: f64) -> (f64, bool) {
     let target = if target_visible { 1.0 } else { 0.0 };
@@ -11604,5 +11760,42 @@ mod tests {
         }
         assert!(anim.abs() < f64::EPSILON);
         assert!(steps > 1 && steps < 30);
+    }
+
+    #[test]
+    fn dev_banner_override_cycles_and_overrides_real_defaults() {
+        assert_eq!(cycle_dev_banner_override(None), Some(true));
+        assert_eq!(cycle_dev_banner_override(Some(true)), Some(false));
+        assert_eq!(cycle_dev_banner_override(Some(false)), None);
+
+        let configured = DefaultEndpointStatus {
+            playback_is_rustmix_game: true,
+            capture_is_rustmix_mic: true,
+            ..DefaultEndpointStatus::default()
+        };
+        // Auto follows real Windows defaults.
+        assert!(!should_show_banner_with_override(
+            None,
+            false,
+            true,
+            true,
+            &configured
+        ));
+        // Forced On shows defaults alert even when real defaults are OK.
+        assert!(should_show_banner_with_override(
+            Some(true),
+            false,
+            true,
+            true,
+            &configured
+        ));
+        // Forced Off hides defaults alert even when defaults are unset or startup is active.
+        assert!(!should_show_banner_with_override(
+            Some(false),
+            true,
+            true,
+            true,
+            &DefaultEndpointStatus::default()
+        ));
     }
 }
