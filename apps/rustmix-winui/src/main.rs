@@ -4439,15 +4439,7 @@ impl RustMixWinUi {
                 .translation(0.0, hover_y)
                 .translation_transition(Duration::from_millis(180))
                 .opacity(if hover_valid { 1.0 } else { 0.0 })
-                .opacity_transition(Duration::from_millis(130))
-                .content(
-                    Rectangle::new()
-                        .width(3.0)
-                        .height(18.0)
-                        .fill(accent)
-                        .horizontal_alignment(HorizontalAlignment::Left)
-                        .vertical_alignment(VerticalAlignment::Center),
-                ),));
+                .opacity_transition(Duration::from_millis(130)),));
 
         let menu_card = Border::new()
             .width(menu_w)
