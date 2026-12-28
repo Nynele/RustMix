@@ -6,6 +6,12 @@
 //! per-channel priority lists, and automatic fallback switching.
 
 use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DM_REVISION: AtomicU64 = AtomicU64::new(0);
 
 use rustmix_core::ChannelId;
 use serde::{Deserialize, Serialize};
@@ -202,6 +208,10 @@ pub struct DeviceManagerState {
     /// Ordered priority list (highest priority first) per channel.
     #[serde(default)]
     pub channel_priority: HashMap<ChannelId, Vec<String>>,
+    /// Monotonic save revision used to prevent a stale dedicated file from overriding a newer
+    /// embedded copy after a failed dedicated write.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 const fn default_true() -> bool {
@@ -218,6 +228,7 @@ impl Default for DeviceManagerState {
             playback_history: Vec::new(),
             capture_history: Vec::new(),
             channel_priority: HashMap::new(),
+            revision: 0,
         }
     }
 }
@@ -229,6 +240,135 @@ pub fn is_virtual_rustmix_device(name: &str) -> bool {
 }
 
 impl DeviceManagerState {
+    /// Stable per-user path outside the installation directory (`%APPDATA%\RustMix\device_manager.json`,
+    /// falling back to `%LOCALAPPDATA%\RustMix\device_manager.json` — never the exe/install dir).
+    pub fn stable_path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        base.join("RustMix").join("device_manager.json")
+    }
+
+    /// Legacy candidate paths checked during automatic migration on update/restart.
+    pub fn legacy_paths() -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let p = PathBuf::from(local)
+                .join("RustMix")
+                .join("device_manager.json");
+            if p != Self::stable_path() {
+                paths.push(p);
+            }
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let p = dir.join("device_manager.json");
+            if p != Self::stable_path() && !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        paths
+    }
+
+    /// Returns the next monotonic persistence revision and advances the process counter.
+    pub fn next_revision() -> u64 {
+        NEXT_DM_REVISION.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn observe_revision(rev: u64) {
+        NEXT_DM_REVISION.fetch_max(rev, Ordering::AcqRel);
+    }
+
+    /// Returns `true` when no history, exclusions, or priority lists have been recorded yet.
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.excluded_devices.is_empty()
+            && self.playback_history.is_empty()
+            && self.capture_history.is_empty()
+            && self.channel_priority.is_empty()
+    }
+
+    /// Atomically write Device Manager state (`tmp` + `sync_all` + `rename`) so crashes or
+    /// installer `taskkill /F` can never truncate or wipe user preferences.
+    ///
+    /// On any failure (write, sync, or rename), removes the temporary file and returns the error
+    /// without touching the existing destination file.
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("json.tmp");
+        let write_result = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Self::observe_revision(self.revision);
+        Ok(())
+    }
+
+    /// Save to the stable per-user path outside the installation directory.
+    pub fn save_stable(&self) -> std::io::Result<()> {
+        self.save_to_path(&Self::stable_path())
+    }
+
+    /// Load from `primary`, migrating from `legacy_files` or `embedded_fallback` when missing
+    /// or unreadable.
+    ///
+    /// - Toggle-only states (empty device lists) are preserved in all paths.
+    /// - If `embedded_fallback` carries a strictly newer `revision` than `primary` (e.g. a prior
+    ///   dedicated write failed while the embedded save succeeded), the newer embedded state wins
+    ///   and is re-persisted to `primary`.
+    /// - Once `primary` parses cleanly, legacy files never retake ownership.
+    pub fn load_with_migration(
+        primary: &Path,
+        legacy_files: &[PathBuf],
+        embedded_fallback: Option<&Self>,
+    ) -> Self {
+        let primary_state = fs::read_to_string(primary)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok());
+
+        if let Some(primary_parsed) = primary_state {
+            if let Some(embedded) = embedded_fallback
+                && embedded.revision > primary_parsed.revision
+            {
+                Self::observe_revision(embedded.revision);
+                let _ = embedded.save_to_path(primary);
+                return embedded.clone();
+            }
+            Self::observe_revision(primary_parsed.revision);
+            return primary_parsed;
+        }
+
+        for legacy in legacy_files {
+            if let Ok(raw) = fs::read_to_string(legacy)
+                && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
+            {
+                Self::observe_revision(parsed.revision);
+                let _ = parsed.save_to_path(primary);
+                return parsed;
+            }
+        }
+        if let Some(embedded) = embedded_fallback {
+            Self::observe_revision(embedded.revision);
+            let _ = embedded.save_to_path(primary);
+            return embedded.clone();
+        }
+        Self::default()
+    }
+
     /// Returns `true` if a device is permanently auto-excluded or blocked by the user.
     pub fn is_excluded(&self, name: &str) -> bool {
         if is_virtual_rustmix_device(name) {
@@ -325,7 +465,8 @@ impl DeviceManagerState {
         capture: Option<&[(String, bool, String)]>,
     ) {
         if let Some(pb) = playback {
-            for (name, connected, bus_hint) in pb {
+            let dedup_pb = dedup_endpoint_batch(pb);
+            for (name, connected, bus_hint) in &dedup_pb {
                 merge_history_entry(
                     &mut self.playback_history,
                     name,
@@ -347,7 +488,8 @@ impl DeviceManagerState {
             }
         }
         if let Some(cap) = capture {
-            for (name, connected, bus_hint) in cap {
+            let dedup_cap = dedup_endpoint_batch(cap);
+            for (name, connected, bus_hint) in &dedup_cap {
                 merge_history_entry(&mut self.capture_history, name, true, *connected, bus_hint);
             }
             let mic_list = self.channel_priority.entry(ChannelId::Mic).or_default();
@@ -464,6 +606,25 @@ impl DeviceManagerState {
         }
         let target_name = visible[next_vis].name.clone();
         self.move_priority_to_target(channel, name, &target_name);
+    }
+
+    /// Promote a non-excluded physical device to the front of `channel`'s priority list
+    /// so manual selections stick across hotplug and restarts.
+    pub fn promote_priority(&mut self, channel: ChannelId, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || is_virtual_rustmix_device(trimmed) || self.is_excluded(trimmed) {
+            return;
+        }
+        let list = self.channel_priority.entry(channel).or_default();
+        if let Some(pos) = list.iter().position(|n| n.eq_ignore_ascii_case(trimmed)) {
+            if pos == 0 {
+                return;
+            }
+            let item = list.remove(pos);
+            list.insert(0, item);
+        } else {
+            list.insert(0, trimmed.to_owned());
+        }
     }
 
     /// Choose the highest-priority connected, non-excluded physical device for `channel`.
@@ -586,6 +747,33 @@ fn merge_history_entry(
             connector: detected,
         });
     }
+}
+
+fn dedup_endpoint_batch(entries: &[(String, bool, String)]) -> Vec<(String, bool, String)> {
+    let mut out: Vec<(String, bool, String)> = Vec::with_capacity(entries.len());
+    for (name, connected, bus_hint) in entries {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || is_virtual_rustmix_device(trimmed) {
+            continue;
+        }
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(trimmed))
+        {
+            if *connected {
+                if !existing.1 && !bus_hint.trim().is_empty() {
+                    existing.2 = bus_hint.clone();
+                }
+                existing.1 = true;
+            }
+            if existing.2.trim().is_empty() && !bus_hint.trim().is_empty() {
+                existing.2 = bus_hint.clone();
+            }
+        } else {
+            out.push((trimmed.to_owned(), *connected, bus_hint.clone()));
+        }
+    }
+    out
 }
 
 fn append_missing_unique(list: &mut Vec<String>, history: &[DeviceHistoryEntry]) {
@@ -804,6 +992,126 @@ mod tests {
     }
 
     #[test]
+    fn persists_and_migrates_across_updates_and_restarts() {
+        let base =
+            std::env::temp_dir().join(format!("rustmix_dm_persist_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let primary = base.join("roaming").join("device_manager.json");
+        let legacy = base.join("local").join("device_manager.json");
+
+        // 1. Legacy dev config saved before update -> migrates automatically into primary beta store.
+        let mut original = DeviceManagerState {
+            auto_switch_fallback: false,
+            only_connected_devices: true,
+            ..DeviceManagerState::default()
+        };
+        original.sync_connected_devices(
+            &["Headphones A".to_owned(), "Display B".to_owned()],
+            &["USB Mic".to_owned()],
+        );
+        original.exclude_device("Display B");
+        original.save_to_path(&legacy).expect("save legacy");
+
+        let migrated =
+            DeviceManagerState::load_with_migration(&primary, std::slice::from_ref(&legacy), None);
+        assert!(
+            primary.exists(),
+            "migrated state must be written to primary"
+        );
+        assert!(!migrated.auto_switch_fallback);
+        assert!(migrated.only_connected_devices);
+        assert!(migrated.is_excluded("Display B"));
+
+        // 2. Restart loads straight from primary even if legacy is removed.
+        let _ = fs::remove_file(&legacy);
+        let reloaded = DeviceManagerState::load_with_migration(&primary, &[], None);
+        assert!(!reloaded.auto_switch_fallback);
+        assert!(reloaded.is_excluded("Display B"));
+        assert_eq!(
+            reloaded.priority_entries_for(ChannelId::Master)[0].name,
+            "Headphones A"
+        );
+
+        // 3. Corrupted primary falls back to embedded winui_config copy without wiping data.
+        fs::write(&primary, "{not-valid-json").expect("corrupt primary");
+        let recovered = DeviceManagerState::load_with_migration(&primary, &[], Some(&original));
+        assert!(recovered.is_excluded("Display B"));
+        assert!(!recovered.auto_switch_fallback);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_to_path_propagates_errors_and_cleans_tmp() {
+        let base = std::env::temp_dir().join(format!("rustmix_dm_err_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_target = base.join("device_manager.json");
+        fs::create_dir_all(&dir_target).expect("create dir target");
+
+        let dm = DeviceManagerState::default();
+        let err = dm.save_to_path(&dir_target);
+        assert!(err.is_err(), "saving over a directory must return Err");
+        assert!(
+            !dir_target.with_extension("json.tmp").exists(),
+            "temporary file must be cleaned up on failure"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retains_toggle_only_state_and_prevents_stale_primary_resurrection() {
+        let base = std::env::temp_dir().join(format!("rustmix_dm_rev_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let primary = base.join("roaming").join("device_manager.json");
+        let legacy = base.join("local").join("device_manager.json");
+
+        // Primary has toggle-only state at rev 5 (empty lists).
+        let primary_dm = DeviceManagerState {
+            auto_switch_fallback: false,
+            only_connected_devices: true,
+            revision: 5,
+            ..DeviceManagerState::default()
+        };
+        primary_dm.save_to_path(&primary).expect("save primary");
+
+        // Legacy has older populated state — must never retake ownership.
+        let mut legacy_dm = DeviceManagerState {
+            revision: 2,
+            ..DeviceManagerState::default()
+        };
+        legacy_dm.exclude_device("Old Device");
+        legacy_dm.save_to_path(&legacy).expect("save legacy");
+
+        let loaded =
+            DeviceManagerState::load_with_migration(&primary, std::slice::from_ref(&legacy), None);
+        assert!(!loaded.auto_switch_fallback);
+        assert!(loaded.only_connected_devices);
+        assert_eq!(loaded.excluded_devices, Vec::<String>::new());
+
+        // Newer embedded state (e.g. dedicated save failed while embedded succeeded) wins and
+        // updates primary so stale preferences cannot resurrect on subsequent restarts.
+        let mut embedded_newer = DeviceManagerState {
+            auto_switch_fallback: true,
+            revision: 6,
+            ..DeviceManagerState::default()
+        };
+        embedded_newer.exclude_device("New Excluded");
+        let recovered = DeviceManagerState::load_with_migration(
+            &primary,
+            std::slice::from_ref(&legacy),
+            Some(&embedded_newer),
+        );
+        assert_eq!(recovered.revision, 6);
+        assert!(recovered.is_excluded("New Excluded"));
+
+        let reloaded = DeviceManagerState::load_with_migration(&primary, &[], None);
+        assert_eq!(reloaded.revision, 6);
+        assert!(reloaded.is_excluded("New Excluded"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn partial_sync_and_merge_leave_failed_flow_untouched() {
         let mut dm = DeviceManagerState::default();
         dm.sync_connected_devices(&["Speakers".to_owned()], &["Mic A".to_owned()]);
@@ -853,5 +1161,109 @@ mod tests {
                 .iter()
                 .any(|e| e.name == "Headphones" && e.connected)
         );
+    }
+
+    #[test]
+    fn multi_state_duplicates_keep_connected_and_unique() {
+        let mut dm = DeviceManagerState::default();
+        dm.merge_all_endpoints_with_bus(
+            &[
+                (
+                    "Headphones (Nothing Headphone (a))".to_owned(),
+                    true,
+                    "BTHENUM".to_owned(),
+                ),
+                (
+                    "headphones (nothing headphone (a))".to_owned(),
+                    false,
+                    "OLD".to_owned(),
+                ),
+            ],
+            &[
+                ("RustMix Mic 300".to_owned(), false, String::new()),
+                ("RustMix Mic 300".to_owned(), true, "USB".to_owned()),
+            ],
+        );
+        // Physical headphones appear once and remain connected despite trailing NOTPRESENT entry.
+        assert_eq!(dm.playback_history.len(), 1);
+        assert!(dm.playback_history[0].connected);
+        assert_eq!(dm.playback_history[0].connector, DeviceConnector::Bluetooth);
+        // Virtual RustMix Mic 300 is auto-excluded and never duplicated in history.
+        assert_eq!(dm.capture_history, []);
+
+        // When no ACTIVE record exists in the next batch, connected flips to false.
+        dm.merge_all_endpoints_with_bus(
+            &[(
+                "Headphones (Nothing Headphone (a))".to_owned(),
+                false,
+                "BTHENUM".to_owned(),
+            )],
+            &[],
+        );
+        assert_eq!(dm.playback_history.len(), 1);
+        assert!(!dm.playback_history[0].connected);
+    }
+
+    #[test]
+    fn promote_priority_moves_device_to_front_and_skips_excluded_or_virtual() {
+        let mut dm = DeviceManagerState::default();
+        dm.sync_connected_devices(
+            &[
+                "Realtek HD Audio 2nd output".to_owned(),
+                "Headphones (Krom)".to_owned(),
+                "Speakers (RustMix - Game)".to_owned(),
+            ],
+            &[],
+        );
+        dm.exclude_device("Speakers (Excluded)");
+
+        dm.promote_priority(ChannelId::Master, "Headphones (Krom)");
+        assert_eq!(
+            dm.channel_priority[&ChannelId::Master][0],
+            "Headphones (Krom)"
+        );
+
+        // Excluded and virtual devices must not jump to front.
+        dm.promote_priority(ChannelId::Master, "Speakers (Excluded)");
+        dm.promote_priority(ChannelId::Master, "Speakers (RustMix - Game)");
+        assert_eq!(
+            dm.channel_priority[&ChannelId::Master][0],
+            "Headphones (Krom)"
+        );
+    }
+
+    #[test]
+    fn live_sync_after_merge_refreshes_stale_playback_history_connected() {
+        let mut dm = DeviceManagerState::default();
+        // Merge reports Realtek as connected (stale endpoint metadata).
+        dm.merge_all_endpoints_with_bus(
+            &[
+                (
+                    "Realtek HD Audio 2nd output".to_owned(),
+                    true,
+                    "HDAUDIO".to_owned(),
+                ),
+                ("Headphones (Krom)".to_owned(), true, "USB".to_owned()),
+            ],
+            &[],
+        );
+        // Live active enumeration shows only Krom is plugged in.
+        dm.sync_connected_devices_partial(Some(&["Headphones (Krom)".to_owned()]), None);
+
+        let realtek = dm
+            .playback_history
+            .iter()
+            .find(|e| e.name == "Realtek HD Audio 2nd output")
+            .expect("realtek in history");
+        let krom = dm
+            .playback_history
+            .iter()
+            .find(|e| e.name == "Headphones (Krom)")
+            .expect("krom in history");
+        assert!(
+            !realtek.connected,
+            "unplugged Realtek must be marked disconnected"
+        );
+        assert!(krom.connected, "live Krom must stay connected");
     }
 }
