@@ -43,6 +43,59 @@ pub type ChannelDspHook = Box<dyn FnMut(RustMixChannel, &mut [f32]) + Send>;
 /// frames (48 kHz) before writing to the virtual `RustMix - Mic` ring buffer.
 pub type MicDspHook = Box<dyn FnMut(&mut [f32]) + Send>;
 
+/// Copy-only numeric snapshot of mixer controls for the real-time audio path
+/// (avoids cloning `Option<String>` device IDs on every render/mic tick).
+#[derive(Clone, Copy, Debug)]
+pub struct BridgeNumericControls {
+    pub channel_gains: [f32; 5],
+    pub channel_mutes: [bool; 5],
+    pub master_gain: f32,
+    pub master_muted: bool,
+    pub chatmix_balance: f32,
+}
+
+impl Default for BridgeNumericControls {
+    fn default() -> Self {
+        Self {
+            channel_gains: [1.0; 5],
+            channel_mutes: [false; 5],
+            master_gain: 1.0,
+            master_muted: false,
+            chatmix_balance: 0.0,
+        }
+    }
+}
+
+impl BridgeNumericControls {
+    pub const fn effective_render_gain(self, ch: RustMixChannel) -> f32 {
+        if self.master_muted {
+            return 0.0;
+        }
+        let idx = channel_index(ch);
+        if self.channel_mutes[idx] {
+            return 0.0;
+        }
+        let (game_mix, chat_mix) = chatmix_gains(self.chatmix_balance);
+        let mix_factor = match ch {
+            RustMixChannel::Game => game_mix,
+            RustMixChannel::Chat => chat_mix,
+            RustMixChannel::Media | RustMixChannel::Aux | RustMixChannel::Mic => 1.0,
+        };
+        let ch_gain = self.channel_gains[idx].clamp(0.0, 2.0);
+        let master = self.master_gain.clamp(0.0, 2.0);
+        ch_gain * mix_factor * master
+    }
+
+    pub const fn effective_mic_gain(self) -> f32 {
+        let idx = channel_index(RustMixChannel::Mic);
+        if self.channel_mutes[idx] {
+            0.0
+        } else {
+            self.channel_gains[idx].clamp(0.0, 2.0)
+        }
+    }
+}
+
 /// Live mutable control state for the bidirectional audio bridge.
 #[derive(Clone, Debug)]
 pub struct BridgeControlsState {
@@ -132,6 +185,21 @@ impl BridgeControls {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Allocation-free snapshot of numeric gain/mute/ChatMix controls for the hot audio loop.
+    pub fn numeric_snapshot(&self) -> BridgeNumericControls {
+        let s = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        BridgeNumericControls {
+            channel_gains: s.channel_gains,
+            channel_mutes: s.channel_mutes,
+            master_gain: s.master_gain,
+            master_muted: s.master_muted,
+            chatmix_balance: s.chatmix_balance,
+        }
     }
 
     pub fn set_channel_gain(&self, ch: RustMixChannel, gain: f32) {
@@ -228,19 +296,27 @@ pub struct BridgeStats {
     pub last_mic_error: Option<String>,
 }
 
-/// Mix `frames` stereo frames from the four virtual render rings.
-///
-/// Applies per-channel DSP, gain, `ChatMix`, and master gain, writes interleaved
-/// stereo `f32` samples into `mix_out`, and returns `(channel_peaks[0..4], master_peak)`.
-pub fn mix_render_block(
+/// Ring buffer telemetry returned by [`mix_render_block_numeric`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MixBlockTelemetry {
+    pub channel_peaks: [f32; 4],
+    pub master_peak: f32,
+    pub underruns: u64,
+    pub overruns: u64,
+    pub max_buffered_bytes: usize,
+}
+
+/// Allocation-free render mixer that pops rings and collects buffer telemetry under
+/// a single lock per channel.
+pub fn mix_render_block_numeric(
     render_rings: &[(RustMixChannel, PcmRingBuffer); 4],
-    controls: &BridgeControlsState,
+    controls: BridgeNumericControls,
     dsp_hook: Option<&mut ChannelDspHook>,
     frames: usize,
     raw_scratch: &mut Vec<u8>,
     ch_scratch: &mut Vec<f32>,
     mix_out: &mut Vec<f32>,
-) -> ([f32; 4], f32) {
+) -> MixBlockTelemetry {
     let samples = frames * 2;
     let byte_len = frames * 4;
     mix_out.clear();
@@ -248,11 +324,25 @@ pub fn mix_render_block(
     raw_scratch.resize(byte_len, 0);
 
     let mut ch_peaks = [0.0_f32; 4];
+    let mut underruns = 0u64;
+    let mut overruns = 0u64;
+    let mut max_buffered = 0usize;
     let mut hook = dsp_hook;
+
     for (idx, (ch, ring)) in render_rings.iter().enumerate() {
-        let available = ring.pop(&mut raw_scratch[..byte_len]);
         let gain = controls.effective_render_gain(*ch);
-        if available == 0 || gain <= 0.0 {
+        if gain <= 0.0 {
+            let rs = ring.skip_and_stats(byte_len);
+            underruns = underruns.saturating_add(rs.underruns);
+            overruns = overruns.saturating_add(rs.overruns);
+            max_buffered = max_buffered.max(rs.buffered_bytes);
+            continue;
+        }
+        let (available, rs) = ring.pop_with_stats(&mut raw_scratch[..byte_len]);
+        underruns = underruns.saturating_add(rs.underruns);
+        overruns = overruns.saturating_add(rs.overruns);
+        max_buffered = max_buffered.max(rs.buffered_bytes);
+        if available == 0 {
             continue;
         }
         pcm_s16le_to_f32(&raw_scratch[..byte_len], ch_scratch);
@@ -273,16 +363,51 @@ pub fn mix_render_block(
         *sample = sample.clamp(-1.0, 1.0);
         master_peak = master_peak.max(sample.abs());
     }
-    (ch_peaks, master_peak)
+    MixBlockTelemetry {
+        channel_peaks: ch_peaks,
+        master_peak,
+        underruns,
+        overruns,
+        max_buffered_bytes: max_buffered,
+    }
 }
 
-/// Process captured stereo `f32` frames from the physical microphone.
+/// Mix `frames` stereo frames from the four virtual render rings.
 ///
-/// Applies optional mic DSP and gain/mute, pushes 16-bit LE stereo PCM into the
-/// virtual `RustMix - Mic` ring buffer, and returns the output peak (`0.0..=1.0`).
-pub fn process_mic_block(
-    mic_ring: &PcmRingBuffer,
+/// Applies per-channel DSP, gain, `ChatMix`, and master gain, writes interleaved
+/// stereo `f32` samples into `mix_out`, and returns `(channel_peaks[0..4], master_peak)`.
+pub fn mix_render_block(
+    render_rings: &[(RustMixChannel, PcmRingBuffer); 4],
     controls: &BridgeControlsState,
+    dsp_hook: Option<&mut ChannelDspHook>,
+    frames: usize,
+    raw_scratch: &mut Vec<u8>,
+    ch_scratch: &mut Vec<f32>,
+    mix_out: &mut Vec<f32>,
+) -> ([f32; 4], f32) {
+    let numeric = BridgeNumericControls {
+        channel_gains: controls.channel_gains,
+        channel_mutes: controls.channel_mutes,
+        master_gain: controls.master_gain,
+        master_muted: controls.master_muted,
+        chatmix_balance: controls.chatmix_balance,
+    };
+    let tel = mix_render_block_numeric(
+        render_rings,
+        numeric,
+        dsp_hook,
+        frames,
+        raw_scratch,
+        ch_scratch,
+        mix_out,
+    );
+    (tel.channel_peaks, tel.master_peak)
+}
+
+/// Process captured stereo `f32` frames from the physical microphone using numeric controls.
+pub fn process_mic_block_numeric(
+    mic_ring: &PcmRingBuffer,
+    controls: BridgeNumericControls,
     mic_dsp: Option<&mut MicDspHook>,
     samples: &mut [f32],
     pcm_out: &mut Vec<u8>,
@@ -308,6 +433,27 @@ pub fn process_mic_block(
     f32_to_pcm_s16le(samples, pcm_out);
     mic_ring.push(pcm_out);
     peak
+}
+
+/// Process captured stereo `f32` frames from the physical microphone.
+///
+/// Applies optional mic DSP and gain/mute, pushes 16-bit LE stereo PCM into the
+/// virtual `RustMix - Mic` ring buffer, and returns the output peak (`0.0..=1.0`).
+pub fn process_mic_block(
+    mic_ring: &PcmRingBuffer,
+    controls: &BridgeControlsState,
+    mic_dsp: Option<&mut MicDspHook>,
+    samples: &mut [f32],
+    pcm_out: &mut Vec<u8>,
+) -> f32 {
+    let numeric = BridgeNumericControls {
+        channel_gains: controls.channel_gains,
+        channel_mutes: controls.channel_mutes,
+        master_gain: controls.master_gain,
+        master_muted: controls.master_muted,
+        chatmix_balance: controls.chatmix_balance,
+    };
+    process_mic_block_numeric(mic_ring, numeric, mic_dsp, samples, pcm_out)
 }
 
 /// Smooth linear ramp-in (`0.0 -> 1.0`) over the first `ramp_frames` frames.

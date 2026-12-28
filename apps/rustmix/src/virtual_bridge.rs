@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustmix_audio::{AudioCaptureStream, AudioDevice, AudioRenderStream};
@@ -149,6 +150,8 @@ struct WasapiSinkAdapter {
     active_id: String,
     active_name: String,
     target: Arc<Mutex<Option<(String, String)>>>,
+    target_version: Arc<AtomicU64>,
+    seen_version: u64,
     resample_buf: Vec<f32>,
     phase: f64,
     last_retry: std::time::Instant,
@@ -156,14 +159,7 @@ struct WasapiSinkAdapter {
 
 impl WasapiSinkAdapter {
     fn maybe_reopen(&mut self) {
-        let desired = self
-            .target
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some((id, name)) = desired else {
-            return;
-        };
+        let ver = self.target_version.load(Ordering::Acquire);
         let stream_unhealthy = self.stream.as_ref().is_some_and(|s| !s.is_healthy());
         if stream_unhealthy {
             bridge_log(&format!(
@@ -172,10 +168,23 @@ impl WasapiSinkAdapter {
             ));
             self.stream = None;
         }
+        // Fast path: unchanged target and healthy stream -> 0 mutex locks, 0 String clones.
+        if ver == self.seen_version && self.stream.is_some() {
+            return;
+        }
+        let desired = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.seen_version = ver;
+        let Some((id, name)) = desired else {
+            return;
+        };
         if id == self.active_id && self.stream.is_some() {
             return;
         }
-        // Avoid hammering WASAPI every 2ms if an endpoint is temporarily unavailable at cold start.
+        // Avoid hammering WASAPI every tick if an endpoint is temporarily unavailable at cold start.
         if self.stream.is_none()
             && id == self.active_id
             && self.last_retry.elapsed() < std::time::Duration::from_millis(500)
@@ -278,23 +287,108 @@ impl PcmSink for WasapiSinkAdapter {
     }
 }
 
+const CAPTURE_RETRY_BASE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+const CAPTURE_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn capture_retry_backoff(failed_attempts: u32) -> std::time::Duration {
+    if failed_attempts == 0 {
+        return std::time::Duration::ZERO;
+    }
+    let shift = failed_attempts.saturating_sub(1).min(6);
+    CAPTURE_RETRY_BASE_BACKOFF
+        .saturating_mul(1u32 << shift)
+        .min(CAPTURE_RETRY_MAX_BACKOFF)
+}
+
+fn record_capture_failure(
+    failed_id: &mut Option<String>,
+    failed_attempts: &mut u32,
+    id: String,
+) -> bool {
+    if failed_id.as_deref() == Some(id.as_str()) {
+        *failed_attempts = failed_attempts.saturating_add(1);
+        false
+    } else {
+        *failed_id = Some(id);
+        *failed_attempts = 1;
+        true
+    }
+}
+
 struct WasapiSourceAdapter {
     stream: Option<AudioCaptureStream>,
     active_id: String,
     active_name: String,
+    failed_id: Option<String>,
+    failed_attempts: u32,
     target: Arc<Mutex<Option<(String, String)>>>,
+    target_version: Arc<AtomicU64>,
+    seen_version: u64,
+    last_retry: std::time::Instant,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_capture_switch<S>(
+    stream: &mut Option<S>,
+    active_id: &mut String,
+    active_name: &mut String,
+    failed_id: &mut Option<String>,
+    failed_attempts: &mut u32,
+    seen_version: &mut u64,
+    last_retry: &mut std::time::Instant,
+    ver: u64,
+    desired: Option<(String, String)>,
+    now: std::time::Instant,
+    open: impl FnOnce(&str) -> Result<S, String>,
+) -> bool {
+    let Some((id, name)) = desired else {
+        *seen_version = ver;
+        *failed_id = None;
+        *failed_attempts = 0;
+        return false;
+    };
+    if id == *active_id && stream.is_some() {
+        *seen_version = ver;
+        *failed_id = None;
+        *failed_attempts = 0;
+        return false;
+    }
+    // Exponential backoff prevents hammering WASAPI if a mic stays unavailable.
+    if failed_id.as_deref() == Some(id.as_str())
+        && now.saturating_duration_since(*last_retry) < capture_retry_backoff(*failed_attempts)
+    {
+        return false;
+    }
+    *last_retry = now;
+    match open(&id) {
+        Ok(new_stream) => {
+            bridge_log(&format!("[bridge] capture <- \"{name}\" (id={id})"));
+            *active_id = id;
+            *active_name = name;
+            *failed_id = None;
+            *failed_attempts = 0;
+            *seen_version = ver;
+            *stream = Some(new_stream);
+            false
+        }
+        Err(err) => {
+            // Preserve the currently open stream's identity and keep the requested target
+            // pending so later ticks retry with exponential backoff. Log only on the first
+            // failure per target ID to avoid disk/CPU log spam.
+            let should_log = record_capture_failure(failed_id, failed_attempts, id);
+            if should_log {
+                bridge_log(&format!(
+                    "[bridge] failed to open capture \"{name}\": {err}"
+                ));
+            }
+            should_log
+        }
+    }
 }
 
 impl WasapiSourceAdapter {
     fn maybe_reopen(&mut self) {
-        let desired = self
-            .target
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some((id, name)) = desired else {
-            return;
-        };
+        let ver = self.target_version.load(Ordering::Acquire);
         let stream_unhealthy = self.stream.as_ref().is_some_and(|s| !s.is_healthy());
         if stream_unhealthy {
             bridge_log(&format!(
@@ -303,22 +397,28 @@ impl WasapiSourceAdapter {
             ));
             self.stream = None;
         }
-        if id == self.active_id && self.stream.is_some() {
+        // Fast path: unchanged target and healthy stream -> 0 mutex locks, 0 String clones.
+        if ver == self.seen_version && self.stream.is_some() {
             return;
         }
-        match AudioCaptureStream::open(Some(&id)) {
-            Ok(stream) => {
-                bridge_log(&format!("[bridge] capture <- \"{name}\" (id={id})"));
-                self.active_id = id;
-                self.active_name = name;
-                self.stream = Some(stream);
-            }
-            Err(err) => {
-                bridge_log(&format!(
-                    "[bridge] failed to open capture \"{name}\": {err}"
-                ));
-            }
-        }
+        let desired = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        reconcile_capture_switch(
+            &mut self.stream,
+            &mut self.active_id,
+            &mut self.active_name,
+            &mut self.failed_id,
+            &mut self.failed_attempts,
+            &mut self.seen_version,
+            &mut self.last_retry,
+            ver,
+            desired,
+            std::time::Instant::now(),
+            |id| AudioCaptureStream::open(Some(id)).map_err(|e| e.to_string()),
+        );
     }
 }
 
@@ -353,6 +453,14 @@ pub struct DspHookControls {
     test_tone: Arc<Mutex<Option<ActiveTestTone>>>,
     pub target_output: Arc<Mutex<Option<(String, String)>>>,
     pub target_mic: Arc<Mutex<Option<(String, String)>>>,
+    eq_version: Arc<AtomicU64>,
+    fx_version: Arc<AtomicU64>,
+    mic_version: Arc<AtomicU64>,
+    output_version: Arc<AtomicU64>,
+    mic_target_version: Arc<AtomicU64>,
+    has_test_tone: Arc<AtomicBool>,
+    has_mic_playback: Arc<AtomicBool>,
+    has_mic_cmd: Arc<AtomicBool>,
 }
 
 impl Default for DspHookControls {
@@ -376,11 +484,31 @@ impl Default for DspHookControls {
             test_tone: Arc::new(Mutex::new(None)),
             target_output: Arc::new(Mutex::new(None)),
             target_mic: Arc::new(Mutex::new(None)),
+            eq_version: Arc::new(AtomicU64::new(0)),
+            fx_version: Arc::new(AtomicU64::new(0)),
+            mic_version: Arc::new(AtomicU64::new(0)),
+            output_version: Arc::new(AtomicU64::new(0)),
+            mic_target_version: Arc::new(AtomicU64::new(0)),
+            has_test_tone: Arc::new(AtomicBool::new(false)),
+            has_mic_playback: Arc::new(AtomicBool::new(false)),
+            has_mic_cmd: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
 impl DspHookControls {
+    pub fn mark_eq_dirty(&self) {
+        self.eq_version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn mark_effects_dirty(&self) {
+        self.fx_version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn mark_mic_dirty(&self) {
+        self.mic_version.fetch_add(1, Ordering::Release);
+    }
+
     pub fn set_physical_output(&self, id: String, name: String) {
         if is_virtual_device(&name) {
             return;
@@ -389,6 +517,7 @@ impl DspHookControls {
             .target_output
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id, name));
+        self.output_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_physical_mic(&self, id: String, name: String) {
@@ -399,6 +528,7 @@ impl DspHookControls {
             .target_mic
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id, name));
+        self.mic_target_version.fetch_add(1, Ordering::Release);
     }
 
     /// Trigger a short synthesized test tone inside `channel_idx`'s live DSP pipeline.
@@ -421,6 +551,7 @@ impl DspHookControls {
             frame: 0,
             total_frames,
         });
+        self.has_test_tone.store(true, Ordering::Release);
     }
 
     pub fn send_mic_test_cmd(&self, cmd: MicTestCmd) {
@@ -428,6 +559,8 @@ impl DspHookControls {
             .mic_test_cmd
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cmd;
+        self.has_mic_cmd
+            .store(cmd != MicTestCmd::None, Ordering::Release);
     }
 
     pub fn mic_test_state(&self) -> TestLoopbackState {
@@ -632,6 +765,8 @@ where
             active_id: id,
             active_name: name,
             target: Arc::clone(&dsp_controls.target_output),
+            target_version: Arc::clone(&dsp_controls.output_version),
+            seen_version: dsp_controls.output_version.load(Ordering::Acquire),
             resample_buf: Vec::with_capacity(2048),
             phase: 0.0,
             last_retry: std::time::Instant::now(),
@@ -660,11 +795,18 @@ where
                 None
             }
         };
+        let failed_id = stream.is_none().then(|| id.clone());
+        let failed_attempts = u32::from(stream.is_none());
         Some(Box::new(WasapiSourceAdapter {
             stream,
             active_id: id,
             active_name: name,
+            failed_id,
+            failed_attempts,
             target: Arc::clone(&dsp_controls.target_mic),
+            target_version: Arc::clone(&dsp_controls.mic_target_version),
+            seen_version: dsp_controls.mic_target_version.load(Ordering::Acquire),
+            last_retry: std::time::Instant::now(),
         }))
     } else {
         bridge_log("[bridge] init capture: NO physical microphone endpoint found!");
@@ -707,32 +849,55 @@ where
         proc.update_params(eq);
     }
 
+    let eq_ver_shared = Arc::clone(&dsp_controls.eq_version);
+    let fx_ver_shared = Arc::clone(&dsp_controls.fx_version);
+    let has_tone_shared = Arc::clone(&dsp_controls.has_test_tone);
+    let has_mic_play_shared = Arc::clone(&dsp_controls.has_mic_playback);
+    let mut seen_eq_ver = eq_ver_shared.load(Ordering::Acquire);
+    let mut seen_fx_ver = fx_ver_shared.load(Ordering::Acquire);
+
     let channel_dsp: ChannelDspHook = Box::new(move |ch, samples| {
         let Some(idx) = channel_eq_index(ch) else {
             return;
         };
 
-        // Sync live EQ parameters.
-        if let Ok(guard) = eq_shared.try_lock()
-            && guard[idx] != last_eqs[idx]
+        // Sync live EQ parameters only when UI bumped eq_version (0 locks steady state).
+        let eq_ver = eq_ver_shared.load(Ordering::Acquire);
+        if eq_ver != seen_eq_ver
+            && let Ok(guard) = eq_shared.try_lock()
         {
-            last_eqs[idx] = guard[idx].clone();
-            eq_procs[idx].update_params(&last_eqs[idx]);
+            for i in 0..4 {
+                if guard[i] != last_eqs[i] {
+                    last_eqs[i] = guard[i].clone();
+                    eq_procs[i].update_params(&last_eqs[i]);
+                }
+            }
+            seen_eq_ver = eq_ver;
         }
 
-        // Sync live effects parameters.
-        if let Ok(guard) = fx_shared.try_lock() {
-            last_fxs[idx] = guard[idx];
+        // Sync live effects parameters only when UI bumped fx_version (0 locks steady state).
+        let fx_ver = fx_ver_shared.load(Ordering::Acquire);
+        if fx_ver != seen_fx_ver
+            && let Ok(guard) = fx_shared.try_lock()
+        {
+            last_fxs = *guard;
+            seen_fx_ver = fx_ver;
         }
 
         // Inject short test tone into this channel before DSP when triggered from UI.
-        if let Ok(mut guard) = tone_shared.try_lock()
-            && let Some(ref mut tone) = *guard
-            && tone.channel_idx == idx
+        if has_tone_shared.load(Ordering::Acquire)
+            && let Ok(mut guard) = tone_shared.try_lock()
         {
-            mix_test_tone(tone, samples);
-            if tone.frame >= tone.total_frames {
-                *guard = None;
+            if let Some(ref mut tone) = *guard {
+                if tone.channel_idx == idx {
+                    mix_test_tone(tone, samples);
+                    if tone.frame >= tone.total_frames {
+                        *guard = None;
+                        has_tone_shared.store(false, Ordering::Release);
+                    }
+                }
+            } else {
+                has_tone_shared.store(false, Ordering::Release);
             }
         }
 
@@ -745,15 +910,20 @@ where
         // Mix Mic test playback queue into the Game output path (index 0) so the
         // user hears the processed microphone recording in their headphones.
         if idx == 0
+            && has_mic_play_shared.load(Ordering::Acquire)
             && let Ok(mut queue) = mic_play_shared.try_lock()
-            && !queue.is_empty()
         {
-            for frame in samples.as_chunks_mut::<2>().0 {
-                if let Some(mono) = queue.pop_front() {
-                    frame[0] = (frame[0] + mono).clamp(-1.0, 1.0);
-                    frame[1] = (frame[1] + mono).clamp(-1.0, 1.0);
-                } else {
-                    break;
+            if queue.is_empty() {
+                has_mic_play_shared.store(false, Ordering::Release);
+            } else {
+                for frame in samples.as_chunks_mut::<2>().0 {
+                    if let Some(mono) = queue.pop_front() {
+                        frame[0] = (frame[0] + mono).clamp(-1.0, 1.0);
+                        frame[1] = (frame[1] + mono).clamp(-1.0, 1.0);
+                    } else {
+                        has_mic_play_shared.store(false, Ordering::Release);
+                        break;
+                    }
                 }
             }
         }
@@ -777,35 +947,55 @@ where
     let mut mono_scratch = Vec::with_capacity(512);
     let mut raw_mono = Vec::with_capacity(512);
 
+    let mic_ver_shared = Arc::clone(&dsp_controls.mic_version);
+    let has_mic_cmd_shared = Arc::clone(&dsp_controls.has_mic_cmd);
+    let has_mic_play_flag = Arc::clone(&dsp_controls.has_mic_playback);
+    let mut seen_mic_ver = mic_ver_shared.load(Ordering::Acquire);
+
     let mic_dsp: MicDspHook = Box::new(move |samples| {
-        if let Ok(guard) = mic_shared.try_lock()
-            && *guard != last_mic_cfg
+        let mic_ver = mic_ver_shared.load(Ordering::Acquire);
+        if mic_ver != seen_mic_ver
+            && let Ok(guard) = mic_shared.try_lock()
         {
-            last_mic_cfg = guard.clone();
-            mic_chain.set_config(&last_mic_cfg);
+            if *guard != last_mic_cfg {
+                last_mic_cfg = guard.clone();
+                mic_chain.set_config(&last_mic_cfg);
+            }
+            seen_mic_ver = mic_ver;
         }
 
         // Convert stereo interleaved frames to mono.
+        let is_recording = recorder.state() == TestLoopbackState::Recording;
         mono_scratch.clear();
-        raw_mono.clear();
         mono_scratch.reserve(samples.len() / 2);
-        raw_mono.reserve(samples.len() / 2);
-        for frame in samples.chunks_exact(2) {
-            let m = f32::midpoint(frame[0], frame[1]);
-            mono_scratch.push(m);
-            raw_mono.push(m);
+        if is_recording {
+            raw_mono.clear();
+            raw_mono.reserve(samples.len() / 2);
+            for frame in samples.chunks_exact(2) {
+                let m = f32::midpoint(frame[0], frame[1]);
+                mono_scratch.push(m);
+                raw_mono.push(m);
+            }
+        } else {
+            for frame in samples.chunks_exact(2) {
+                mono_scratch.push(f32::midpoint(frame[0], frame[1]));
+            }
         }
 
-        // Handle UI commands for Mic test record / playback.
-        if let Ok(mut cmd_guard) = cmd_shared.try_lock() {
+        // Handle UI commands for Mic test record / playback (0 locks when idle).
+        if has_mic_cmd_shared.load(Ordering::Acquire)
+            && let Ok(mut cmd_guard) = cmd_shared.try_lock()
+        {
             let cmd = *cmd_guard;
             *cmd_guard = MicTestCmd::None;
+            has_mic_cmd_shared.store(false, Ordering::Release);
             match cmd {
                 MicTestCmd::None => {}
                 MicTestCmd::StartRecord => {
                     if let Ok(mut q) = play_shared.try_lock() {
                         q.clear();
                     }
+                    has_mic_play_flag.store(false, Ordering::Release);
                     recorder.start_recording();
                 }
                 MicTestCmd::StopRecord => {
@@ -820,6 +1010,7 @@ where
                     {
                         q.clear();
                         q.extend(recorder.processed_samples().iter().copied());
+                        has_mic_play_flag.store(!q.is_empty(), Ordering::Release);
                     }
                 }
                 MicTestCmd::StopPlayback => {
@@ -827,12 +1018,20 @@ where
                     if let Ok(mut q) = play_shared.try_lock() {
                         q.clear();
                     }
+                    has_mic_play_flag.store(false, Ordering::Release);
                 }
             }
         }
 
         // Capture raw samples while recording (auto-stops at max duration).
-        if recorder.state() == TestLoopbackState::Recording
+        let now_recording = recorder.state() == TestLoopbackState::Recording;
+        if now_recording && !is_recording {
+            // Command transitioned into Recording on this callback: copy the current
+            // pre-DSP block so stale audio from a previous recording is never pushed.
+            raw_mono.clear();
+            raw_mono.extend_from_slice(&mono_scratch);
+        }
+        if now_recording
             && recorder.push_raw_samples(&raw_mono)
             && let Ok(mut test_chain) = MicDspChain::new(DEFAULT_SAMPLE_RATE, &last_mic_cfg)
         {
@@ -888,4 +1087,193 @@ where
     .map_err(|e| e.to_string())?;
 
     Ok((host, dsp_controls))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_capture_switch_preserves_open_stream_uses_exp_backoff_and_logs_once() {
+        assert_eq!(capture_retry_backoff(0), std::time::Duration::ZERO);
+        assert_eq!(
+            capture_retry_backoff(1),
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(capture_retry_backoff(2), std::time::Duration::from_secs(1));
+        assert_eq!(capture_retry_backoff(3), std::time::Duration::from_secs(2));
+        assert_eq!(capture_retry_backoff(4), std::time::Duration::from_secs(4));
+        assert_eq!(capture_retry_backoff(5), std::time::Duration::from_secs(8));
+        assert_eq!(capture_retry_backoff(6), std::time::Duration::from_secs(16));
+        assert_eq!(capture_retry_backoff(7), std::time::Duration::from_secs(30));
+        assert_eq!(
+            capture_retry_backoff(99),
+            std::time::Duration::from_secs(30)
+        );
+
+        let t0 = std::time::Instant::now();
+        let mut stream = Some("stream-a");
+        let mut active_id = "id-a".to_owned();
+        let mut active_name = "Mic A".to_owned();
+        let mut failed_id = None;
+        let mut failed_attempts = 0u32;
+        let mut seen_version = 0u64;
+        let mut last_retry = t0;
+
+        // First failure for B: logs once, backoff = 500 ms.
+        let logged = reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            1,
+            Some(("id-b".to_owned(), "Mic B".to_owned())),
+            t0 + std::time::Duration::from_millis(10),
+            |_| Err("unavailable".to_owned()),
+        );
+        assert!(logged);
+        assert_eq!(stream, Some("stream-a"));
+        assert_eq!(active_id, "id-a");
+        assert_eq!(active_name, "Mic A");
+        assert_eq!(failed_id.as_deref(), Some("id-b"));
+        assert_eq!(failed_attempts, 1);
+        assert_eq!(seen_version, 0);
+
+        // Within 500 ms backoff window, B is not retried.
+        let mut retried = false;
+        let logged = reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            1,
+            Some(("id-b".to_owned(), "Mic B".to_owned())),
+            t0 + std::time::Duration::from_millis(200),
+            |_| {
+                retried = true;
+                Ok("stream-b")
+            },
+        );
+        assert!(!retried);
+        assert!(!logged);
+
+        // After 500 ms, second failure for B: does NOT re-log, backoff doubles to 1 s.
+        let logged = reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            1,
+            Some(("id-b".to_owned(), "Mic B".to_owned())),
+            t0 + std::time::Duration::from_millis(600),
+            |_| Err("still unavailable".to_owned()),
+        );
+        assert!(!logged);
+        assert_eq!(failed_attempts, 2);
+
+        // At +700 ms after second failure (< 1 s), B is still backed off.
+        let mut retried = false;
+        reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            1,
+            Some(("id-b".to_owned(), "Mic B".to_owned())),
+            t0 + std::time::Duration::from_millis(1300),
+            |_| {
+                retried = true;
+                Ok("stream-b")
+            },
+        );
+        assert!(!retried);
+
+        // Switching to a different failing target C resets attempts and logs once for C.
+        let logged = reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            2,
+            Some(("id-c".to_owned(), "Mic C".to_owned())),
+            t0 + std::time::Duration::from_millis(1310),
+            |_| Err("c missing".to_owned()),
+        );
+        assert!(logged);
+        assert_eq!(failed_id.as_deref(), Some("id-c"));
+        assert_eq!(failed_attempts, 1);
+
+        // After 500 ms backoff for C, retry succeeds and resets failure state.
+        reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            2,
+            Some(("id-c".to_owned(), "Mic C".to_owned())),
+            t0 + std::time::Duration::from_millis(1900),
+            |id| {
+                assert_eq!(id, "id-c");
+                Ok("stream-c")
+            },
+        );
+        assert_eq!(stream, Some("stream-c"));
+        assert_eq!(active_id, "id-c");
+        assert_eq!(active_name, "Mic C");
+        assert_eq!(failed_id, None);
+        assert_eq!(failed_attempts, 0);
+        assert_eq!(seen_version, 2);
+    }
+
+    #[test]
+    fn reselecting_open_stream_clears_pending_failed_switch() {
+        let t0 = std::time::Instant::now();
+        let mut stream = Some("stream-a");
+        let mut active_id = "id-a".to_owned();
+        let mut active_name = "Mic A".to_owned();
+        let mut failed_id = Some("id-b".to_owned());
+        let mut failed_attempts = 3u32;
+        let mut seen_version = 0u64;
+        let mut last_retry = t0;
+
+        let mut opened = false;
+        reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            2,
+            Some(("id-a".to_owned(), "Mic A".to_owned())),
+            t0 + std::time::Duration::from_millis(10),
+            |_| {
+                opened = true;
+                Ok("stream-a-2")
+            },
+        );
+        assert!(!opened);
+        assert_eq!(failed_id, None);
+        assert_eq!(failed_attempts, 0);
+        assert_eq!(seen_version, 2);
+    }
 }

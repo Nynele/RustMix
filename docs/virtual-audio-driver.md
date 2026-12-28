@@ -102,13 +102,13 @@ Modern Windows 11 (x64, Secure Boot enabled) **blocks unsigned kernel-mode drive
 | --- | --- | --- | --- |
 | **EV Code Signing Certificate** | Required to enroll in Microsoft Hardware Dev Center for attestation signing | **Organizations-only**; from **~$349/year + hardware token / Cloud HSM** | Cannot be issued to an individual; requires legal entity identity validation |
 | **Azure Artifact Signing** | Cloud signing alternative for apps | **Does NOT cover kernel-mode drivers** | Also **individuals in the EU are ineligible**; useful only for user-mode app binaries where eligible |
-| **OSSign (Open Source Codesigning Initiative)** | Free signing for eligible OSS projects | **Not available to RustMix today** | Requires an **OSI-approved license** + **6 months of activity**, and **applications are currently suspended**; **PolyForm Noncommercial 1.0.0 does not qualify** |
+| **OSSign (Open Source Codesigning Initiative)** | Free signing for eligible OSS projects | **Not available to RustMix today** | Requires an **OSI-approved license** (met by `GPL-3.0-only`) + **6 months of activity**, and **applications are currently suspended** |
 | **Microsoft Partner Center / Hardware Dev Center** | Organization registration + identity verification | **~$99 one-time** | Required to submit driver packages for Microsoft signing |
 | **Attestation Signing** | Submit `.cab` to Hardware Dev Center for automated checks & Microsoft signature | **$0 additional fee** | Valid for Windows 10/11 client; **fastest path** once you have an org EV cert |
 | **HLK / WHQL Certification** | Run full Windows Hardware Lab Kit audio suite (via free Microsoft **VHLK** VM on Hyper-V) | **$0 software fee** (engineering time cost) | Needed only for full WHQL logo / Windows Update catalog distribution |
 
 ### Practical Takeaway
-- Because **EV certificates are organizations-only (~$349+/yr + token)** and **Azure Artifact Signing does not sign kernel drivers** (and EU individuals are ineligible anyway), an individual maintaining a **PolyForm Noncommercial 1.0.0** project cannot self-sign and ship a public kernel driver for $0.
+- Because **EV certificates are organizations-only (~$349+/yr + token)** and **Azure Artifact Signing does not sign kernel drivers** (and EU individuals are ineligible anyway), an individual maintaining a **GPL-3.0-only** open source project cannot self-sign and ship a public kernel driver for $0.
 
 ---
 
@@ -157,7 +157,7 @@ Instead of shipping a custom kernel driver, RustMix can act as the **mixer, rout
 
 ---
 
-## Best Free Path Recommendation (PolyForm Noncommercial 1.0.0)
+## Best Free Path Recommendation (GPL-3.0-only)
 
 1. **Primary Phase 2 route ($0, real `RustMix - *` endpoints, no test signing):**
    - Run a **time-boxed spike** evaluating **`usbip-win2` (unmodified WHLK-signed installer, BSD-2 notices) + user-mode Rust USB/IP Audio Class server on `127.0.0.1`**.
@@ -212,6 +212,6 @@ Create these under the **RMX** team when ready to kick off Phase 2 (no fake devi
 
 1. **Recommended & chosen route (free):** **`usbip-win2` (BSD-2, unmodified WHLK-signed installer) + user-mode Rust USB/IP UAC1 server on `127.0.0.1`** — **$0 signing cost, no custom kernel driver, no test signing, Secure Boot ON**. Implemented in **[PR #12](https://github.com/Nynele/RustMix/pull/12)** with **live enumeration confirmed**.
 2. **SYSVAD + EV attestation signing: REJECTED for cost** (~$349+/yr org EV cert + token + Partner Center); documented as a reference alternative only.
-3. **OSSign free signing is NOT viable for RustMix today** (requires OSI license + 6 months activity; applications currently suspended; PolyForm Noncommercial 1.0.0 does not qualify).
+3. **OSSign free signing is NOT viable for RustMix today** (requires OSI license, met by `GPL-3.0-only`, + 6 months activity; applications currently suspended).
 4. **BYO virtual cables** remain an optional **$0 detect-and-guide** integration (VB-Audio licensing matrix respected; `VAC Lite` is 1 cable home/non-commercial only, freely distributable unmodified).
 5. **No fake devices.** Continue validating remaining spike items (sustained latency/CPU, 5-device naming persistence, anti-cheat, ARM64, clean install/uninstall) on top of PR #12.

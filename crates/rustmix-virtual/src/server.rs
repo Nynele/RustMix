@@ -27,16 +27,89 @@ fn trace(msg: &str) {
 }
 
 use crate::protocol::{
-    CmdSubmit, IsoPacketDesc, OpRequest, USBIP_DIR_IN, USBIP_DIR_OUT, UsbIpCommand, read_command,
-    read_op_request, write_op_rep_devlist, write_op_rep_import, write_ret_submit, write_ret_unlink,
+    CmdSubmitHeader, IsoPacketDesc, OpRequest, USBIP_DIR_IN, USBIP_DIR_OUT, UsbIpCommandHeader,
+    read_command_into, read_op_request, write_op_rep_devlist, write_op_rep_import,
+    write_ret_submit_into, write_ret_unlink,
 };
-use crate::ring::BYTES_PER_MS;
+use crate::ring::{BYTES_PER_MS, PcmRingBuffer};
+use crate::timer::HighResTimer;
 use crate::uac1::{ControlResponse, EndpointDirection, VirtualAudioDevice};
 
 /// Linux `-EPIPE` returned to stall unsupported control requests.
 const ERR_EPIPE: i32 = -32;
 /// Linux `-ENOENT` returned for `CMD_UNLINK` when no matching URB is queued.
 const ERR_ENOENT: i32 = -2;
+/// Baseline per-connection scratch buffer sizes (sized for normal ISO audio URBs).
+const SCRATCH_DATA_CAP: usize = BYTES_PER_MS * 16;
+const SCRATCH_ISO_CAP: usize = 32;
+const SCRATCH_WIRE_CAP: usize = SCRATCH_DATA_CAP + 512;
+/// Shrink oversized per-connection scratch buffers back to baseline after large transfers.
+const SCRATCH_SHRINK_DATA_THRESHOLD: usize = 64 * 1024;
+const SCRATCH_SHRINK_ISO_THRESHOLD: usize = 256;
+
+/// Hard upper bound on a single USB/IP capture IN allocation (64 KiB) to prevent
+/// local clients from exhausting memory via oversized `transfer_buffer_length` or ISO sums.
+const MAX_CAPTURE_IN_BYTES: usize = 64 * 1024;
+
+/// Validates capture IN ISO packet descriptors before allocating `in_buf`.
+///
+/// Rejects packets whose `offset + length` overflows or exceeds `transfer_buffer_length`,
+/// and rejects any packet sum exceeding `transfer_buffer_length` or `max_bytes`.
+fn validate_capture_iso_total_len(
+    transfer_buffer_length: u32,
+    iso_packets: &[IsoPacketDesc],
+    max_bytes: usize,
+) -> io::Result<usize> {
+    if (transfer_buffer_length as usize) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "capture transfer_buffer_length {transfer_buffer_length} exceeds cap {max_bytes}"
+            ),
+        ));
+    }
+    let max_transfer = transfer_buffer_length as usize;
+    let mut total: usize = 0;
+    for pkt in iso_packets {
+        let end = (pkt.offset as usize)
+            .checked_add(pkt.length as usize)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "capture ISO offset+length overflow",
+                )
+            })?;
+        if end > max_transfer {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "capture ISO packet range ({}..{end}) exceeds transfer length {max_transfer}",
+                    pkt.offset
+                ),
+            ));
+        }
+        total = total.checked_add(pkt.length as usize).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "capture ISO total length overflow",
+            )
+        })?;
+        if total > max_transfer {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("capture ISO total length {total} exceeds transfer length {max_transfer}"),
+            ));
+        }
+    }
+    Ok(total)
+}
+
+fn trim_scratch<T>(buf: &mut Vec<T>, baseline: usize, threshold: usize) {
+    if buf.capacity() > threshold {
+        buf.clear();
+        buf.shrink_to(baseline);
+    }
+}
 
 /// Live counters exposed by [`UsbIpServer::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,6 +253,7 @@ fn accept_loop(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_connection(
     mut stream: TcpStream,
     devices: &[Arc<Mutex<VirtualAudioDevice>>],
@@ -210,10 +284,16 @@ fn handle_connection(
             let Some(dev_arc) = found else {
                 return write_op_rep_import(&mut stream, None);
             };
-            let exported = dev_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .exported_device();
+            let (exported, direction, ring) = {
+                let dev = dev_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    dev.exported_device(),
+                    dev.config.direction,
+                    dev.ring.clone(),
+                )
+            };
             trace(&format!(
                 "OP_REQ_IMPORT busid={busid} -> sending OP_REP_IMPORT"
             ));
@@ -223,11 +303,19 @@ fn handle_connection(
 
             // Allow periodic shutdown checks during idle periods.
             let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let timer = HighResTimer::new();
             let mut next_iso_deadline: Option<Instant> = None;
             let mut logged_first_urb = false;
 
+            // Reusable per-connection scratch buffers (zero heap allocations per ISO URB).
+            let mut data_buf = Vec::with_capacity(SCRATCH_DATA_CAP);
+            let mut iso_buf = Vec::with_capacity(SCRATCH_ISO_CAP);
+            let mut in_buf = Vec::with_capacity(SCRATCH_DATA_CAP);
+            let mut reply_descs = Vec::with_capacity(SCRATCH_ISO_CAP);
+            let mut wire_buf = Vec::with_capacity(SCRATCH_WIRE_CAP);
+
             while !stop.load(Ordering::Relaxed) {
-                let cmd = match read_command(&mut stream) {
+                let cmd = match read_command_into(&mut stream, &mut data_buf, &mut iso_buf) {
                     Ok(c) => c,
                     Err(ref e)
                         if matches!(
@@ -241,10 +329,10 @@ fn handle_connection(
                 };
 
                 match cmd {
-                    UsbIpCommand::Unlink(unlink) => {
+                    UsbIpCommandHeader::Unlink(unlink) => {
                         write_ret_unlink(&mut stream, unlink, ERR_ENOENT)?;
                     }
-                    UsbIpCommand::Submit(submit) => {
+                    UsbIpCommandHeader::Submit(submit) => {
                         stats.urbs_handled.fetch_add(1, Ordering::Relaxed);
                         if !logged_first_urb {
                             logged_first_urb = true;
@@ -254,18 +342,48 @@ fn handle_connection(
                             ));
                         }
                         if submit.ep == 0 {
-                            handle_control_urb(&mut stream, dev_arc, &submit)?;
-                        } else {
-                            handle_iso_urb(
+                            handle_control_urb(
                                 &mut stream,
                                 dev_arc,
                                 &submit,
+                                &data_buf,
+                                &mut wire_buf,
+                            )?;
+                        } else {
+                            handle_iso_urb(
+                                &mut stream,
+                                direction,
+                                &ring,
+                                &submit,
+                                &data_buf,
+                                &iso_buf,
                                 stats,
+                                &timer,
                                 &mut next_iso_deadline,
+                                &mut in_buf,
+                                &mut reply_descs,
+                                &mut wire_buf,
                             )?;
                         }
                     }
                 }
+                trim_scratch(
+                    &mut data_buf,
+                    SCRATCH_DATA_CAP,
+                    SCRATCH_SHRINK_DATA_THRESHOLD,
+                );
+                trim_scratch(&mut in_buf, SCRATCH_DATA_CAP, SCRATCH_SHRINK_DATA_THRESHOLD);
+                trim_scratch(
+                    &mut wire_buf,
+                    SCRATCH_WIRE_CAP,
+                    SCRATCH_SHRINK_DATA_THRESHOLD,
+                );
+                trim_scratch(&mut iso_buf, SCRATCH_ISO_CAP, SCRATCH_SHRINK_ISO_THRESHOLD);
+                trim_scratch(
+                    &mut reply_descs,
+                    SCRATCH_ISO_CAP,
+                    SCRATCH_SHRINK_ISO_THRESHOLD,
+                );
             }
             Ok(())
         }
@@ -275,7 +393,9 @@ fn handle_connection(
 fn handle_control_urb(
     stream: &mut TcpStream,
     dev_arc: &Arc<Mutex<VirtualAudioDevice>>,
-    submit: &CmdSubmit,
+    submit: &CmdSubmitHeader,
+    data_buf: &[u8],
+    wire_buf: &mut Vec<u8>,
 ) -> io::Result<()> {
     let resp = dev_arc
         .lock()
@@ -283,14 +403,15 @@ fn handle_control_urb(
         .handle_control(
             submit.setup,
             submit.transfer_buffer_length as usize,
-            &submit.data,
+            data_buf,
         );
 
     match resp {
         ControlResponse::Data(data) => {
             let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
-            write_ret_submit(
+            write_ret_submit_into(
                 stream,
+                wire_buf,
                 submit.seqnum,
                 submit.devid,
                 submit.direction,
@@ -310,8 +431,9 @@ fn handle_control_urb(
             } else {
                 0
             };
-            write_ret_submit(
+            write_ret_submit_into(
                 stream,
+                wire_buf,
                 submit.seqnum,
                 submit.devid,
                 submit.direction,
@@ -325,8 +447,9 @@ fn handle_control_urb(
                 &[],
             )
         }
-        ControlResponse::Stall => write_ret_submit(
+        ControlResponse::Stall => write_ret_submit_into(
             stream,
+            wire_buf,
             submit.seqnum,
             submit.devid,
             submit.direction,
@@ -342,62 +465,53 @@ fn handle_control_urb(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn handle_iso_urb(
     stream: &mut TcpStream,
-    dev_arc: &Arc<Mutex<VirtualAudioDevice>>,
-    submit: &CmdSubmit,
+    direction: EndpointDirection,
+    ring: &PcmRingBuffer,
+    submit: &CmdSubmitHeader,
+    data_buf: &[u8],
+    iso_packets: &[IsoPacketDesc],
     stats: &Arc<AtomicStats>,
+    timer: &HighResTimer,
     next_deadline: &mut Option<Instant>,
+    in_buf: &mut Vec<u8>,
+    reply_descs: &mut Vec<IsoPacketDesc>,
+    wire_buf: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let pkt_count = submit.iso_packets.len();
+    let pkt_count = iso_packets.len();
     stats
         .iso_packets_handled
         .fetch_add(pkt_count as u64, Ordering::Relaxed);
 
     // Pace isochronous completions at exact 1 ms per Full-Speed packet using a
-    // monotonic deadline so `usbaudio.sys` sees steady 48 kHz timing even when
-    // the OS sleep timer granularity is coarse (e.g. 15.6 ms on Windows).
+    // Windows high-resolution waitable timer (sub-ms accuracy, zero busy-spin CPU).
     if pkt_count > 0 {
         let now = Instant::now();
         let min_base = now.checked_sub(Duration::from_millis(24)).unwrap_or(now);
         let target =
             next_deadline.unwrap_or(now).max(min_base) + Duration::from_millis(pkt_count as u64);
-        if target > now {
-            let remaining = target - now;
-            if remaining > Duration::from_millis(2) {
-                thread::sleep(remaining.saturating_sub(Duration::from_millis(2)));
-            }
-            while Instant::now() < target {
-                thread::yield_now();
-            }
-        }
+        timer.sleep_until(target);
         *next_deadline = Some(target);
     }
 
-    let dev = dev_arc
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let direction = dev.config.direction;
-    let ring = dev.ring.clone();
-    drop(dev);
-
-    let mut reply_descs: Vec<IsoPacketDesc> = Vec::with_capacity(pkt_count);
-    let mut in_buf = Vec::new();
+    reply_descs.clear();
+    reply_descs.reserve(pkt_count);
+    in_buf.clear();
     let mut total_actual = 0u32;
 
     if submit.direction == USBIP_DIR_OUT && direction == EndpointDirection::Render {
         if pkt_count == 0 {
-            ring.push(&submit.data);
-            total_actual = u32::try_from(submit.data.len()).unwrap_or(u32::MAX);
+            ring.push(data_buf);
+            total_actual = u32::try_from(data_buf.len()).unwrap_or(u32::MAX);
         } else {
-            for pkt in &submit.iso_packets {
+            let mut ranges = iso_packets.iter().filter_map(|pkt| {
                 let start = pkt.offset as usize;
                 let end = start
                     .saturating_add(pkt.length as usize)
-                    .min(submit.data.len());
+                    .min(data_buf.len());
                 if start < end {
-                    ring.push(&submit.data[start..end]);
                     let len = u32::try_from(end - start).unwrap_or(u32::MAX);
                     total_actual = total_actual.saturating_add(len);
                     reply_descs.push(IsoPacketDesc {
@@ -406,6 +520,7 @@ fn handle_iso_urb(
                         actual_length: len,
                         status: 0,
                     });
+                    Some((start, end))
                 } else {
                     reply_descs.push(IsoPacketDesc {
                         offset: pkt.offset,
@@ -413,24 +528,39 @@ fn handle_iso_urb(
                         actual_length: 0,
                         status: 0,
                     });
+                    None
                 }
-            }
+            });
+            ring.push_ranges(data_buf, &mut ranges);
         }
         stats
             .audio_bytes_received
             .fetch_add(u64::from(total_actual), Ordering::Relaxed);
     } else if submit.direction == USBIP_DIR_IN && direction == EndpointDirection::Capture {
         if pkt_count == 0 {
-            let len = (submit.transfer_buffer_length as usize).max(BYTES_PER_MS);
+            let requested = submit.transfer_buffer_length as usize;
+            if requested > MAX_CAPTURE_IN_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "capture transfer_buffer_length {requested} exceeds cap {MAX_CAPTURE_IN_BYTES}"
+                    ),
+                ));
+            }
+            let len = requested.max(BYTES_PER_MS);
             in_buf.resize(len, 0);
-            ring.pop(&mut in_buf);
+            ring.pop(in_buf);
             total_actual = u32::try_from(len).unwrap_or(u32::MAX);
         } else {
-            for pkt in &submit.iso_packets {
-                let len = pkt.length as usize;
-                let start = in_buf.len();
-                in_buf.resize(start + len, 0);
-                ring.pop(&mut in_buf[start..start + len]);
+            let total_len = validate_capture_iso_total_len(
+                submit.transfer_buffer_length,
+                iso_packets,
+                MAX_CAPTURE_IN_BYTES,
+            )?;
+            in_buf.resize(total_len, 0);
+            // Pop all ISO packets for this URB under a single mutex lock.
+            ring.pop(in_buf);
+            for pkt in iso_packets {
                 total_actual = total_actual.saturating_add(pkt.length);
                 reply_descs.push(IsoPacketDesc {
                     offset: pkt.offset,
@@ -444,7 +574,7 @@ fn handle_iso_urb(
             .audio_bytes_sent
             .fetch_add(u64::from(total_actual), Ordering::Relaxed);
     } else {
-        for pkt in &submit.iso_packets {
+        for pkt in iso_packets {
             reply_descs.push(IsoPacketDesc {
                 offset: pkt.offset,
                 length: pkt.length,
@@ -454,8 +584,9 @@ fn handle_iso_urb(
         }
     }
 
-    write_ret_submit(
+    write_ret_submit_into(
         stream,
+        wire_buf,
         submit.seqnum,
         submit.devid,
         submit.direction,
@@ -465,7 +596,71 @@ fn handle_iso_urb(
         submit.start_frame,
         submit.number_of_packets,
         0,
-        &in_buf,
-        &reply_descs,
+        in_buf,
+        reply_descs,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_scratch_keeps_normal_capacity_and_shrinks_oversized_buffers() {
+        let mut normal = Vec::<u8>::with_capacity(SCRATCH_DATA_CAP);
+        let normal_cap = normal.capacity();
+        trim_scratch(&mut normal, SCRATCH_DATA_CAP, SCRATCH_SHRINK_DATA_THRESHOLD);
+        assert_eq!(normal.capacity(), normal_cap);
+
+        let mut large = vec![0u8; 512 * 1024];
+        trim_scratch(&mut large, SCRATCH_DATA_CAP, SCRATCH_SHRINK_DATA_THRESHOLD);
+        assert_eq!(large, [] as [u8; 0]);
+        assert!(large.capacity() < 512 * 1024);
+    }
+
+    #[test]
+    fn rejects_oversized_iso_capture_packet_sum_before_allocating() {
+        let valid = [
+            IsoPacketDesc {
+                offset: 0,
+                length: 192,
+                actual_length: 0,
+                status: 0,
+            },
+            IsoPacketDesc {
+                offset: 192,
+                length: 192,
+                actual_length: 0,
+                status: 0,
+            },
+        ];
+        assert_eq!(
+            validate_capture_iso_total_len(384, &valid, MAX_CAPTURE_IN_BYTES).unwrap(),
+            384
+        );
+
+        let oversized_sum = [
+            IsoPacketDesc {
+                offset: 0,
+                length: 256,
+                actual_length: 0,
+                status: 0,
+            },
+            IsoPacketDesc {
+                offset: 0,
+                length: 256,
+                actual_length: 0,
+                status: 0,
+            },
+        ];
+        assert!(validate_capture_iso_total_len(384, &oversized_sum, MAX_CAPTURE_IN_BYTES).is_err());
+
+        let overflow = [IsoPacketDesc {
+            offset: u32::MAX - 4,
+            length: 16,
+            actual_length: 0,
+            status: 0,
+        }];
+        assert!(validate_capture_iso_total_len(u32::MAX, &overflow, MAX_CAPTURE_IN_BYTES).is_err());
+    }
 }

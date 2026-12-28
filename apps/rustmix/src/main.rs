@@ -1096,7 +1096,7 @@ fn draw_nav_item(
     selected: bool,
     expanded: bool,
     tokens: FluentTokens,
-    accent: egui::Color32,
+    _accent: egui::Color32,
 ) -> bool {
     let height = 34.0_f32;
     let width = ui.available_width();
@@ -1105,11 +1105,6 @@ fn draw_nav_item(
 
     if selected {
         painter.rect_filled(rect, RADIUS_CONTROL, tokens.subtle_hover);
-        let pill = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 2.0, rect.center().y),
-            egui::vec2(3.0, 16.0),
-        );
-        painter.rect_filled(pill, 1.5, accent);
     } else if resp.hovered() {
         painter.rect_filled(
             rect,

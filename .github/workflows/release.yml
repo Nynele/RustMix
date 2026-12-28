@@ -29,15 +29,22 @@ jobs:
       - name: Resolve installer version
         id: version
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.version }}" -ne "") {
-            $ver = "${{ inputs.version }}"
+          if ($env:EVENT_NAME -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $ver = $env:INPUT_VERSION.Trim()
           }
-          elseif ("${{ github.ref_name }}" -match '^v?(\d+\.\d+\.\d+)') {
+          elseif ($env:REF_NAME -match '^v?(\d+\.\d+\.\d+)') {
             $ver = $matches[1]
           }
           else {
             $ver = "0.1.0"
+          }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid resolved version: $ver"
           }
           echo "app_version=$ver" >> $env:GITHUB_OUTPUT
           echo "Resolved version: $ver"
@@ -68,27 +75,27 @@ jobs:
 
       - name: Build RustMix-Setup.exe (NSIS)
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File installer/build-installer.ps1 `
-            -Version "${{ steps.version.outputs.app_version }}" `
-            -ReleaseDir "target/release" `
-            -DownloadUsbipIfMissing `
-            -OutFile "installer/dist/RustMix-Setup.exe"
+            -Version "$env:APP_VERSION" `
+            -SkipBuild
 
       - name: Generate SHA-256 checksum
         shell: pwsh
         run: |
-          $hash = (Get-FileHash -LiteralPath "installer/dist/RustMix-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  RustMix-Setup.exe" | Set-Content -Path "installer/dist/RustMix-Setup.exe.sha256" -Encoding ASCII
-          Get-Content "installer/dist/RustMix-Setup.exe.sha256"
+          $hash = (Get-FileHash -LiteralPath "installer/out/RustMix-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  RustMix-Setup.exe" | Set-Content -Path "installer/out/RustMix-Setup.exe.sha256" -Encoding ASCII
+          Get-Content "installer/out/RustMix-Setup.exe.sha256"
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: RustMix-Setup-x64
           path: |
-            installer/dist/RustMix-Setup.exe
-            installer/dist/RustMix-Setup.exe.sha256
+            installer/out/RustMix-Setup.exe
+            installer/out/RustMix-Setup.exe.sha256
           if-no-files-found: error
 
       - name: Attach installer to GitHub Release (on tag push)
@@ -96,7 +103,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            installer/dist/RustMix-Setup.exe
-            installer/dist/RustMix-Setup.exe.sha256
+            installer/out/RustMix-Setup.exe
+            installer/out/RustMix-Setup.exe.sha256
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true

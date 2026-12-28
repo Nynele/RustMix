@@ -1,5 +1,5 @@
 ; RustMix NSIS Installer Script (Unicode, DPI-aware, MUI2)
-; License: PolyForm Noncommercial License 1.0.0
+; License: GNU General Public License v3.0 only (GPL-3.0-only)
 ; Bundles:
 ;   - rustmix-winui.exe + self-contained Windows App SDK runtime
 ;   - Unmodified, Authenticode-signed usbip-win2 (v.0.9.8.1) with BSD 2-Clause notice
@@ -47,7 +47,7 @@ SetCompressor /SOLID lzma
 ManifestDPIAware true
 ShowInstDetails show
 ShowUninstDetails show
-BrandingText "${APP_NAME} ${APP_VERSION} - PolyForm Noncommercial 1.0.0"
+BrandingText "${APP_NAME} ${APP_VERSION} - GPL-3.0-only"
 
 ; Windows PE Version Information
 VIProductVersion "${APP_VI_VERSION}"
@@ -79,7 +79,7 @@ VIAddVersionKey /LANG=1033 "OriginalFilename" "RustMix-Setup.exe"
 !define MUI_WELCOMEPAGE_TEXT "This wizard will install ${APP_NAME} ${APP_VERSION}, a native Windows audio mixer with per-channel routing, DSP, EQ, and virtual audio devices.$\r$\n$\r$\nIncluded in this installer:$\r$\n  - ${APP_NAME} (self-contained Windows App SDK runtime)$\r$\n  - Unmodified, signed usbip-win2 ${USBIP_VERSION} (BSD 2-Clause)$\r$\n$\r$\nClick Next to continue."
 
 ; License Page Copy
-!define MUI_LICENSEPAGE_TEXT_TOP "Please review the PolyForm Noncommercial License 1.0.0 before installing ${APP_NAME}."
+!define MUI_LICENSEPAGE_TEXT_TOP "Please review the GNU General Public License v3.0 (GPL-3.0-only) before installing ${APP_NAME}."
 !define MUI_LICENSEPAGE_CHECKBOX
 
 ; Finish Page Options
@@ -180,7 +180,7 @@ Section "${APP_NAME} (required)" SecCore
   File "${ROOT_DIR}\LICENSE"
   File "${ROOT_DIR}\THIRD_PARTY_NOTICES.md"
   File "/oname=icon.ico" "${ROOT_DIR}\assets\icon.ico"
-  File "${ROOT_DIR}\installer\detach-rustmix.ps1"
+  File "${ROOT_DIR}\installer\detach-rustmix-devices.ps1"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -290,7 +290,7 @@ Section "Uninstall"
 
 detach_devices:
   DetailPrint "Detaching ${APP_NAME} virtual USB/IP devices (1209:524*)..."
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\detach-rustmix.ps1"'
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\detach-rustmix-devices.ps1"'
   Goto after_detach
 
 skip_detach:
