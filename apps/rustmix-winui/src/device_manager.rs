@@ -441,6 +441,22 @@ impl DeviceManagerState {
         self.move_priority_to_target(channel, name, &target_name);
     }
 
+    /// Promote a non-excluded physical device to the front of `channel`'s priority list
+    /// so manual selections stick across restarts even when `auto_switch_fallback` is enabled.
+    pub fn promote_priority(&mut self, channel: ChannelId, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || is_virtual_rustmix_device(trimmed) || self.is_excluded(trimmed) {
+            return;
+        }
+        let list = self.channel_priority.entry(channel).or_default();
+        if let Some(pos) = list.iter().position(|n| n.eq_ignore_ascii_case(trimmed)) {
+            let item = list.remove(pos);
+            list.insert(0, item);
+        } else {
+            list.insert(0, trimmed.to_owned());
+        }
+    }
+
     /// Choose the highest-priority connected, non-excluded physical device for `channel`.
     pub fn resolve_best_device(
         &self,
