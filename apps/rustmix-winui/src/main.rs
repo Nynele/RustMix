@@ -74,11 +74,11 @@ use virtual_bridge::{
 use windows_reactor::{
     App, Application, ApplicationContext, ApplicationView, ApplicationViewContext, Border, Button,
     Canvas, Color, Component, ComponentContext, CornerRadius, Ellipse, FontIcon, Grid, GridLength,
-    HorizontalAlignment, Image, InputSystemCursorShape, Key, Line, LocalSender, Menu, MenuItem,
-    NotifyIcon, Orientation, PointerEventInfo, Rectangle, ScreenPoint, ScrollBarVisibility,
-    ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextBox,
-    TextWrapping, TitleBar, VerticalAlignment, View, ViewContext, WindowTheme,
-    WindowTitleBarHeight, WindowVisuals,
+    HorizontalAlignment, Image, InputModifiers, InputSystemCursorShape, Key, KeyEventInfo, Line,
+    LocalSender, Menu, MenuItem, NotifyIcon, Orientation, PointerEventInfo, Rectangle,
+    RoutedCallback, ScreenPoint, ScrollBarVisibility, ScrollViewer, Slider, StackPanel,
+    SystemBackdrop, TextAlignment, TextBlock, TextBox, TextWrapping, TitleBar, VerticalAlignment,
+    View, ViewContext, VirtualKey, WindowTheme, WindowTitleBarHeight, WindowVisuals,
 };
 
 const DEFAULT_ACCENT: [u8; 3] = [245, 148, 66];
@@ -451,6 +451,139 @@ struct DmDragState {
     start_y: f64,
 }
 
+/// Active pointer drag state for the shared `build_accent_slider` control.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SliderDragState {
+    slider_id: u64,
+    pointer_id: u32,
+}
+
+/// Stable identifier for a slider across re-renders while its label readout updates.
+fn slider_drag_id(header: &str, min: f64, max: f64, track_w: f64) -> u64 {
+    let prefix = header.split([':', '·']).next().unwrap_or(header).trim();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in prefix.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for word in [min.to_bits(), max.to_bits(), track_w.to_bits()] {
+        for byte in word.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Maps an element-local pointer X position (DIPs) to a clamped slider value.
+fn slider_x_to_value(x: f64, track_w: f64, min: f64, max: f64) -> f64 {
+    let range = (max - min).max(1e-6);
+    let frac = (x / track_w.max(1.0)).clamp(0.0, 1.0);
+    min + frac * range
+}
+
+/// Computes the next slider value for keyboard navigation, returning `None` for unhandled keys.
+fn slider_key_step(
+    key: VirtualKey,
+    modifiers: InputModifiers,
+    value: f64,
+    min: f64,
+    max: f64,
+) -> Option<f64> {
+    let range = (max - min).max(1e-6);
+    let step = if modifiers.contains(InputModifiers::SHIFT) {
+        range * 0.01
+    } else {
+        range * 0.05
+    };
+    let big_step = range * 0.1;
+    let next = match key {
+        VirtualKey::LEFT | VirtualKey::DOWN => value - step,
+        VirtualKey::RIGHT | VirtualKey::UP => value + step,
+        VirtualKey::PAGE_DOWN => value - big_step,
+        VirtualKey::PAGE_UP => value + big_step,
+        VirtualKey::HOME => min,
+        VirtualKey::END => max,
+        _ => return None,
+    };
+    Some(next.clamp(min, max))
+}
+
+#[cfg(test)]
+mod slider_tests {
+    use super::*;
+
+    #[test]
+    fn slider_x_to_value_clamps_outside_track_bounds() {
+        assert!((slider_x_to_value(-50.0, 340.0, 0.0, 100.0) - 0.0).abs() < 1e-9);
+        assert!((slider_x_to_value(0.0, 340.0, 0.0, 100.0) - 0.0).abs() < 1e-9);
+        assert!((slider_x_to_value(170.0, 340.0, 0.0, 100.0) - 50.0).abs() < 1e-9);
+        assert!((slider_x_to_value(340.0, 340.0, 0.0, 100.0) - 100.0).abs() < 1e-9);
+        assert!((slider_x_to_value(600.0, 340.0, 0.0, 100.0) - 100.0).abs() < 1e-9);
+        // Negative range (Noise gate threshold -80..-20 dB)
+        assert!((slider_x_to_value(0.0, 490.0, -80.0, -20.0) - (-80.0)).abs() < 1e-9);
+        assert!((slider_x_to_value(245.0, 490.0, -80.0, -20.0) - (-50.0)).abs() < 1e-9);
+        assert!((slider_x_to_value(999.0, 490.0, -80.0, -20.0) - (-20.0)).abs() < 1e-9);
+        // Zero-width track stays safe
+        assert!((slider_x_to_value(10.0, 0.0, 0.0, 12.0) - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn slider_drag_id_is_stable_across_value_updates_and_distinct_by_range() {
+        let a1 = slider_drag_id("Distance:  20", 0.0, 100.0, 340.0);
+        let a2 = slider_drag_id("Distance:  85", 0.0, 100.0, 340.0);
+        assert_eq!(a1, a2);
+
+        let eq_gain = slider_drag_id("Gain  ·  +1.5 dB", -12.0, 12.0, 220.0);
+        let eq_gain_moved = slider_drag_id("Gain  ·  -3.0 dB", -12.0, 12.0, 220.0);
+        let boost_gain = slider_drag_id("Gain:  3.0 dB", 0.0, 12.0, 420.0);
+        assert_eq!(eq_gain, eq_gain_moved);
+        assert_ne!(eq_gain, boost_gain);
+    }
+
+    #[test]
+    fn slider_key_step_handles_arrows_shift_pages_home_end_and_clamping() {
+        let none = InputModifiers::NONE;
+        let shift = InputModifiers::SHIFT;
+        assert_eq!(
+            slider_key_step(VirtualKey::RIGHT, none, 50.0, 0.0, 100.0),
+            Some(55.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::UP, none, 50.0, 0.0, 100.0),
+            Some(55.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::LEFT, none, 50.0, 0.0, 100.0),
+            Some(45.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::DOWN, shift, 50.0, 0.0, 100.0),
+            Some(49.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::PAGE_UP, none, 95.0, 0.0, 100.0),
+            Some(100.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::PAGE_DOWN, none, 5.0, 0.0, 100.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::HOME, none, 50.0, -80.0, -20.0),
+            Some(-80.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::END, none, 50.0, -80.0, -20.0),
+            Some(-20.0)
+        );
+        assert_eq!(
+            slider_key_step(VirtualKey::TAB, none, 50.0, 0.0, 100.0),
+            None
+        );
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Msg {
     Noop,
@@ -693,6 +826,7 @@ struct RustMixWinUi {
     hovered_update_dismiss: bool,
     open_dropdown: Option<(DropdownId, f64, f64, f64, f64)>,
     hovered_dropdown_item: Option<usize>,
+    slider_drag: Rc<RefCell<Option<SliderDragState>>>,
     config: WinUiConfig,
     updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
 }
@@ -3492,14 +3626,15 @@ impl RustMixWinUi {
         let left_w = (t * track_w).clamp(0.0, track_w);
         let right_w = (track_w - left_w).max(0.0);
         let thumb_x = (left_w - 8.0).clamp(0.0, (track_w - 16.0).max(0.0));
+        let header_text = header.into();
+        let slider_id = slider_drag_id(&header_text, min, max, track_w);
 
-        let pick = move |x: f64| -> Msg {
-            if !enabled {
-                return Msg::Noop;
-            }
-            let frac = (x / track_w.max(1.0)).clamp(0.0, 1.0);
-            on_change(min + frac * range)
-        };
+        let drag_down = Rc::clone(&self.slider_drag);
+        let drag_move = Rc::clone(&self.slider_drag);
+        let drag_up = Rc::clone(&self.slider_drag);
+        let drag_lost = Rc::clone(&self.slider_drag);
+        let drag_cancel = Rc::clone(&self.slider_drag);
+        let key_cb = ctx.callback(move |v: f64| on_change(v));
 
         let bar = Border::new()
             .width(track_w)
@@ -3511,7 +3646,81 @@ impl RustMixWinUi {
                 b: 0,
             })
             .pointer_cursor(InputSystemCursorShape::Arrow)
-            .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| pick(ev.x)))
+            .capture_pointer_on_press(enabled)
+            .is_tab_stop(enabled)
+            .allow_focus_on_interaction(enabled)
+            .focus_on_pointer_release(enabled)
+            .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
+                if !enabled || ev.is_right_button_pressed || ev.is_middle_button_pressed {
+                    if !enabled {
+                        let mut slot = drag_down.borrow_mut();
+                        if slot.is_some_and(|d| d.slider_id == slider_id) {
+                            *slot = None;
+                        }
+                    }
+                    return Msg::Noop;
+                }
+                *drag_down.borrow_mut() = Some(SliderDragState {
+                    slider_id,
+                    pointer_id: ev.pointer_id,
+                });
+                on_change(slider_x_to_value(ev.x, track_w, min, max))
+            }))
+            .on_pointer_moved(ctx.callback(move |ev: PointerEventInfo| {
+                let is_active = *drag_move.borrow()
+                    == Some(SliderDragState {
+                        slider_id,
+                        pointer_id: ev.pointer_id,
+                    });
+                if !is_active {
+                    return Msg::Noop;
+                }
+                if !enabled || !ev.is_left_button_pressed {
+                    *drag_move.borrow_mut() = None;
+                    return Msg::Noop;
+                }
+                on_change(slider_x_to_value(ev.x, track_w, min, max))
+            }))
+            .on_pointer_released(ctx.callback(move |ev: PointerEventInfo| {
+                let mut slot = drag_up.borrow_mut();
+                if *slot
+                    == Some(SliderDragState {
+                        slider_id,
+                        pointer_id: ev.pointer_id,
+                    })
+                {
+                    *slot = None;
+                    if enabled {
+                        return on_change(slider_x_to_value(ev.x, track_w, min, max));
+                    }
+                }
+                Msg::Noop
+            }))
+            .on_pointer_capture_lost(ctx.callback(move |()| {
+                let mut slot = drag_lost.borrow_mut();
+                if slot.is_some_and(|d| d.slider_id == slider_id) {
+                    *slot = None;
+                }
+                Msg::Noop
+            }))
+            .on_pointer_canceled(ctx.callback(move |()| {
+                let mut slot = drag_cancel.borrow_mut();
+                if slot.is_some_and(|d| d.slider_id == slider_id) {
+                    *slot = None;
+                }
+                Msg::Noop
+            }))
+            .on_preview_key_down(RoutedCallback::new(move |ev: KeyEventInfo| {
+                if !enabled {
+                    return false;
+                }
+                if let Some(next) = slider_key_step(ev.key, ev.modifiers, value, min, max) {
+                    key_cb.call(next);
+                    true
+                } else {
+                    false
+                }
+            }))
             .content(
                 Canvas::new()
                     .width(track_w)
@@ -3551,7 +3760,7 @@ impl RustMixWinUi {
             .opacity(if enabled { 1.0 } else { 0.55 })
             .children((
                 TextBlock::new()
-                    .text(header.into())
+                    .text(header_text)
                     .font_size(12.0)
                     .foreground(self.muted_text()),
                 bar,
@@ -6360,6 +6569,7 @@ impl Component for RustMixWinUi {
             hovered_update_dismiss: false,
             open_dropdown: None,
             hovered_dropdown_item: None,
+            slider_drag: Rc::new(RefCell::new(None)),
             config,
             updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
         };
