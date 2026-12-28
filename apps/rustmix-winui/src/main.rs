@@ -882,7 +882,8 @@ impl RustMixWinUi {
         let Some(audio) = self.audio.as_ref() else {
             return;
         };
-        let mut refreshed_any = false;
+        let mut playback_ok = false;
+        let mut capture_ok = false;
 
         if let Ok(all_devices) = audio.list_devices() {
             // Keep only real physical outputs in ComboBoxes so virtual RustMix devices
@@ -943,7 +944,7 @@ impl RustMixWinUi {
                 }
             }
             self.devices = devices;
-            refreshed_any = true;
+            playback_ok = true;
             // All-endpoint bus metadata merge runs once after both playback and capture
             // lists have been refreshed below (avoids duplicate COM enumeration).
         }
@@ -995,27 +996,34 @@ impl RustMixWinUi {
                 }
             }
             self.capture_devices = capture;
-            refreshed_any = true;
+            capture_ok = true;
         }
 
-        if refreshed_any {
-            let live_playback_names: Vec<String> =
-                self.devices.iter().map(|d| d.name.clone()).collect();
-            let live_capture_names: Vec<String> = self
-                .capture_devices
-                .iter()
-                .map(|d| d.name.clone())
-                .collect();
-            self.config
-                .device_manager
-                .sync_connected_devices(&live_playback_names, &live_capture_names);
+        if playback_ok || capture_ok {
+            let live_playback_names: Option<Vec<String>> =
+                playback_ok.then(|| self.devices.iter().map(|d| d.name.clone()).collect());
+            let live_capture_names: Option<Vec<String>> = capture_ok.then(|| {
+                self.capture_devices
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .collect()
+            });
+            self.config.device_manager.sync_connected_devices_partial(
+                live_playback_names.as_deref(),
+                live_capture_names.as_deref(),
+            );
             // Also merge ALL Windows endpoint states (incl. disconnected/non-present Bluetooth devices)
-            // with bus/interface metadata for accurate Windows-style connector icons.
-            let all_pb = rustmix_audio::enumerate_all_endpoints_with_bus(false).unwrap_or_default();
-            let all_cap = rustmix_audio::enumerate_all_endpoints_with_bus(true).unwrap_or_default();
+            // with bus/interface metadata for accurate Windows-style connector icons, only for
+            // the flow(s) that refreshed successfully.
+            let all_pb = playback_ok
+                .then(|| rustmix_audio::enumerate_all_endpoints_with_bus(false).ok())
+                .flatten();
+            let all_cap = capture_ok
+                .then(|| rustmix_audio::enumerate_all_endpoints_with_bus(true).ok())
+                .flatten();
             self.config
                 .device_manager
-                .merge_all_endpoints_with_bus(&all_pb, &all_cap);
+                .merge_endpoints_with_bus_partial(all_pb.as_deref(), all_cap.as_deref());
         }
 
         if let Ok(status) = audio.check_rustmix_defaults() {

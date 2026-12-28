@@ -287,13 +287,40 @@ impl PcmSink for WasapiSinkAdapter {
     }
 }
 
-const CAPTURE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+const CAPTURE_RETRY_BASE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+const CAPTURE_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn capture_retry_backoff(failed_attempts: u32) -> std::time::Duration {
+    if failed_attempts == 0 {
+        return std::time::Duration::ZERO;
+    }
+    let shift = failed_attempts.saturating_sub(1).min(6);
+    CAPTURE_RETRY_BASE_BACKOFF
+        .saturating_mul(1u32 << shift)
+        .min(CAPTURE_RETRY_MAX_BACKOFF)
+}
+
+fn record_capture_failure(
+    failed_id: &mut Option<String>,
+    failed_attempts: &mut u32,
+    id: String,
+) -> bool {
+    if failed_id.as_deref() == Some(id.as_str()) {
+        *failed_attempts = failed_attempts.saturating_add(1);
+        false
+    } else {
+        *failed_id = Some(id);
+        *failed_attempts = 1;
+        true
+    }
+}
 
 struct WasapiSourceAdapter {
     stream: Option<AudioCaptureStream>,
     active_id: String,
     active_name: String,
     failed_id: Option<String>,
+    failed_attempts: u32,
     target: Arc<Mutex<Option<(String, String)>>>,
     target_version: Arc<AtomicU64>,
     seen_version: u64,
@@ -306,28 +333,31 @@ fn reconcile_capture_switch<S>(
     active_id: &mut String,
     active_name: &mut String,
     failed_id: &mut Option<String>,
+    failed_attempts: &mut u32,
     seen_version: &mut u64,
     last_retry: &mut std::time::Instant,
     ver: u64,
     desired: Option<(String, String)>,
     now: std::time::Instant,
     open: impl FnOnce(&str) -> Result<S, String>,
-) {
+) -> bool {
     let Some((id, name)) = desired else {
         *seen_version = ver;
         *failed_id = None;
-        return;
+        *failed_attempts = 0;
+        return false;
     };
     if id == *active_id && stream.is_some() {
         *seen_version = ver;
         *failed_id = None;
-        return;
+        *failed_attempts = 0;
+        return false;
     }
-    // Backoff prevents hammering WASAPI + disk logging every tick if a mic fails to open.
+    // Exponential backoff prevents hammering WASAPI if a mic stays unavailable.
     if failed_id.as_deref() == Some(id.as_str())
-        && now.saturating_duration_since(*last_retry) < CAPTURE_RETRY_BACKOFF
+        && now.saturating_duration_since(*last_retry) < capture_retry_backoff(*failed_attempts)
     {
-        return;
+        return false;
     }
     *last_retry = now;
     match open(&id) {
@@ -336,16 +366,22 @@ fn reconcile_capture_switch<S>(
             *active_id = id;
             *active_name = name;
             *failed_id = None;
+            *failed_attempts = 0;
             *seen_version = ver;
             *stream = Some(new_stream);
+            false
         }
         Err(err) => {
             // Preserve the currently open stream's identity and keep the requested target
-            // pending so later ticks retry once backoff elapses.
-            *failed_id = Some(id);
-            bridge_log(&format!(
-                "[bridge] failed to open capture \"{name}\": {err}"
-            ));
+            // pending so later ticks retry with exponential backoff. Log only on the first
+            // failure per target ID to avoid disk/CPU log spam.
+            let should_log = record_capture_failure(failed_id, failed_attempts, id);
+            if should_log {
+                bridge_log(&format!(
+                    "[bridge] failed to open capture \"{name}\": {err}"
+                ));
+            }
+            should_log
         }
     }
 }
@@ -375,6 +411,7 @@ impl WasapiSourceAdapter {
             &mut self.active_id,
             &mut self.active_name,
             &mut self.failed_id,
+            &mut self.failed_attempts,
             &mut self.seen_version,
             &mut self.last_retry,
             ver,
@@ -759,11 +796,13 @@ where
             }
         };
         let failed_id = stream.is_none().then(|| id.clone());
+        let failed_attempts = u32::from(stream.is_none());
         Some(Box::new(WasapiSourceAdapter {
             stream,
             active_id: id,
             active_name: name,
             failed_id,
+            failed_attempts,
             target: Arc::clone(&dsp_controls.target_mic),
             target_version: Arc::clone(&dsp_controls.mic_target_version),
             seen_version: dsp_controls.mic_target_version.load(Ordering::Acquire),
@@ -1055,21 +1094,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_capture_switch_preserves_open_stream_and_retries_after_backoff() {
+    fn failed_capture_switch_preserves_open_stream_uses_exp_backoff_and_logs_once() {
+        assert_eq!(capture_retry_backoff(0), std::time::Duration::ZERO);
+        assert_eq!(
+            capture_retry_backoff(1),
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(capture_retry_backoff(2), std::time::Duration::from_secs(1));
+        assert_eq!(capture_retry_backoff(3), std::time::Duration::from_secs(2));
+        assert_eq!(capture_retry_backoff(4), std::time::Duration::from_secs(4));
+        assert_eq!(capture_retry_backoff(5), std::time::Duration::from_secs(8));
+        assert_eq!(capture_retry_backoff(6), std::time::Duration::from_secs(16));
+        assert_eq!(capture_retry_backoff(7), std::time::Duration::from_secs(30));
+        assert_eq!(
+            capture_retry_backoff(99),
+            std::time::Duration::from_secs(30)
+        );
+
         let t0 = std::time::Instant::now();
         let mut stream = Some("stream-a");
         let mut active_id = "id-a".to_owned();
         let mut active_name = "Mic A".to_owned();
         let mut failed_id = None;
+        let mut failed_attempts = 0u32;
         let mut seen_version = 0u64;
         let mut last_retry = t0;
 
-        // First attempt to switch to B fails: A stays active and target version stays pending.
-        reconcile_capture_switch(
+        // First failure for B: logs once, backoff = 500 ms.
+        let logged = reconcile_capture_switch(
             &mut stream,
             &mut active_id,
             &mut active_name,
             &mut failed_id,
+            &mut failed_attempts,
             &mut seen_version,
             &mut last_retry,
             1,
@@ -1077,19 +1134,22 @@ mod tests {
             t0 + std::time::Duration::from_millis(10),
             |_| Err("unavailable".to_owned()),
         );
+        assert!(logged);
         assert_eq!(stream, Some("stream-a"));
         assert_eq!(active_id, "id-a");
         assert_eq!(active_name, "Mic A");
         assert_eq!(failed_id.as_deref(), Some("id-b"));
+        assert_eq!(failed_attempts, 1);
         assert_eq!(seen_version, 0);
 
-        // Within backoff window, B is not retried.
+        // Within 500 ms backoff window, B is not retried.
         let mut retried = false;
-        reconcile_capture_switch(
+        let logged = reconcile_capture_switch(
             &mut stream,
             &mut active_id,
             &mut active_name,
             &mut failed_id,
+            &mut failed_attempts,
             &mut seen_version,
             &mut last_retry,
             1,
@@ -1101,30 +1161,86 @@ mod tests {
             },
         );
         assert!(!retried);
-        assert_eq!(stream, Some("stream-a"));
-        assert_eq!(seen_version, 0);
+        assert!(!logged);
 
-        // After backoff elapses, B is retried and promoted on success.
-        reconcile_capture_switch(
+        // After 500 ms, second failure for B: does NOT re-log, backoff doubles to 1 s.
+        let logged = reconcile_capture_switch(
             &mut stream,
             &mut active_id,
             &mut active_name,
             &mut failed_id,
+            &mut failed_attempts,
             &mut seen_version,
             &mut last_retry,
             1,
             Some(("id-b".to_owned(), "Mic B".to_owned())),
             t0 + std::time::Duration::from_millis(600),
-            |id| {
-                assert_eq!(id, "id-b");
+            |_| Err("still unavailable".to_owned()),
+        );
+        assert!(!logged);
+        assert_eq!(failed_attempts, 2);
+
+        // At +700 ms after second failure (< 1 s), B is still backed off.
+        let mut retried = false;
+        reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            1,
+            Some(("id-b".to_owned(), "Mic B".to_owned())),
+            t0 + std::time::Duration::from_millis(1300),
+            |_| {
+                retried = true;
                 Ok("stream-b")
             },
         );
-        assert_eq!(stream, Some("stream-b"));
-        assert_eq!(active_id, "id-b");
-        assert_eq!(active_name, "Mic B");
+        assert!(!retried);
+
+        // Switching to a different failing target C resets attempts and logs once for C.
+        let logged = reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            2,
+            Some(("id-c".to_owned(), "Mic C".to_owned())),
+            t0 + std::time::Duration::from_millis(1310),
+            |_| Err("c missing".to_owned()),
+        );
+        assert!(logged);
+        assert_eq!(failed_id.as_deref(), Some("id-c"));
+        assert_eq!(failed_attempts, 1);
+
+        // After 500 ms backoff for C, retry succeeds and resets failure state.
+        reconcile_capture_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            2,
+            Some(("id-c".to_owned(), "Mic C".to_owned())),
+            t0 + std::time::Duration::from_millis(1900),
+            |id| {
+                assert_eq!(id, "id-c");
+                Ok("stream-c")
+            },
+        );
+        assert_eq!(stream, Some("stream-c"));
+        assert_eq!(active_id, "id-c");
+        assert_eq!(active_name, "Mic C");
         assert_eq!(failed_id, None);
-        assert_eq!(seen_version, 1);
+        assert_eq!(failed_attempts, 0);
+        assert_eq!(seen_version, 2);
     }
 
     #[test]
@@ -1134,6 +1250,7 @@ mod tests {
         let mut active_id = "id-a".to_owned();
         let mut active_name = "Mic A".to_owned();
         let mut failed_id = Some("id-b".to_owned());
+        let mut failed_attempts = 3u32;
         let mut seen_version = 0u64;
         let mut last_retry = t0;
 
@@ -1143,6 +1260,7 @@ mod tests {
             &mut active_id,
             &mut active_name,
             &mut failed_id,
+            &mut failed_attempts,
             &mut seen_version,
             &mut last_retry,
             2,
@@ -1155,6 +1273,7 @@ mod tests {
         );
         assert!(!opened);
         assert_eq!(failed_id, None);
+        assert_eq!(failed_attempts, 0);
         assert_eq!(seen_version, 2);
     }
 }

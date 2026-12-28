@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -173,86 +173,179 @@ impl Drop for MmcssGuard {
     }
 }
 
-/// Pre-allocated circular `f32` PCM buffer eliminating per-chunk heap allocations.
-struct SampleRing {
-    buf: Box<[f32]>,
-    head: usize,
-    len: usize,
+/// Lock-free single-producer / single-consumer circular `f32` PCM ring buffer.
+///
+/// The WASAPI worker owns one endpoint directly (`SpscProducer` for capture,
+/// `SpscConsumer` for render) with zero mutex synchronization against the caller.
+/// Raw pointer storage avoids creating whole-slice `&mut [f32]` references that
+/// would alias the peer thread's disjoint frame range.
+struct SpscRingInner {
+    buf: *mut f32,
+    cap_frames: usize,
+    mask: usize,
     channels: usize,
+    /// Written only by [`SpscProducer`]; Acquire-loaded by [`SpscConsumer`].
+    write_frame: AtomicUsize,
+    /// Written only by [`SpscConsumer`]; Acquire-loaded by [`SpscProducer`].
+    read_frame: AtomicUsize,
 }
 
-impl SampleRing {
-    fn with_capacity_samples(capacity: usize, channels: usize) -> Self {
-        let ch = channels.max(1);
-        let aligned = (capacity.max(ch) / ch) * ch;
-        Self {
-            buf: vec![0.0_f32; aligned].into_boxed_slice(),
-            head: 0,
-            len: 0,
-            channels: ch,
+// SAFETY: `SpscProducer` and `SpscConsumer` hold exclusive write rights to
+// `write_frame` and `read_frame` respectively, and only ever access disjoint
+// frame ranges inside `buf` synchronized by Acquire/Release atomic indices.
+unsafe impl Send for SpscRingInner {}
+unsafe impl Sync for SpscRingInner {}
+
+impl Drop for SpscRingInner {
+    fn drop(&mut self) {
+        let len = self.cap_frames * self.channels;
+        unsafe {
+            let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.buf, len));
         }
     }
+}
 
-    fn push_slice(&mut self, data: &[f32]) {
-        if data.is_empty() {
-            return;
+struct SpscProducer {
+    inner: Arc<SpscRingInner>,
+}
+
+struct SpscConsumer {
+    inner: Arc<SpscRingInner>,
+}
+
+fn spsc_ring_with_capacity_samples(
+    min_samples: usize,
+    channels: usize,
+) -> (SpscProducer, SpscConsumer) {
+    let ch = channels.max(1);
+    let min_frames = min_samples.div_ceil(ch).max(1);
+    let cap_frames = min_frames.next_power_of_two();
+    let total_samples = cap_frames * ch;
+    let boxed = vec![0.0_f32; total_samples].into_boxed_slice();
+    let buf = Box::into_raw(boxed).cast::<f32>();
+    let inner = Arc::new(SpscRingInner {
+        buf,
+        cap_frames,
+        mask: cap_frames - 1,
+        channels: ch,
+        write_frame: AtomicUsize::new(0),
+        read_frame: AtomicUsize::new(0),
+    });
+    (
+        SpscProducer {
+            inner: Arc::clone(&inner),
+        },
+        SpscConsumer { inner },
+    )
+}
+
+impl SpscProducer {
+    /// Push whole interleaved frames into the ring without blocking or allocating.
+    /// When the ring is full, excess tail frames are dropped so already-queued
+    /// contiguous PCM stays intact and latency remains bounded.
+    fn push_slice(&mut self, data: &[f32]) -> usize {
+        let ch = self.inner.channels;
+        let in_frames = data.len() / ch;
+        if in_frames == 0 {
+            return 0;
         }
-        let cap = self.buf.len();
-        let needed = self.len.saturating_add(data.len());
-        if needed > cap {
-            let excess = needed - cap;
-            let drop_samples = excess.div_ceil(self.channels) * self.channels;
-            let actual_drop = drop_samples.min(self.len);
-            self.head = (self.head + actual_drop) % cap;
-            self.len -= actual_drop;
+        let w = self.inner.write_frame.load(Ordering::Relaxed);
+        let r = self.inner.read_frame.load(Ordering::Acquire);
+        let used = w.wrapping_sub(r);
+        let free = self.inner.cap_frames.saturating_sub(used);
+        let frames_to_write = in_frames.min(free);
+        if frames_to_write == 0 {
+            return 0;
         }
-        let copy_len = data.len().min(cap);
-        let src = &data[data.len() - copy_len..];
-        let tail = (self.head + self.len) % cap;
-        let first = copy_len.min(cap - tail);
-        self.buf[tail..tail + first].copy_from_slice(&src[..first]);
-        let rest = copy_len - first;
-        if rest > 0 {
-            self.buf[..rest].copy_from_slice(&src[first..]);
+        let start_frame = w & self.inner.mask;
+        let first_frames = frames_to_write.min(self.inner.cap_frames - start_frame);
+        let rest_frames = frames_to_write - first_frames;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.inner.buf.add(start_frame * ch),
+                first_frames * ch,
+            );
+            if rest_frames > 0 {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(first_frames * ch),
+                    self.inner.buf,
+                    rest_frames * ch,
+                );
+            }
         }
-        self.len += copy_len;
+        self.inner
+            .write_frame
+            .store(w.wrapping_add(frames_to_write), Ordering::Release);
+        frames_to_write * ch
     }
+}
 
+impl SpscConsumer {
+    /// Drain all currently available whole frames into `out` without blocking on the producer.
     fn drain_all_into(&mut self, out: &mut Vec<f32>) {
-        if self.len == 0 {
+        let r = self.inner.read_frame.load(Ordering::Relaxed);
+        let w = self.inner.write_frame.load(Ordering::Acquire);
+        let avail_frames = w.wrapping_sub(r);
+        if avail_frames == 0 {
             return;
         }
-        let cap = self.buf.len();
-        let n = self.len;
-        out.reserve(n);
-        let first = n.min(cap - self.head);
-        out.extend_from_slice(&self.buf[self.head..self.head + first]);
-        let rest = n - first;
-        if rest > 0 {
-            out.extend_from_slice(&self.buf[..rest]);
+        let ch = self.inner.channels;
+        let start_frame = r & self.inner.mask;
+        let first_frames = avail_frames.min(self.inner.cap_frames - start_frame);
+        let rest_frames = avail_frames - first_frames;
+        out.reserve(avail_frames * ch);
+        unsafe {
+            let src = self.inner.buf.cast_const();
+            out.extend_from_slice(std::slice::from_raw_parts(
+                src.add(start_frame * ch),
+                first_frames * ch,
+            ));
+            if rest_frames > 0 {
+                out.extend_from_slice(std::slice::from_raw_parts(src, rest_frames * ch));
+            }
         }
-        self.head = (self.head + n) % cap;
-        self.len = 0;
+        self.inner
+            .read_frame
+            .store(r.wrapping_add(avail_frames), Ordering::Release);
     }
 
     /// Pop up to `out.len()` samples directly into `out`, zero-filling any tail underrun.
     fn pop_into_slice(&mut self, out: &mut [f32]) -> usize {
-        let cap = self.buf.len();
-        let take = self.len.min(out.len());
-        if take > 0 {
-            let first = take.min(cap - self.head);
-            out[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
-            let rest = take - first;
-            if rest > 0 {
-                out[first..take].copy_from_slice(&self.buf[..rest]);
+        let ch = self.inner.channels;
+        let want_frames = out.len() / ch;
+        let r = self.inner.read_frame.load(Ordering::Relaxed);
+        let w = self.inner.write_frame.load(Ordering::Acquire);
+        let avail_frames = w.wrapping_sub(r);
+        let take_frames = avail_frames.min(want_frames);
+        let take_samples = take_frames * ch;
+        if take_frames > 0 {
+            let start_frame = r & self.inner.mask;
+            let first_frames = take_frames.min(self.inner.cap_frames - start_frame);
+            let rest_frames = take_frames - first_frames;
+            unsafe {
+                let src = self.inner.buf.cast_const();
+                std::ptr::copy_nonoverlapping(
+                    src.add(start_frame * ch),
+                    out.as_mut_ptr(),
+                    first_frames * ch,
+                );
+                if rest_frames > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        src,
+                        out.as_mut_ptr().add(first_frames * ch),
+                        rest_frames * ch,
+                    );
+                }
             }
-            self.head = (self.head + take) % cap;
-            self.len -= take;
+            self.inner
+                .read_frame
+                .store(r.wrapping_add(take_frames), Ordering::Release);
         }
-        if take < out.len() {
-            out[take..].fill(0.0);
+        if take_samples < out.len() {
+            out[take_samples..].fill(0.0);
         }
-        take
+        take_samples
     }
 }
 
@@ -365,7 +458,9 @@ fn init_shared_client(device: &IMMDevice) -> Result<(IAudioClient, PcmFormat), A
 pub struct AudioCaptureStream {
     format: PcmFormat,
     device_id: String,
-    ring: Arc<Mutex<SampleRing>>,
+    /// Only serializes concurrent external `&self` callers; the capture worker
+    /// writes directly via [`SpscProducer`] with zero mutex contention.
+    consumer: Mutex<SpscConsumer>,
     stop: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -378,7 +473,7 @@ impl AudioCaptureStream {
     pub fn open(device_id: Option<&str>) -> Result<Self, AudioError> {
         let requested = device_id.map(str::to_owned);
         let (init_tx, init_rx) =
-            mpsc::channel::<Result<(PcmFormat, String, Arc<Mutex<SampleRing>>), AudioError>>();
+            mpsc::channel::<Result<(PcmFormat, String, SpscConsumer), AudioError>>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
         let healthy = Arc::new(AtomicBool::new(true));
@@ -409,17 +504,15 @@ impl AudioCaptureStream {
                     let cap_samples = ((format.sample_rate as usize * RING_CAPACITY_MS) / 1_000)
                         .saturating_mul(channels)
                         .max(channels * 480);
-                    let ring = Arc::new(Mutex::new(SampleRing::with_capacity_samples(
-                        cap_samples,
-                        channels,
-                    )));
-                    Ok((client, capture, format, resolved_id, ring))
+                    let (producer, consumer) =
+                        spsc_ring_with_capacity_samples(cap_samples, channels);
+                    Ok((client, capture, format, resolved_id, producer, consumer))
                 })();
 
-                let (client, capture, format, resolved_id, ring) = match init {
-                    Ok(state) => {
-                        let _ = init_tx.send(Ok((state.2, state.3.clone(), Arc::clone(&state.4))));
-                        state
+                let (client, capture, format, resolved_id, mut producer) = match init {
+                    Ok((client, capture, format, resolved_id, producer, consumer)) => {
+                        let _ = init_tx.send(Ok((format, resolved_id.clone(), consumer)));
+                        (client, capture, format, resolved_id, producer)
                     }
                     Err(err) => {
                         let _ = init_tx.send(Err(err));
@@ -428,17 +521,17 @@ impl AudioCaptureStream {
                 };
                 let client_guard = ClientGuard { client };
                 let channels = usize::from(format.channels);
-                run_capture_loop(&capture, channels, &stop_worker, &ring);
+                run_capture_loop(&capture, channels, &stop_worker, &mut producer);
                 healthy_worker.store(false, Ordering::Release);
                 let _ = (client_guard, resolved_id);
             })
             .map_err(|e| AudioError::Backend(format!("failed to spawn capture thread: {e}")))?;
 
         match init_rx.recv() {
-            Ok(Ok((format, device_id, ring))) => Ok(Self {
+            Ok(Ok((format, device_id, consumer))) => Ok(Self {
                 format,
                 device_id,
-                ring,
+                consumer: Mutex::new(consumer),
                 stop,
                 healthy,
                 join: Some(join),
@@ -469,13 +562,13 @@ impl AudioCaptureStream {
         self.healthy.load(Ordering::Acquire)
     }
 
-    /// Drains all currently queued interleaved `f32` samples.
+    /// Lock-free drain against the capture worker thread.
     ///
-    /// Synchronizes briefly via an in-memory `Mutex` held only across slice copies
-    /// (never across WASAPI calls or waits).
+    /// The internal `Mutex` only serializes concurrent external `&self` callers;
+    /// the WASAPI capture thread never acquires it.
     pub fn drain_samples(&self, out: &mut Vec<f32>) {
-        if let Ok(mut ring) = self.ring.lock() {
-            ring.drain_all_into(out);
+        if let Ok(mut consumer) = self.consumer.lock() {
+            consumer.drain_all_into(out);
         }
     }
 }
@@ -493,7 +586,7 @@ fn run_capture_loop(
     capture: &IAudioCaptureClient,
     channels: usize,
     stop_worker: &AtomicBool,
-    ring: &Arc<Mutex<SampleRing>>,
+    producer: &mut SpscProducer,
 ) {
     let timer = HighResTimer::new();
     let mut scratch = Vec::<f32>::with_capacity(2048);
@@ -561,9 +654,7 @@ fn run_capture_loop(
                 consecutive_errors = consecutive_errors.saturating_add(1);
             }
 
-            if let Ok(mut guard) = ring.lock() {
-                guard.push_slice(&scratch);
-            }
+            producer.push_slice(&scratch);
             got_packet = true;
         }
 
@@ -581,7 +672,9 @@ fn run_capture_loop(
 pub struct AudioRenderStream {
     format: PcmFormat,
     device_id: String,
-    ring: Arc<Mutex<SampleRing>>,
+    /// Only serializes concurrent external `&self` callers; the render worker
+    /// reads directly via [`SpscConsumer`] with zero mutex contention.
+    producer: Mutex<SpscProducer>,
     stop: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -594,7 +687,7 @@ impl AudioRenderStream {
     pub fn open(device_id: Option<&str>) -> Result<Self, AudioError> {
         let requested = device_id.map(str::to_owned);
         let (init_tx, init_rx) =
-            mpsc::channel::<Result<(PcmFormat, String, Arc<Mutex<SampleRing>>), AudioError>>();
+            mpsc::channel::<Result<(PcmFormat, String, SpscProducer), AudioError>>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
         let healthy = Arc::new(AtomicBool::new(true));
@@ -627,17 +720,32 @@ impl AudioRenderStream {
                     let cap_samples = ((format.sample_rate as usize * RING_CAPACITY_MS) / 1_000)
                         .saturating_mul(channels)
                         .max(channels * 480);
-                    let ring = Arc::new(Mutex::new(SampleRing::with_capacity_samples(
-                        cap_samples,
-                        channels,
-                    )));
-                    Ok((client, render, buffer_frames, format, resolved_id, ring))
+                    let (producer, consumer) =
+                        spsc_ring_with_capacity_samples(cap_samples, channels);
+                    Ok((
+                        client,
+                        render,
+                        buffer_frames,
+                        format,
+                        resolved_id,
+                        producer,
+                        consumer,
+                    ))
                 })();
 
-                let (client, render, buffer_frames, format, resolved_id, ring) = match init {
-                    Ok(state) => {
-                        let _ = init_tx.send(Ok((state.3, state.4.clone(), Arc::clone(&state.5))));
-                        state
+                let (client, render, buffer_frames, format, resolved_id, mut consumer) = match init
+                {
+                    Ok((
+                        client,
+                        render,
+                        buffer_frames,
+                        format,
+                        resolved_id,
+                        producer,
+                        consumer,
+                    )) => {
+                        let _ = init_tx.send(Ok((format, resolved_id.clone(), producer)));
+                        (client, render, buffer_frames, format, resolved_id, consumer)
                     }
                     Err(err) => {
                         let _ = init_tx.send(Err(err));
@@ -693,11 +801,7 @@ impl AudioRenderStream {
                     let out = unsafe {
                         std::slice::from_raw_parts_mut(data_ptr.cast::<f32>(), sample_count)
                     };
-                    if let Ok(mut guard) = ring.lock() {
-                        guard.pop_into_slice(out);
-                    } else {
-                        out.fill(0.0);
-                    }
+                    consumer.pop_into_slice(out);
 
                     if let Err(err) = unsafe { render.ReleaseBuffer(available_frames, 0) } {
                         if is_fatal_wasapi_error(&err) {
@@ -716,10 +820,10 @@ impl AudioRenderStream {
             .map_err(|e| AudioError::Backend(format!("failed to spawn render thread: {e}")))?;
 
         match init_rx.recv() {
-            Ok(Ok((format, device_id, ring))) => Ok(Self {
+            Ok(Ok((format, device_id, producer))) => Ok(Self {
                 format,
                 device_id,
-                ring,
+                producer: Mutex::new(producer),
                 stop,
                 healthy,
                 join: Some(join),
@@ -750,11 +854,11 @@ impl AudioRenderStream {
         self.healthy.load(Ordering::Acquire)
     }
 
-    /// Enqueues interleaved `f32` PCM samples for playback without allocating on the queue path.
-    /// Oldest buffered frames are dropped if the 40 ms ring overflows.
+    /// Lock-free enqueue against the render worker thread without allocating.
+    /// Excess tail frames are dropped if the bounded SPSC ring is full.
     ///
-    /// Synchronizes briefly via an in-memory `Mutex` held only across slice copies
-    /// (never across WASAPI calls or waits).
+    /// The internal `Mutex` only serializes concurrent external `&self` callers;
+    /// the WASAPI render thread never acquires it.
     pub fn push_samples(&self, samples: &[f32]) -> Result<(), AudioError> {
         if !self.is_healthy() {
             return Err(AudioError::Backend("render stream invalidated".to_owned()));
@@ -762,8 +866,8 @@ impl AudioRenderStream {
         if samples.is_empty() {
             return Ok(());
         }
-        if let Ok(mut guard) = self.ring.lock() {
-            guard.push_slice(samples);
+        if let Ok(mut producer) = self.producer.lock() {
+            producer.push_slice(samples);
         }
         Ok(())
     }
@@ -775,5 +879,75 @@ impl Drop for AudioRenderStream {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spsc_ring_round_trip_wraparound_and_underrun_silence() {
+        let (mut prod, mut cons) = spsc_ring_with_capacity_samples(8, 2); // 4 stereo frames
+        assert_eq!(prod.push_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), 6);
+
+        let mut out = [9.0_f32; 4];
+        assert_eq!(cons.pop_into_slice(&mut out), 4);
+        assert_eq!(out, [1.0, 2.0, 3.0, 4.0]);
+
+        // Wrap around the end of the buffer.
+        assert_eq!(prod.push_slice(&[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]), 6);
+        let mut drained = Vec::new();
+        cons.drain_all_into(&mut drained);
+        assert_eq!(drained, vec![5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
+
+        // Underrun fills tail with silence.
+        let mut partial = [1.0_f32; 4];
+        assert_eq!(prod.push_slice(&[42.0, -42.0]), 2);
+        assert_eq!(cons.pop_into_slice(&mut partial), 2);
+        assert_eq!(partial, [42.0, -42.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn spsc_ring_bounds_overflow_and_preserves_frame_alignment() {
+        let (mut prod, mut cons) = spsc_ring_with_capacity_samples(4, 2); // 2 stereo frames = 4 samples
+        assert_eq!(prod.push_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), 4);
+        let mut drained = Vec::new();
+        cons.drain_all_into(&mut drained);
+        assert_eq!(drained, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn spsc_ring_concurrent_producer_consumer_preserves_order() {
+        let (mut prod, mut cons) = spsc_ring_with_capacity_samples(512, 2);
+        let total_frames = 50_000usize;
+
+        let writer = thread::spawn(move || {
+            let mut next = 0usize;
+            while next < total_frames {
+                #[allow(clippy::cast_precision_loss)]
+                let sample = next as f32;
+                let frame = [sample, -sample];
+                if prod.push_slice(&frame) == 2 {
+                    next += 1;
+                } else {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut received = 0usize;
+        let mut out = [0.0_f32; 2];
+        while received < total_frames {
+            if cons.pop_into_slice(&mut out) == 2 {
+                #[allow(clippy::cast_precision_loss)]
+                let expected = received as f32;
+                assert_eq!(out, [expected, -expected]);
+                received += 1;
+            } else {
+                thread::yield_now();
+            }
+        }
+        writer.join().expect("producer thread panicked");
     }
 }

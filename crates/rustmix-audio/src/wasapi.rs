@@ -17,7 +17,7 @@ use windows::Win32::Media::Audio::{
     AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateExpired, DEVICE_STATE_ACTIVE,
     EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEnumerator,
     IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
-    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDeviceEnumerator,
+    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator,
     ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
@@ -155,18 +155,26 @@ impl Drop for SessionEventsHandle {
 ///   [`WasapiBackend::sync_session_notifications`].
 /// - Field declaration order ensures callbacks unregister and COM interfaces drop
 ///   **before** [`ComGuard`] calls `CoUninitialize`.
-struct RenderManagerCache<M> {
-    entries: Vec<(String, M)>,
+struct CacheEntry<M, N> {
+    id: String,
+    manager: M,
+    /// Held alive for its `Drop` impl (`UnregisterSessionNotification`).
+    #[allow(dead_code)]
+    notification: N,
+}
+
+struct RenderManagerCache<M, N> {
+    entries: Vec<CacheEntry<M, N>>,
     complete: bool,
 }
 
-impl<M: Clone> RenderManagerCache<M> {
-    const fn new(entries: Vec<(String, M)>, complete: bool) -> Self {
+impl<M: Clone, N> RenderManagerCache<M, N> {
+    const fn new(entries: Vec<CacheEntry<M, N>>, complete: bool) -> Self {
         Self { entries, complete }
     }
 
     fn managers(&self) -> Vec<M> {
-        self.entries.iter().map(|(_, m)| m.clone()).collect()
+        self.entries.iter().map(|e| e.manager.clone()).collect()
     }
 
     fn is_current(&self, current_ids: &[(u32, String)]) -> bool {
@@ -177,7 +185,7 @@ impl<M: Clone> RenderManagerCache<M> {
                 .entries
                 .iter()
                 .zip(current_ids.iter())
-                .all(|((cached_id, _), (_, cur_id))| cached_id == cur_id)
+                .all(|(entry, (_, cur_id))| entry.id == *cur_id)
     }
 
     fn refresh<F>(
@@ -187,29 +195,36 @@ impl<M: Clone> RenderManagerCache<M> {
         mut activate: F,
     ) -> Vec<M>
     where
-        F: FnMut(u32, &str) -> Option<M>,
+        F: FnMut(u32, &str) -> Option<(M, N)>,
     {
         if ids_complete && self.is_current(current_ids) {
             return self.managers();
         }
+        let mut previous = std::mem::take(&mut self.entries);
         let mut next = Vec::with_capacity(current_ids.len());
         let mut all_ok = ids_complete;
         for (idx, id) in current_ids {
-            if let Some((_, existing)) = self.entries.iter().find(|(eid, _)| eid == id) {
-                next.push((id.clone(), existing.clone()));
-            } else if let Some(manager) = activate(*idx, id) {
-                next.push((id.clone(), manager));
+            if let Some(pos) = previous.iter().position(|entry| entry.id == *id) {
+                next.push(previous.swap_remove(pos));
+            } else if let Some((manager, notification)) = activate(*idx, id) {
+                next.push(CacheEntry {
+                    id: id.clone(),
+                    manager,
+                    notification,
+                });
             } else {
                 all_ok = false;
             }
         }
         if !next.is_empty() {
+            // Dropped entries in `previous` unregister their session notifications immediately.
             self.entries = next;
             self.complete = all_ok;
         } else if current_ids.is_empty() && ids_complete {
             self.entries.clear();
             self.complete = true;
         } else {
+            self.entries = previous;
             self.complete = false;
         }
         self.managers()
@@ -219,8 +234,7 @@ impl<M: Clone> RenderManagerCache<M> {
 pub struct WasapiBackend {
     session_events: Vec<SessionEventsHandle>,
     registered_ids: HashSet<String>,
-    session_notifications: Vec<SessionNotificationHandle>,
-    managers: RefCell<RenderManagerCache<IAudioSessionManager2>>,
+    managers: RefCell<RenderManagerCache<IAudioSessionManager2, SessionNotificationHandle>>,
     enumerator: IMMDeviceEnumerator,
     event_tx: SyncSender<SessionEvent>,
     event_rx: Receiver<SessionEvent>,
@@ -243,7 +257,6 @@ impl WasapiBackend {
         let mut backend = Self {
             session_events: Vec::new(),
             registered_ids: HashSet::new(),
-            session_notifications: activated.notifications,
             managers: RefCell::new(RenderManagerCache::new(
                 activated.entries,
                 activated.complete,
@@ -444,7 +457,7 @@ impl WasapiBackend {
                 .borrow_mut()
                 .refresh(&current_ids, ids_complete, |idx, _id| {
                     let device = unsafe { collection.Item(idx) }.ok()?;
-                    unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }.ok()
+                    activate_render_manager(&device, idx, &self.event_tx)
                 });
         }
         self.managers.borrow().managers()
@@ -488,7 +501,7 @@ impl Drop for WasapiBackend {
         // Explicit early clear keeps unregistration order obvious even before field drops.
         self.session_events.clear();
         self.registered_ids.clear();
-        self.session_notifications.clear();
+        self.managers.borrow_mut().entries.clear();
     }
 }
 
@@ -698,9 +711,32 @@ fn process_path(pid: u32) -> Option<PathBuf> {
 }
 
 struct ActivatedRenderManagers {
-    entries: Vec<(String, IAudioSessionManager2)>,
-    notifications: Vec<SessionNotificationHandle>,
+    entries: Vec<CacheEntry<IAudioSessionManager2, SessionNotificationHandle>>,
     complete: bool,
+}
+
+fn activate_render_manager(
+    device: &IMMDevice,
+    index: u32,
+    tx: &SyncSender<SessionEvent>,
+) -> Option<(IAudioSessionManager2, SessionNotificationHandle)> {
+    let manager: IAudioSessionManager2 = match unsafe { device.Activate(CLSCTX_ALL, None) } {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(error = %e, index, "failed to activate IAudioSessionManager2");
+            return None;
+        }
+    };
+    let callback: IAudioSessionNotification = SessionNotificationCallback { tx: tx.clone() }.into();
+    if let Err(e) = unsafe { manager.RegisterSessionNotification(&callback) } {
+        warn!(error = %e, index, "failed to register session notification on endpoint");
+        return None;
+    }
+    let handle = SessionNotificationHandle {
+        manager: manager.clone(),
+        callback,
+    };
+    Some((manager, handle))
 }
 
 fn activate_all_render_managers(
@@ -713,7 +749,6 @@ fn activate_all_render_managers(
         .map_err(|e| AudioError::Backend(format!("GetCount(render endpoints): {e}")))?;
 
     let mut entries = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
-    let mut notifications = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     let mut complete = true;
     for i in 0..count {
         let Ok(device) = (unsafe { collection.Item(i) }) else {
@@ -725,39 +760,24 @@ fn activate_all_render_managers(
             continue;
         };
         let id = pwstr_to_string_and_free(id_raw);
-        let manager: IAudioSessionManager2 = match unsafe { device.Activate(CLSCTX_ALL, None) } {
-            Ok(m) => m,
-            Err(e) => {
-                complete = false;
-                warn!(error = %e, index = i, "failed to activate IAudioSessionManager2");
-                continue;
-            }
-        };
-        let callback: IAudioSessionNotification =
-            SessionNotificationCallback { tx: tx.clone() }.into();
-        if let Err(e) = unsafe { manager.RegisterSessionNotification(&callback) } {
+        let Some((manager, notification)) = activate_render_manager(&device, i, tx) else {
             complete = false;
-            warn!(error = %e, index = i, "failed to register session notification on endpoint");
             continue;
-        }
-        notifications.push(SessionNotificationHandle {
-            manager: manager.clone(),
-            callback,
+        };
+        entries.push(CacheEntry {
+            id,
+            manager,
+            notification,
         });
-        entries.push((id, manager));
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
 
     if entries.is_empty() {
         return Err(AudioError::Backend(
             "no active render endpoints available for WASAPI session management".to_owned(),
         ));
     }
-    Ok(ActivatedRenderManagers {
-        entries,
-        notifications,
-        complete,
-    })
+    Ok(ActivatedRenderManagers { entries, complete })
 }
 
 fn list_endpoints(
@@ -1134,25 +1154,63 @@ mod tests {
 
     #[test]
     fn render_manager_cache_invalidates_same_count_replacement() {
-        let mut cache = RenderManagerCache::new(vec![("ep-a".to_owned(), "mgr-a")], true);
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropCounter {
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops_a = Arc::new(AtomicUsize::new(0));
+        let drops_b = Arc::new(AtomicUsize::new(0));
+        let mut cache = RenderManagerCache::new(
+            vec![CacheEntry {
+                id: "ep-a".to_owned(),
+                manager: "mgr-a",
+                notification: DropCounter {
+                    drops: Arc::clone(&drops_a),
+                },
+            }],
+            true,
+        );
 
         let unchanged = cache.refresh(&[(0, "ep-a".to_owned())], true, |_, _| {
             panic!("should reuse cached manager for unchanged endpoint");
         });
         assert_eq!(unchanged, vec!["mgr-a"]);
+        assert_eq!(drops_a.load(Ordering::Relaxed), 0);
 
         let replaced = cache.refresh(&[(0, "ep-b".to_owned())], true, |idx, id| {
             assert_eq!((idx, id), (0, "ep-b"));
-            Some("mgr-b")
+            Some((
+                "mgr-b",
+                DropCounter {
+                    drops: Arc::clone(&drops_b),
+                },
+            ))
         });
         assert_eq!(replaced, vec!["mgr-b"]);
+        assert_eq!(drops_a.load(Ordering::Relaxed), 1);
+        assert_eq!(drops_b.load(Ordering::Relaxed), 0);
     }
 
     #[test]
-    fn render_manager_cache_retries_partial_activation_failure() {
-        let mut cache = RenderManagerCache::new(vec![("ep-a".to_owned(), "mgr-a")], true);
+    fn render_manager_cache_retries_partial_activation_or_notification_failure() {
+        let mut cache = RenderManagerCache::new(
+            vec![CacheEntry {
+                id: "ep-a".to_owned(),
+                manager: "mgr-a",
+                notification: "notif-a",
+            }],
+            true,
+        );
         let current = vec![(0, "ep-a".to_owned()), (1, "ep-b".to_owned())];
 
+        // Activation or RegisterSessionNotification failure returns None -> stays incomplete.
         let partial = cache.refresh(&current, true, |idx, id| {
             assert_eq!((idx, id), (1, "ep-b"));
             None
@@ -1160,12 +1218,14 @@ mod tests {
         assert_eq!(partial, vec!["mgr-a"]);
         assert!(!cache.complete);
 
+        // Next refresh retries B and stores both manager and notification handle.
         let recovered = cache.refresh(&current, true, |idx, id| {
             assert_eq!((idx, id), (1, "ep-b"));
-            Some("mgr-b")
+            Some(("mgr-b", "notif-b"))
         });
         assert_eq!(recovered, vec!["mgr-a", "mgr-b"]);
         assert!(cache.complete);
+        assert_eq!(cache.entries[1].notification, "notif-b");
 
         let reused = cache.refresh(&current, true, |_, _| {
             panic!("complete cache should not re-activate recovered endpoint");
