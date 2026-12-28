@@ -3681,10 +3681,10 @@ impl RustMixWinUi {
         };
         let actual_h: f64 = (items.len() as f64) * row_h + extra_footer_h + 6.0;
         let left = raw_left.clamp(12.0, (win_w - menu_w - 12.0).max(12.0));
-        let win_h = (win_h - dev_bar::reserved_height()).max(200.0);
-        // Native WinUI style: subtract the WinUI frame titlebar offset so every popup hugs its trigger (4px gap).
-        const FRAME_TOP_OFFSET: f64 = 26.0;
-        let ay_local = (ay - FRAME_TOP_OFFSET - dev_bar::reserved_height()).max(0.0);
+        let titlebar_h = dev_bar::titlebar_height();
+        let win_h = (win_h - titlebar_h).max(200.0);
+        // Subtract the custom title-bar height so every popup hugs its trigger (4px gap).
+        let ay_local = (ay - titlebar_h).max(0.0);
         let (trigger_top, trigger_bottom): (f64, f64) = match id {
             // Mixer Device dropdown triggers sit at a fixed Y below the header + channel label.
             DropdownId::Device(_) => (134.0, 166.0),
@@ -6431,14 +6431,15 @@ impl Component for RustMixWinUi {
                         }
                     }
                 }
-                // Clear temporary "Logs copied" / "Copy failed" feedback in the top bar.
+                // Clear temporary "Logs copied" / "Copy failed" feedback in the dev top bar.
                 // Keep expanded and roll back to "Copy logs" if the cursor is still over it.
-                if let Some((_, at)) = self.dev_copy_feedback
+                if dev_bar::IS_DEV_BUILD
+                    && let Some((_, at)) = self.dev_copy_feedback
                     && at.elapsed() >= Duration::from_millis(2400)
                 {
                     #[cfg(target_os = "windows")]
                     {
-                        let tb_h = if dev_bar::IS_DEV_BUILD { 48.0 } else { 32.0 };
+                        let tb_h = dev_bar::titlebar_height();
                         let hit_w = copy_logs_expanded_hit_width(self.dev_copy_feedback);
                         self.hovered_copy_logs =
                             flyout_win32::cursor_client_dip().is_some_and(|(cx, cy, ww, _)| {
@@ -6453,8 +6454,8 @@ impl Component for RustMixWinUi {
                 // Guard against missed pointer-exit when moving from the Copy logs caption control
                 // directly into native Win32 Minimize/Maximize/Close buttons.
                 #[cfg(target_os = "windows")]
-                if self.hovered_copy_logs {
-                    let tb_h = if dev_bar::IS_DEV_BUILD { 48.0 } else { 32.0 };
+                if dev_bar::IS_DEV_BUILD && self.hovered_copy_logs {
+                    let tb_h = dev_bar::titlebar_height();
                     let hit_w = copy_logs_expanded_hit_width(self.dev_copy_feedback);
                     let inside =
                         flyout_win32::cursor_client_dip().is_some_and(|(cx, cy, ww, _)| {
@@ -7522,15 +7523,28 @@ impl Component for RustMixWinUi {
                 }
             }
             Msg::CopyDevLogs => {
-                let ok = dev_bar::copy_logs_to_clipboard(&dev_bar::log_file_path());
-                if !ok {
-                    log_line("Top bar: failed to copy logs to clipboard");
+                if !dev_bar::IS_DEV_BUILD {
+                    return;
                 }
+                #[cfg(target_os = "windows")]
+                let owner_hwnd = flyout_win32::main_window_hwnd();
+                #[cfg(not(target_os = "windows"))]
+                let owner_hwnd = 0;
+                let ok =
+                    match dev_bar::copy_logs_to_clipboard(&dev_bar::log_file_path(), owner_hwnd) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            log_line(&format!("Top bar: failed to copy logs to clipboard: {err}"));
+                            false
+                        }
+                    };
                 self.dev_copy_feedback = Some((ok, Instant::now()));
                 self.hovered_copy_logs = false;
             }
             Msg::HoverCopyLogs(hovered) => {
-                self.hovered_copy_logs = hovered;
+                if dev_bar::IS_DEV_BUILD {
+                    self.hovered_copy_logs = hovered;
+                }
             }
             Msg::InstallUpdate => {
                 let info_opt = self
@@ -8394,8 +8408,11 @@ impl Component for RustMixWinUi {
                 .children(layers)
                 .into()
         };
+        if !dev_bar::IS_DEV_BUILD {
+            return ctx.window_frame("", app_root);
+        }
         ctx.window_title("");
-        let titlebar_h = if dev_bar::IS_DEV_BUILD { 48.0 } else { 32.0 };
+        let titlebar_h = dev_bar::titlebar_height();
         let top_bar_base = Grid::new()
             .columns([
                 GridLength::Star(1.0),
@@ -9955,6 +9972,17 @@ mod flyout_win32 {
         LAST_APPLIED.with(|cell| {
             *cell.borrow_mut() = (search.found_hwnd, ico_path.to_owned());
         });
+    }
+
+    pub fn main_window_hwnd() -> isize {
+        let mut search = MainSearchCtx {
+            target_pid: std::process::id(),
+            found_hwnd: 0,
+        };
+        unsafe {
+            EnumWindows(enum_main_cb, (&raw mut search) as isize);
+        }
+        search.found_hwnd
     }
 
     pub fn apply_main_dwm_border(dark: bool) {

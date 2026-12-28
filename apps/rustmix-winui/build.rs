@@ -160,19 +160,34 @@ fn resolve_build_label(branch: &str, github_ref: Option<&str>, is_dev: bool) -> 
     "Test build".to_owned()
 }
 
+/// Determines whether the build should enable dev-only UI and identity metadata.
+///
+/// Hard production guard (cannot be overridden by `RUSTMIX_DEV_BUILD`):
+/// - `main` branch (`GITHUB_REF=refs/heads/main`, resolved `branch == "main"`, `GITHUB_REF_NAME=main` outside PRs, or actual git `HEAD` on `main`)
+/// - stable release tags (`refs/tags/v*` without `-dev` or `-beta`)
+///
+/// Outside `main`/stable release builds, `RUSTMIX_DEV_BUILD` may explicitly enable or disable dev mode.
 fn resolve_is_dev_build(branch: &str, github_ref: Option<&str>) -> bool {
-    if let Some(flag) = non_empty_env("RUSTMIX_DEV_BUILD").and_then(|v| parse_bool_flag(&v)) {
-        return flag;
-    }
-
-    // Production / main builds must never display the dev top bar.
     let lower_branch = branch.to_ascii_lowercase();
-    let is_main_ref = github_ref == Some("refs/heads/main") || lower_branch == "main";
-    let is_prod_tag = github_ref.is_some_and(|r| {
-        r.starts_with("refs/tags/v") && !r.contains("-dev") && !r.contains("-beta")
-    });
+    let lower_ref = github_ref.unwrap_or_default().to_ascii_lowercase();
+    let lower_ref_name = non_empty_env("GITHUB_REF_NAME")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let git_head_is_main = git_output(&["rev-parse", "--abbrev-ref", "HEAD"])
+        .is_some_and(|b| b.eq_ignore_ascii_case("main"));
+    let is_main_ref = lower_ref == "refs/heads/main"
+        || lower_branch == "main"
+        || (lower_ref_name == "main" && !lower_ref.starts_with("refs/pull/"))
+        || git_head_is_main;
+    let is_prod_tag = lower_ref.starts_with("refs/tags/v")
+        && !lower_ref.contains("-dev")
+        && !lower_ref.contains("-beta");
     if is_main_ref || is_prod_tag {
         return false;
+    }
+
+    if let Some(flag) = non_empty_env("RUSTMIX_DEV_BUILD").and_then(|v| parse_bool_flag(&v)) {
+        return flag;
     }
 
     let profile = non_empty_env("PROFILE").unwrap_or_default();
@@ -181,26 +196,41 @@ fn resolve_is_dev_build(branch: &str, github_ref: Option<&str>) -> bool {
     profile == "debug"
         || lower_branch == "development"
         || lower_branch == "beta"
-        || github_ref == Some("refs/heads/development")
-        || github_ref == Some("refs/heads/beta")
+        || lower_ref == "refs/heads/development"
+        || lower_ref == "refs/heads/beta"
         || event_name == "pull_request"
-        || github_ref.is_some_and(|r| r.starts_with("refs/pull/"))
-        || github_ref.is_some_and(|r| {
-            r.starts_with("refs/tags/v") && (r.contains("-dev") || r.contains("-beta"))
-        })
+        || lower_ref.starts_with("refs/pull/")
+        || (lower_ref.starts_with("refs/tags/v")
+            && (lower_ref.contains("-dev") || lower_ref.contains("-beta")))
+}
+
+fn watch_path_or_nearest_parent(path: &Path) {
+    if path.exists() {
+        println!("cargo::rerun-if-changed={}", path.display());
+        return;
+    }
+    // Emit the non-existent ref path so Cargo detects its creation, and also watch
+    // its nearest existing ancestor directory for platforms that track dir mtime.
+    println!("cargo::rerun-if-changed={}", path.display());
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.exists() {
+            println!("cargo::rerun-if-changed={}", ancestor.display());
+            break;
+        }
+    }
 }
 
 fn watch_git_refs() {
-    if let Some(head_path) = git_output(&["rev-parse", "--git-path", "HEAD"])
-        && Path::new(&head_path).exists()
-    {
-        println!("cargo::rerun-if-changed={head_path}");
+    if let Some(head_path) = git_output(&["rev-parse", "--git-path", "HEAD"]) {
+        watch_path_or_nearest_parent(Path::new(&head_path));
+    }
+    if let Some(packed_refs) = git_output(&["rev-parse", "--git-path", "packed-refs"]) {
+        watch_path_or_nearest_parent(Path::new(&packed_refs));
     }
     if let Some(sym_ref) = git_output(&["symbolic-ref", "-q", "HEAD"])
         && let Some(ref_path) = git_output(&["rev-parse", "--git-path", &sym_ref])
-        && Path::new(&ref_path).exists()
     {
-        println!("cargo::rerun-if-changed={ref_path}");
+        watch_path_or_nearest_parent(Path::new(&ref_path));
     }
 }
 
