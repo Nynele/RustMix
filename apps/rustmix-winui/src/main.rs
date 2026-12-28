@@ -74,11 +74,11 @@ use virtual_bridge::{
 };
 use windows_reactor::{
     App, Application, ApplicationContext, ApplicationView, ApplicationViewContext, Border, Button,
-    Canvas, Color, Component, ComponentContext, CornerRadius, Ellipse, FontIcon, Grid, GridLength,
-    HorizontalAlignment, Image, InputSystemCursorShape, Key, Line, LocalSender, Menu, MenuItem,
-    NotifyIcon, Orientation, PointerEventInfo, Rectangle, ScreenPoint, ScrollBarVisibility,
-    ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextBox,
-    TextWrapping, TitleBar, VerticalAlignment, View, ViewContext, WindowTheme,
+    ButtonStyle, Canvas, Color, Component, ComponentContext, CornerRadius, Ellipse, FontIcon, Grid,
+    GridLength, HorizontalAlignment, Image, InputSystemCursorShape, Key, Line, LocalSender, Menu,
+    MenuItem, NotifyIcon, Orientation, PointerEventInfo, Rectangle, ResourceOverrides, ScreenPoint,
+    ScrollBarVisibility, ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment,
+    TextBlock, TextBox, TextWrapping, TitleBar, VerticalAlignment, View, ViewContext, WindowTheme,
     WindowTitleBarHeight, WindowVisuals,
 };
 
@@ -8649,10 +8649,71 @@ impl RustMixWinUi {
             ),
         };
 
+        let transparent = Color {
+            a: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+        };
+        let caption_overrides = ResourceOverrides::new()
+            .set(
+                "ButtonBorderThickness",
+                windows_reactor::Thickness::new(0.0, 0.0, 0.0, 0.0),
+            )
+            .set("ButtonBorderBrush", transparent)
+            .set("ButtonBorderBrushPointerOver", transparent)
+            .set("ButtonBorderBrushPressed", transparent)
+            .set("ButtonBorderBrushDisabled", transparent)
+            .set("ButtonBackgroundPointerOver", {
+                if is_dark {
+                    Color {
+                        a: 24,
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                    }
+                } else {
+                    Color {
+                        a: 18,
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                    }
+                }
+            })
+            .set("ButtonBackgroundPressed", {
+                if is_dark {
+                    Color {
+                        a: 16,
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                    }
+                } else {
+                    Color {
+                        a: 26,
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                    }
+                }
+            })
+            .set(
+                "ControlCornerRadius",
+                CornerRadius {
+                    top_left: 0.0,
+                    top_right: 0.0,
+                    bottom_right: 0.0,
+                    bottom_left: 0.0,
+                },
+            );
+
         Button::new()
             .width(48.0)
             .height(height)
             .padding(0.0)
+            .style(ButtonStyle::Subtle)
+            .resource_overrides(caption_overrides)
             .background(bg)
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
