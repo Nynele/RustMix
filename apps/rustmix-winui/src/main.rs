@@ -565,19 +565,24 @@ impl WinUiConfig {
     }
 
     fn load_from_paths(path: &Path, eq_sidecar_path: &Path) -> Self {
-        let mut cfg = match fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str::<Self>(&raw).unwrap_or_else(|err| {
-                log_line(&format!(
-                    "Config parse failed ({err}); preserving backup and using defaults"
-                ));
-                let _ = fs::copy(path, path.with_extension("json.bak"));
-                Self::default()
-            }),
-            Err(_) => Self::default(),
+        let (mut cfg, restore_eq_v2) = match fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                Ok(parsed) => (parsed, true),
+                Err(err) => {
+                    log_line(&format!(
+                        "Config parse failed ({err}); preserving backup and using defaults"
+                    ));
+                    let _ = fs::copy(path, path.with_extension("json.bak"));
+                    (Self::default(), false)
+                }
+            },
+            Err(_) => (Self::default(), false),
         };
-        // Restore parametric EQ v2 nodes & preamp from sidecar if an older build
-        // rewrote winui_config.json without those fields during rollback.
-        if let Ok(raw_sidecar) = fs::read_to_string(eq_sidecar_path) {
+        // Restore parametric EQ v2 nodes & preamp from sidecar only when
+        // winui_config.json existed and parsed cleanly (e.g. an older build
+        // rewrote it without those fields during rollback), never resurrecting
+        // stale custom nodes after a config delete/reset.
+        if restore_eq_v2 && let Ok(raw_sidecar) = fs::read_to_string(eq_sidecar_path) {
             match serde_json::from_str::<EqV2Sidecar>(&raw_sidecar) {
                 Ok(sidecar) if sidecar.version == 2 => {
                     for (id, eq_v2) in sidecar.channels {
@@ -665,6 +670,10 @@ impl WinUiConfig {
             if let Ok(json) = serde_json::to_string_pretty(&sidecar) {
                 Self::write_json_atomic(eq_sidecar_path, &json);
             }
+        } else {
+            // Remove stale sidecar when no channels retain v2 EQ nodes so cleared
+            // or reset configs cannot resurrect old custom curves on reload.
+            let _ = fs::remove_file(eq_sidecar_path);
         }
     }
 
@@ -8039,6 +8048,8 @@ impl Component for RustMixWinUi {
                     })
                     .unwrap_or(1.0)
                     * 100.0;
+                #[cfg(target_os = "windows")]
+                let _ = flyout_win32::take_escape_pressed();
                 self.editing_vol = Some(id);
                 self.editing_vol_text = format!("{current_pct:.0}");
             }
@@ -8565,6 +8576,8 @@ impl Component for RustMixWinUi {
                         flyout_win32::cursor_client_dip().unwrap_or((360.0, 220.0, 1280.0, 720.0));
                     #[cfg(not(target_os = "windows"))]
                     let (ax, ay, ww, wh) = (360.0, 220.0, 1280.0, 720.0);
+                    #[cfg(target_os = "windows")]
+                    let _ = flyout_win32::take_escape_pressed();
                     self.open_dropdown = Some((id, ax, ay, ww, wh));
                     self.hovered_dropdown_item = None;
                 }
@@ -12812,6 +12825,66 @@ mod eq_ui_tests {
         let game = &recovered.playback_pages[&ChannelId::Game];
         assert_eq!(game.eq_nodes, custom_nodes);
         assert!((game.eq_preamp_db - (-3.5)).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn winui_config_sidecar_removed_on_empty_channels_and_ignored_on_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustmix_eq_sidecar_reset_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("winui_config.json");
+        let sidecar_path = WinUiConfig::eq_sidecar_path(&cfg_path);
+
+        // Save custom EQ nodes + preamp (creates sidecar).
+        let mut custom_cfg = WinUiConfig::default();
+        custom_cfg.playback_pages.insert(
+            ChannelId::Game,
+            ChannelPageState {
+                eq_nodes: vec![EqNodeState {
+                    enabled: true,
+                    kind: FilterKind::Peaking,
+                    freq_hz: 3_000.0,
+                    gain_db: 7.0,
+                    q: 3.5,
+                }],
+                eq_preamp_db: -4.0,
+                ..ChannelPageState::default()
+            },
+        );
+        custom_cfg.save_to_paths(&cfg_path, &sidecar_path);
+        assert!(sidecar_path.exists());
+
+        // Deleting winui_config.json resets to defaults instead of resurrecting sidecar.
+        fs::remove_file(&cfg_path).expect("remove main config");
+        let reset_loaded = WinUiConfig::load_from_paths(&cfg_path, &sidecar_path);
+        assert_eq!(
+            reset_loaded.playback_pages,
+            WinUiConfig::default().playback_pages
+        );
+
+        // Saving a config with empty playback_pages (no v2 channels) removes the stale sidecar.
+        let mut empty_cfg = WinUiConfig::default();
+        empty_cfg.playback_pages.clear();
+        empty_cfg.save_to_paths(&cfg_path, &sidecar_path);
+        assert!(!sidecar_path.exists());
+
+        // Resetting a channel's EQ back to defaults overwrites the sidecar entry.
+        custom_cfg.save_to_paths(&cfg_path, &sidecar_path);
+        assert!(sidecar_path.exists());
+        let mut default_eq_cfg = WinUiConfig::default();
+        default_eq_cfg
+            .playback_pages
+            .insert(ChannelId::Game, ChannelPageState::default());
+        default_eq_cfg.save_to_paths(&cfg_path, &sidecar_path);
+        let reloaded = WinUiConfig::load_from_paths(&cfg_path, &sidecar_path);
+        let game = &reloaded.playback_pages[&ChannelId::Game];
+        assert_eq!(game.eq_nodes, default_eq_nodes());
+        assert!(game.eq_preamp_db.abs() < 1e-6);
 
         let _ = fs::remove_dir_all(&dir);
     }

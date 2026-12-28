@@ -13,6 +13,8 @@ use crate::biquad::{BiquadCoeffs, BiquadState};
 const MACRO_BASS_FREQ_HZ: f64 = 100.0;
 const MACRO_VOICE_FREQ_HZ: f64 = 1_200.0;
 const MACRO_TREBLE_FREQ_HZ: f64 = 8_000.0;
+/// Preallocated capacity for up to 12 parametric bands plus 3 macro filters.
+const PREALLOCATED_FILTERS: usize = 12 + 3;
 
 /// Real-time multi-channel parametric equalizer.
 #[derive(Debug, Clone)]
@@ -32,14 +34,15 @@ impl ParametricEqProcessor {
         if sample_rate == 0 {
             return Err(DspError::InvalidSampleRate(sample_rate));
         }
+        let channels = channels.max(1);
         Ok(Self {
             sample_rate,
-            channels: channels.max(1),
+            channels,
             enabled: false,
             preamp_db: 0.0,
             preamp_linear: 1.0,
-            filters: Vec::new(),
-            states: Vec::new(),
+            filters: Vec::with_capacity(PREALLOCATED_FILTERS),
+            states: Vec::with_capacity(PREALLOCATED_FILTERS * channels),
         })
     }
 
@@ -56,13 +59,14 @@ impl ParametricEqProcessor {
             10.0_f32.powf(self.preamp_db / 20.0)
         };
         let sr = f64::from(self.sample_rate);
-        let mut coeffs = Vec::with_capacity(eq.bands.len() + 3);
+        let prev_len = self.filters.len();
+        self.filters.clear();
 
         for band in &eq.bands {
             if !band.enabled {
                 continue;
             }
-            coeffs.push(BiquadCoeffs::from_spec(
+            self.filters.push(BiquadCoeffs::from_spec(
                 band.kind,
                 sr,
                 f64::from(band.frequency_hz),
@@ -73,7 +77,7 @@ impl ParametricEqProcessor {
 
         // Macro shelves/peaking filters for quick Bass / Voice / Treble tuning.
         if eq.macros.bass_db.abs() > 1e-4 {
-            coeffs.push(BiquadCoeffs::from_spec(
+            self.filters.push(BiquadCoeffs::from_spec(
                 FilterKind::LowShelf,
                 sr,
                 MACRO_BASS_FREQ_HZ,
@@ -82,7 +86,7 @@ impl ParametricEqProcessor {
             ));
         }
         if eq.macros.voice_db.abs() > 1e-4 {
-            coeffs.push(BiquadCoeffs::from_spec(
+            self.filters.push(BiquadCoeffs::from_spec(
                 FilterKind::Peaking,
                 sr,
                 MACRO_VOICE_FREQ_HZ,
@@ -91,7 +95,7 @@ impl ParametricEqProcessor {
             ));
         }
         if eq.macros.treble_db.abs() > 1e-4 {
-            coeffs.push(BiquadCoeffs::from_spec(
+            self.filters.push(BiquadCoeffs::from_spec(
                 FilterKind::HighShelf,
                 sr,
                 MACRO_TREBLE_FREQ_HZ,
@@ -100,14 +104,13 @@ impl ParametricEqProcessor {
             ));
         }
 
-        let needed_states = coeffs.len() * self.channels;
-        if coeffs.len() != self.filters.len() || self.states.len() != needed_states {
+        let needed_states = self.filters.len() * self.channels;
+        if self.filters.len() != prev_len || self.states.len() != needed_states {
             // Active filter layout changed: clear delay lines so channel histories
             // are never reinterpreted under a different filter-count stride.
             self.states.clear();
             self.states.resize(needed_states, BiquadState::default());
         }
-        self.filters = coeffs;
     }
 
     pub fn reset_state(&mut self) {
@@ -312,5 +315,34 @@ mod tests {
             silence2[1].abs() < f32::EPSILON,
             "right channel leaked left history after disable: {silence2:?}"
         );
+    }
+
+    #[test]
+    fn preallocates_filter_and_state_buffers_without_reallocating() {
+        let mut proc = ParametricEqProcessor::new(48_000, 2).expect("valid sr");
+        assert!(proc.filters.capacity() >= PREALLOCATED_FILTERS);
+        assert!(proc.states.capacity() >= PREALLOCATED_FILTERS * 2);
+        let filters_ptr = proc.filters.as_ptr();
+        let states_ptr = proc.states.as_ptr();
+
+        // Populate all 12 bands + 3 active macro filters (15 filters * 2 ch = 30 states).
+        let mut eq = ParametricEq::flat_12();
+        eq.enabled = true;
+        eq.macros = EqMacroSliders::new(2.0, -1.5, 3.0);
+        proc.update_params(&eq);
+        assert_eq!(proc.filters.len(), PREALLOCATED_FILTERS);
+        assert_eq!(proc.states.len(), PREALLOCATED_FILTERS * 2);
+        assert_eq!(proc.filters.as_ptr(), filters_ptr);
+        assert_eq!(proc.states.as_ptr(), states_ptr);
+
+        // Shrink and mutate without reallocating either backing buffer.
+        eq.bands.truncate(3);
+        eq.bands[0].enabled = false;
+        eq.macros = EqMacroSliders::default();
+        proc.update_params(&eq);
+        assert_eq!(proc.filters.len(), 2);
+        assert_eq!(proc.states.len(), 4);
+        assert_eq!(proc.filters.as_ptr(), filters_ptr);
+        assert_eq!(proc.states.as_ptr(), states_ptr);
     }
 }
