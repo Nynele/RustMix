@@ -602,7 +602,6 @@ enum Msg {
         index: usize,
     },
     CopyDevLogs,
-    HoverDevCopy(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -695,7 +694,6 @@ struct RustMixWinUi {
     open_dropdown: Option<(DropdownId, f64, f64, f64, f64)>,
     hovered_dropdown_item: Option<usize>,
     dev_copy_feedback: Option<(bool, Instant)>,
-    hovered_dev_copy: bool,
     config: WinUiConfig,
     updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
 }
@@ -6365,7 +6363,6 @@ impl Component for RustMixWinUi {
             open_dropdown: None,
             hovered_dropdown_item: None,
             dev_copy_feedback: None,
-            hovered_dev_copy: false,
             config,
             updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
         };
@@ -7501,9 +7498,6 @@ impl Component for RustMixWinUi {
                 }
                 self.dev_copy_feedback = Some((ok, Instant::now()));
             }
-            Msg::HoverDevCopy(hovered) => {
-                self.hovered_dev_copy = hovered;
-            }
             Msg::InstallUpdate => {
                 let info_opt = self
                     .updater_state
@@ -8366,29 +8360,45 @@ impl Component for RustMixWinUi {
                 .children(layers)
                 .into()
         };
-        if dev_bar::IS_DEV_BUILD {
-            ctx.window_title("");
-            Grid::new()
-                .rows([GridLength::Auto, GridLength::Star(1.0)])
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .vertical_alignment(VerticalAlignment::Stretch)
-                .children((
-                    self.build_dev_titlebar(ctx).grid_row(0),
-                    Border::new()
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .vertical_alignment(VerticalAlignment::Stretch)
-                        .grid_row(1)
-                        .content(app_root),
-                ))
-                .into()
-        } else {
-            ctx.window_frame("", app_root)
-        }
+        ctx.window_title("");
+        let titlebar_h = if dev_bar::IS_DEV_BUILD { 48.0 } else { 32.0 };
+        let top_bar = Grid::new()
+            .columns([
+                GridLength::Star(1.0),
+                GridLength::Pixel(48.0),
+                GridLength::Pixel(144.0),
+            ])
+            .height(titlebar_h)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .grid_row(0)
+            .children((
+                self.build_dev_titlebar(ctx).grid_column(0),
+                self.build_copy_logs_caption_button(ctx, titlebar_h)
+                    .grid_column(1),
+            ));
+        Grid::new()
+            .rows([GridLength::Auto, GridLength::Star(1.0)])
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .children((
+                top_bar,
+                Border::new()
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .grid_row(1)
+                    .content(app_root),
+            ))
+            .into()
     }
 }
 
 impl RustMixWinUi {
-    fn build_dev_titlebar(&self, ctx: &ViewContext<Self>) -> TitleBar {
+    fn build_dev_titlebar(&self, _ctx: &ViewContext<Self>) -> TitleBar {
+        if !dev_bar::IS_DEV_BUILD {
+            return TitleBar::new().preferred_height(WindowTitleBarHeight::Standard);
+        }
+
         let info = dev_bar::build_info();
         let accent = self.accent_color();
         let is_dark = self.config.effective_theme() != ThemeMode::Light;
@@ -8575,18 +8585,18 @@ impl RustMixWinUi {
             .vertical_alignment(VerticalAlignment::Center)
             .children(left_items);
 
-        let (btn_glyph, btn_label, btn_bg, btn_border, btn_fg) = match self.dev_copy_feedback {
+        TitleBar::new()
+            .preferred_height(WindowTitleBarHeight::Tall)
+            .left_header(left_header)
+    }
+
+    fn build_copy_logs_caption_button(&self, ctx: &ViewContext<Self>, height: f64) -> Button {
+        let is_dark = self.config.effective_theme() != ThemeMode::Light;
+        let (glyph, bg, fg) = match self.dev_copy_feedback {
             Some((true, _)) => (
                 "\u{E73E}",
-                "Copied!",
                 Color {
-                    a: if is_dark { 46 } else { 30 },
-                    r: 56,
-                    g: 178,
-                    b: 104,
-                },
-                Color {
-                    a: 175,
+                    a: if is_dark { 42 } else { 30 },
                     r: 56,
                     g: 178,
                     b: 104,
@@ -8600,15 +8610,8 @@ impl RustMixWinUi {
             ),
             Some((false, _)) => (
                 "\u{E783}",
-                "Copy failed",
                 Color {
-                    a: if is_dark { 48 } else { 30 },
-                    r: 236,
-                    g: 83,
-                    b: 86,
-                },
-                Color {
-                    a: 175,
+                    a: if is_dark { 46 } else { 30 },
                     r: 236,
                     g: 83,
                     b: 86,
@@ -8622,80 +8625,46 @@ impl RustMixWinUi {
             ),
             None => (
                 "\u{E8C8}",
-                "Copy logs",
-                if self.hovered_dev_copy {
-                    if is_dark {
-                        Color {
-                            a: 38,
-                            r: 255,
-                            g: 255,
-                            b: 255,
-                        }
-                    } else {
-                        Color {
-                            a: 24,
-                            r: 0,
-                            g: 0,
-                            b: 0,
-                        }
+                Color {
+                    a: 0,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                },
+                if is_dark {
+                    Color {
+                        a: 225,
+                        r: 238,
+                        g: 240,
+                        b: 246,
                     }
                 } else {
-                    chip_bg
+                    Color {
+                        a: 220,
+                        r: 24,
+                        g: 28,
+                        b: 36,
+                    }
                 },
-                if self.hovered_dev_copy {
-                    badge_border
-                } else {
-                    chip_border
-                },
-                primary_fg,
             ),
         };
 
-        let copy_pill = Border::new()
-            .height(22.0)
-            .corner_radius(5.0)
-            .background(btn_bg)
-            .border_brush(btn_border)
-            .border_thickness(1.0)
-            .padding(windows_reactor::Thickness::new(8.0, 0.0, 8.0, 0.0))
-            .vertical_alignment(VerticalAlignment::Center)
-            .content(
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(6.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        FontIcon::new()
-                            .glyph(btn_glyph)
-                            .font_size(10.5)
-                            .foreground(btn_fg)
-                            .vertical_alignment(VerticalAlignment::Center),
-                        TextBlock::new()
-                            .text(btn_label)
-                            .font_size(11.0)
-                            .foreground(btn_fg)
-                            .vertical_alignment(VerticalAlignment::Center),
-                    )),
-            );
-
-        let right_header = Button::new()
-            .height(22.0)
+        Button::new()
+            .width(48.0)
+            .height(height)
             .padding(0.0)
-            .margin(windows_reactor::Thickness::new(0.0, 0.0, 4.0, 0.0))
-            .background(Color {
-                a: 0,
-                r: 0,
-                g: 0,
-                b: 0,
-            })
+            .background(bg)
+            .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
             .on_click(ctx.message(Msg::CopyDevLogs))
-            .content(copy_pill);
-
-        TitleBar::new()
-            .preferred_height(WindowTitleBarHeight::Tall)
-            .left_header(left_header)
-            .right_header(right_header)
+            .content(
+                FontIcon::new()
+                    .glyph(glyph)
+                    .font_size(12.0)
+                    .foreground(fg)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center),
+            )
     }
 }
 
