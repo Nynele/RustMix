@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::marker::PhantomData;
@@ -159,8 +159,9 @@ pub struct WasapiBackend {
     session_events: Vec<SessionEventsHandle>,
     registered_ids: HashSet<String>,
     session_notifications: Vec<SessionNotificationHandle>,
-    managers: Vec<IAudioSessionManager2>,
+    managers: RefCell<Vec<IAudioSessionManager2>>,
     enumerator: IMMDeviceEnumerator,
+    last_render_count: Cell<u32>,
     event_tx: SyncSender<SessionEvent>,
     event_rx: Receiver<SessionEvent>,
     _thread_affine: PhantomData<Rc<()>>,
@@ -178,13 +179,15 @@ impl WasapiBackend {
 
         let (tx, rx) = mpsc::sync_channel::<SessionEvent>(EVENT_QUEUE_CAPACITY);
         let (managers, session_notifications) = activate_all_render_managers(&enumerator, &tx)?;
+        let initial_count = u32::try_from(managers.len()).unwrap_or(0);
 
         let mut backend = Self {
             session_events: Vec::new(),
             registered_ids: HashSet::new(),
             session_notifications,
-            managers,
+            managers: RefCell::new(managers),
             enumerator,
+            last_render_count: Cell::new(initial_count),
             event_tx: tx,
             event_rx: rx,
             _thread_affine: PhantomData,
@@ -291,7 +294,8 @@ impl WasapiBackend {
     /// deduplicated per-session callbacks for any session not yet tracked. Call
     /// this outside COM callbacks (e.g. after draining [`SessionEvent::Created`]).
     pub fn sync_session_notifications(&mut self) -> Result<(), AudioError> {
-        for manager in &self.managers {
+        let managers = self.active_managers();
+        for manager in &managers {
             let enumerator = match unsafe { manager.GetSessionEnumerator() } {
                 Ok(e) => e,
                 Err(e) => {
@@ -350,12 +354,20 @@ impl WasapiBackend {
     }
 
     fn active_managers(&self) -> Vec<IAudioSessionManager2> {
-        let mut managers = Vec::new();
-        if let Ok(collection) = unsafe {
+        // Check active endpoint count cheaply; only re-activate COM
+        // IAudioSessionManager2 proxies when endpoints are added or removed
+        // (e.g. virtual devices finishing attach or USB/BT hot-plug).
+        let current_collection = unsafe {
             self.enumerator
                 .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-        } && let Ok(count) = unsafe { collection.GetCount() }
+        };
+        if let Ok(collection) = current_collection
+            && let Ok(count) = unsafe { collection.GetCount() }
         {
+            if count == self.last_render_count.get() && !self.managers.borrow().is_empty() {
+                return self.managers.borrow().clone();
+            }
+            let mut managers = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
             for i in 0..count {
                 if let Ok(device) = unsafe { collection.Item(i) }
                     && let Ok(manager) =
@@ -364,12 +376,13 @@ impl WasapiBackend {
                     managers.push(manager);
                 }
             }
+            if !managers.is_empty() {
+                self.last_render_count.set(count);
+                self.managers.borrow_mut().clone_from(&managers);
+                return managers;
+            }
         }
-        if managers.is_empty() {
-            self.managers.clone()
-        } else {
-            managers
-        }
+        self.managers.borrow().clone()
     }
 
     fn with_session<T>(
@@ -424,26 +437,8 @@ impl AudioBackend for WasapiBackend {
     }
 
     fn list_sessions(&self) -> Result<Vec<AudioSession>, AudioError> {
-        let mut managers = Vec::new();
-        if let Ok(collection) = unsafe {
-            self.enumerator
-                .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-        } && let Ok(count) = unsafe { collection.GetCount() }
-        {
-            for i in 0..count {
-                if let Ok(device) = unsafe { collection.Item(i) }
-                    && let Ok(manager) =
-                        unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
-                {
-                    managers.push(manager);
-                }
-            }
-        }
-        let managers_iter: &[IAudioSessionManager2] = if managers.is_empty() {
-            &self.managers
-        } else {
-            &managers
-        };
+        let managers = self.active_managers();
+        let managers_iter: &[IAudioSessionManager2] = &managers;
 
         let mut out = Vec::new();
         let mut seen = HashSet::new();

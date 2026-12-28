@@ -942,25 +942,8 @@ impl RustMixWinUi {
                 }
             }
             self.devices = devices;
-            let live_playback_names: Vec<String> =
-                self.devices.iter().map(|d| d.name.clone()).collect();
-            let live_capture_names: Vec<String> = self
-                .capture_devices
-                .iter()
-                .map(|d| d.name.clone())
-                .collect();
-            self.config
-                .device_manager
-                .sync_connected_devices(&live_playback_names, &live_capture_names);
-            // Also merge ALL Windows endpoint states (incl. disconnected/non-present Bluetooth devices)
-            // with bus/interface metadata for accurate Windows-style connector icons.
-            let all_pb = rustmix_audio::enumerate_all_endpoints_with_bus(false).unwrap_or_default();
-            let all_cap = rustmix_audio::enumerate_all_endpoints_with_bus(true).unwrap_or_default();
-            self.config
-                .device_manager
-                .merge_all_endpoints_with_bus(&all_pb, &all_cap);
-            // Auto-switch fallback runs once at the end of refresh_audio() after both
-            // playback and capture lists are synced.
+            // All-endpoint bus metadata merge runs once after both playback and capture
+            // lists have been refreshed below (avoids duplicate COM enumeration).
         }
 
         if let Ok(all_capture) = audio.list_capture_devices() {
@@ -1173,6 +1156,8 @@ impl RustMixWinUi {
             && let Ok(mut cfg) = dsp.mic_config.lock()
         {
             cfg.muted = ch_muted;
+            drop(cfg);
+            dsp.mark_mic_dirty();
         }
 
         let Some(audio) = self.audio.as_ref() else {
@@ -1260,6 +1245,8 @@ fn apply_channel_dsp(dsp: &DspHookControls, config: &WinUiConfig, id: ChannelId)
             })
             .collect();
         eqs[idx] = eq;
+        drop(eqs);
+        dsp.mark_eq_dirty();
     }
 
     if let Ok(mut effects) = dsp.channel_effects.lock() {
@@ -1282,6 +1269,8 @@ fn apply_channel_dsp(dsp: &DspHookControls, config: &WinUiConfig, id: ChannelId)
             fx.smart_volume.set_amount(page.smart_vol_level as f32);
         }
         effects[idx] = fx;
+        drop(effects);
+        dsp.mark_effects_dirty();
     }
 }
 
@@ -1333,7 +1322,7 @@ impl RustMixWinUi {
             if let Some(mic_state) = self.states.iter().find(|s| s.id == ChannelId::Mic) {
                 cfg.muted = mic_state.muted;
             }
-            log_line(&format!(
+            let summary = format!(
                 "MicDSP synced: nc={} ({:.0}%), gate={} ({:.0} dB, auto={}), comp={} (ratio {:.1}:1, thr {:.0} dB)",
                 cfg.noise_cancellation.enabled,
                 cfg.noise_cancellation.intensity * 100.0,
@@ -1343,7 +1332,10 @@ impl RustMixWinUi {
                 cfg.compressor.enabled,
                 cfg.compressor.ratio,
                 cfg.compressor.threshold_db
-            ));
+            );
+            drop(cfg);
+            dsp.mark_mic_dirty();
+            log_line(&summary);
         }
     }
 
@@ -6508,9 +6500,9 @@ impl Component for RustMixWinUi {
                         self.virtual_status
                     ));
                 }
-                // Live hot-plug check: detect disconnected/reconnected headphones & mics every ~1.2s
+                // Live hot-plug check: detect disconnected/reconnected headphones & mics every ~3s
                 // and auto-switch ALL channels + physical WASAPI bridge immediately.
-                if self.last_device_auto_check.elapsed() >= Duration::from_millis(1200)
+                if self.last_device_auto_check.elapsed() >= Duration::from_millis(3000)
                     && let Some(audio) = self.audio.as_ref()
                 {
                     self.last_device_auto_check = Instant::now();
@@ -6656,48 +6648,50 @@ impl Component for RustMixWinUi {
                     // ring buffer (Windows only migrates streams on reopen), map that
                     // vacated ring's live peak to the app's assigned meter column so
                     // the visual meter follows the assignment instantly.
-                    let slot_of = |ch: ChannelId| -> Option<usize> {
-                        match ch {
-                            ChannelId::Game => Some(1),
-                            ChannelId::Chat => Some(2),
-                            ChannelId::Media => Some(3),
-                            ChannelId::Aux => Some(4),
-                            ChannelId::Master | ChannelId::Mic => None,
-                        }
-                    };
-                    let mut assigned_counts = [0usize; 5];
-                    for (s, _) in self.session_hold.values() {
-                        let key = clean_display_name(&s.display_name).to_ascii_lowercase();
-                        let ch = self
-                            .config
-                            .assignments
-                            .get(&key)
-                            .copied()
-                            .or_else(|| self.assignments.get(&s.id).copied())
-                            .unwrap_or_else(|| classify_session(s));
-                        if let Some(slot) = slot_of(ch) {
-                            assigned_counts[slot] = assigned_counts[slot].saturating_add(1);
-                        }
-                    }
-                    let mut moved_from = [false; 5];
-                    for (app_key, &origin_ch) in &self.ring_origin {
-                        let Some(src_slot) = slot_of(origin_ch) else {
-                            continue;
+                    if !self.ring_origin.is_empty() {
+                        let slot_of = |ch: ChannelId| -> Option<usize> {
+                            match ch {
+                                ChannelId::Game => Some(1),
+                                ChannelId::Chat => Some(2),
+                                ChannelId::Media => Some(3),
+                                ChannelId::Aux => Some(4),
+                                ChannelId::Master | ChannelId::Mic => None,
+                            }
                         };
-                        if assigned_counts[src_slot] > 0 || raw[src_slot] <= 0.004 {
-                            continue;
+                        let mut assigned_counts = [0usize; 5];
+                        for (s, _) in self.session_hold.values() {
+                            let key = clean_display_name(&s.display_name).to_ascii_lowercase();
+                            let ch = self
+                                .config
+                                .assignments
+                                .get(&key)
+                                .copied()
+                                .or_else(|| self.assignments.get(&s.id).copied())
+                                .unwrap_or_else(|| classify_session(s));
+                            if let Some(slot) = slot_of(ch) {
+                                assigned_counts[slot] = assigned_counts[slot].saturating_add(1);
+                            }
                         }
-                        if let Some(&target_ch) = self.config.assignments.get(app_key)
-                            && target_ch != origin_ch
-                            && let Some(dst_slot) = slot_of(target_ch)
-                        {
-                            raw[dst_slot] = raw[dst_slot].max(raw[src_slot]);
-                            moved_from[src_slot] = true;
+                        let mut moved_from = [false; 5];
+                        for (app_key, &origin_ch) in &self.ring_origin {
+                            let Some(src_slot) = slot_of(origin_ch) else {
+                                continue;
+                            };
+                            if assigned_counts[src_slot] > 0 || raw[src_slot] <= 0.004 {
+                                continue;
+                            }
+                            if let Some(&target_ch) = self.config.assignments.get(app_key)
+                                && target_ch != origin_ch
+                                && let Some(dst_slot) = slot_of(target_ch)
+                            {
+                                raw[dst_slot] = raw[dst_slot].max(raw[src_slot]);
+                                moved_from[src_slot] = true;
+                            }
                         }
-                    }
-                    for slot in 1..=4 {
-                        if moved_from[slot] {
-                            raw[slot] = 0.0;
+                        for slot in 1..=4 {
+                            if moved_from[slot] {
+                                raw[slot] = 0.0;
+                            }
                         }
                     }
                     let attack_alpha = 1.0 - (-dt_s / METER_ATTACK_TAU_S).exp();
@@ -10547,6 +10541,8 @@ impl Application for RustMixApp {
                                     mcfg.compressor.ratio = comp_lvl.mul_add(11.0, 1.0);
                                     mcfg.compressor.threshold_db = comp_lvl.mul_add(-32.0, -6.0);
                                     mcfg.compressor.makeup_gain_db = 0.0;
+                                    drop(mcfg);
+                                    controls.mark_mic_dirty();
                                 }
                             },
                         ) {
@@ -10784,6 +10780,8 @@ impl Application for RustMixApp {
                         && let Ok(mut cfg) = dsp.mic_config.lock()
                     {
                         cfg.muted = new_muted;
+                        drop(cfg);
+                        dsp.mark_mic_dirty();
                     }
                 } else {
                     shared

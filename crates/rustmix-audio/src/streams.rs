@@ -1,12 +1,11 @@
-use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, EDataFlow, ERole, IAudioCaptureClient, IAudioClient,
     IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture,
     eConsole, eMultimedia, eRender,
@@ -19,12 +18,248 @@ use crate::{AudioError, PcmFormat};
 
 /// `WAVE_FORMAT_IEEE_FLOAT` constant (`0x0003`).
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-/// Shared-mode buffer duration in 100-nanosecond units (~50 ms).
-const BUFFER_DURATION_100NS: i64 = 200_000;
-/// Bounded queue depth (in PCM chunks) for capture and render threads.
-const STREAM_QUEUE_CHUNKS: usize = 6;
-/// Sleep interval when polling shared-mode buffers.
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// Shared-mode buffer duration in 100-nanosecond units (30 ms).
+///
+/// Increased slightly from 20 ms to give headroom against normal OS scheduling
+/// jitter and prevent crackle/underruns while keeping end-to-end latency low.
+const BUFFER_DURATION_100NS: i64 = 300_000;
+/// Maximum queued render/capture latency in milliseconds inside the lock-free-friendly ring.
+const RING_CAPACITY_MS: usize = 40;
+/// Sleep interval when polling shared-mode buffers with a high-resolution waitable timer.
+const POLL_INTERVAL: Duration = Duration::from_millis(4);
+/// Consecutive transient WASAPI errors before declaring a stream unhealthy.
+const MAX_CONSECUTIVE_ERRORS: u32 = 10;
+
+/// Thread-owned Windows high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`).
+struct HighResTimer {
+    handle: *mut std::ffi::c_void,
+}
+
+unsafe impl Send for HighResTimer {}
+
+impl HighResTimer {
+    fn new() -> Self {
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const TIMER_MODIFY_STATE: u32 = 0x0002;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateWaitableTimerExW(
+                security_attributes: *const std::ffi::c_void,
+                timer_name: *const u16,
+                flags: u32,
+                desired_access: u32,
+            ) -> *mut std::ffi::c_void;
+        }
+
+        let access = TIMER_MODIFY_STATE | SYNCHRONIZE;
+        let mut handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                access,
+            )
+        };
+        if handle.is_null() {
+            handle =
+                unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), 0, access) };
+        }
+        Self { handle }
+    }
+
+    fn sleep(&self, duration: Duration) {
+        const INFINITE: u32 = 0xFFFF_FFFF;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetWaitableTimer(
+                timer: *mut std::ffi::c_void,
+                due_time: *const i64,
+                period: i32,
+                completion_routine: *const std::ffi::c_void,
+                arg_to_completion_routine: *const std::ffi::c_void,
+                resume: i32,
+            ) -> i32;
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+        }
+
+        if duration.is_zero() {
+            return;
+        }
+        if self.handle.is_null() {
+            thread::sleep(duration);
+            return;
+        }
+        let hundred_ns = duration.as_nanos() / 100;
+        let due_100ns = -i64::try_from(hundred_ns.max(1)).unwrap_or(i64::MAX);
+        let ok = unsafe {
+            SetWaitableTimer(
+                self.handle,
+                &raw const due_100ns,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        if ok == 0 {
+            thread::sleep(duration);
+            return;
+        }
+        let _ = unsafe { WaitForSingleObject(self.handle, INFINITE) };
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        if !self.handle.is_null() {
+            let _ = unsafe { CloseHandle(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Registers an audio pump thread with Windows MMCSS (`"Pro Audio"`) for
+/// glitch-free scheduling priority, reverting cleanly on drop.
+struct MmcssGuard {
+    handle: *mut std::ffi::c_void,
+}
+
+impl MmcssGuard {
+    fn enter_pro_audio() -> Self {
+        #[link(name = "avrt")]
+        unsafe extern "system" {
+            fn AvSetMmThreadCharacteristicsW(
+                task_name: *const u16,
+                task_index: *mut u32,
+            ) -> *mut std::ffi::c_void;
+        }
+        // "Pro Audio\0"
+        const TASK_NAME: [u16; 10] = [
+            b'P' as u16,
+            b'r' as u16,
+            b'o' as u16,
+            b' ' as u16,
+            b'A' as u16,
+            b'u' as u16,
+            b'd' as u16,
+            b'i' as u16,
+            b'o' as u16,
+            0,
+        ];
+        let mut task_index = 0u32;
+        let handle =
+            unsafe { AvSetMmThreadCharacteristicsW(TASK_NAME.as_ptr(), &raw mut task_index) };
+        Self { handle }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        #[link(name = "avrt")]
+        unsafe extern "system" {
+            fn AvRevertMmThreadCharacteristics(avrt_handle: *mut std::ffi::c_void) -> i32;
+        }
+        if !self.handle.is_null() {
+            let _ = unsafe { AvRevertMmThreadCharacteristics(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Pre-allocated circular `f32` PCM buffer eliminating per-chunk heap allocations.
+struct SampleRing {
+    buf: Box<[f32]>,
+    head: usize,
+    len: usize,
+    channels: usize,
+}
+
+impl SampleRing {
+    fn with_capacity_samples(capacity: usize, channels: usize) -> Self {
+        let ch = channels.max(1);
+        let aligned = (capacity.max(ch) / ch) * ch;
+        Self {
+            buf: vec![0.0_f32; aligned].into_boxed_slice(),
+            head: 0,
+            len: 0,
+            channels: ch,
+        }
+    }
+
+    fn push_slice(&mut self, data: &[f32]) {
+        if data.is_empty() {
+            return;
+        }
+        let cap = self.buf.len();
+        let needed = self.len.saturating_add(data.len());
+        if needed > cap {
+            let excess = needed - cap;
+            let drop_samples = excess.div_ceil(self.channels) * self.channels;
+            let actual_drop = drop_samples.min(self.len);
+            self.head = (self.head + actual_drop) % cap;
+            self.len -= actual_drop;
+        }
+        let copy_len = data.len().min(cap);
+        let src = &data[data.len() - copy_len..];
+        let tail = (self.head + self.len) % cap;
+        let first = copy_len.min(cap - tail);
+        self.buf[tail..tail + first].copy_from_slice(&src[..first]);
+        let rest = copy_len - first;
+        if rest > 0 {
+            self.buf[..rest].copy_from_slice(&src[first..]);
+        }
+        self.len += copy_len;
+    }
+
+    fn drain_all_into(&mut self, out: &mut Vec<f32>) {
+        if self.len == 0 {
+            return;
+        }
+        let cap = self.buf.len();
+        let n = self.len;
+        out.reserve(n);
+        let first = n.min(cap - self.head);
+        out.extend_from_slice(&self.buf[self.head..self.head + first]);
+        let rest = n - first;
+        if rest > 0 {
+            out.extend_from_slice(&self.buf[..rest]);
+        }
+        self.head = (self.head + n) % cap;
+        self.len = 0;
+    }
+
+    /// Pop up to `out.len()` samples directly into `out`, zero-filling any tail underrun.
+    fn pop_into_slice(&mut self, out: &mut [f32]) -> usize {
+        let cap = self.buf.len();
+        let take = self.len.min(out.len());
+        if take > 0 {
+            let first = take.min(cap - self.head);
+            out[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+            let rest = take - first;
+            if rest > 0 {
+                out[first..take].copy_from_slice(&self.buf[..rest]);
+            }
+            self.head = (self.head + take) % cap;
+            self.len -= take;
+        }
+        if take < out.len() {
+            out[take..].fill(0.0);
+        }
+        take
+    }
+}
+
+fn is_fatal_wasapi_error(err: &windows::core::Error) -> bool {
+    let code = err.code();
+    code == AUDCLNT_E_DEVICE_INVALIDATED || code == AUDCLNT_E_SERVICE_NOT_RUNNING
+}
 
 struct ClientGuard {
     client: IAudioClient,
@@ -130,7 +365,7 @@ fn init_shared_client(device: &IMMDevice) -> Result<(IAudioClient, PcmFormat), A
 pub struct AudioCaptureStream {
     format: PcmFormat,
     device_id: String,
-    rx: Receiver<Vec<f32>>,
+    ring: Arc<Mutex<SampleRing>>,
     stop: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -142,8 +377,8 @@ impl AudioCaptureStream {
     #[allow(clippy::too_many_lines)]
     pub fn open(device_id: Option<&str>) -> Result<Self, AudioError> {
         let requested = device_id.map(str::to_owned);
-        let (init_tx, init_rx) = mpsc::channel::<Result<(PcmFormat, String), AudioError>>();
-        let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(STREAM_QUEUE_CHUNKS);
+        let (init_tx, init_rx) =
+            mpsc::channel::<Result<(PcmFormat, String, Arc<Mutex<SampleRing>>), AudioError>>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
         let healthy = Arc::new(AtomicBool::new(true));
@@ -158,6 +393,7 @@ impl AudioCaptureStream {
                     )));
                     return;
                 };
+                let _mmcss = MmcssGuard::enter_pro_audio();
 
                 let init = (|| {
                     let (device, resolved_id) =
@@ -169,12 +405,20 @@ impl AudioCaptureStream {
                         })?;
                     unsafe { client.Start() }
                         .map_err(|e| AudioError::Backend(format!("IAudioClient::Start: {e}")))?;
-                    Ok((client, capture, format, resolved_id))
+                    let channels = usize::from(format.channels);
+                    let cap_samples = ((format.sample_rate as usize * RING_CAPACITY_MS) / 1_000)
+                        .saturating_mul(channels)
+                        .max(channels * 480);
+                    let ring = Arc::new(Mutex::new(SampleRing::with_capacity_samples(
+                        cap_samples,
+                        channels,
+                    )));
+                    Ok((client, capture, format, resolved_id, ring))
                 })();
 
-                let (client, capture, format, resolved_id) = match init {
+                let (client, capture, format, resolved_id, ring) = match init {
                     Ok(state) => {
-                        let _ = init_tx.send(Ok((state.2, state.3.clone())));
+                        let _ = init_tx.send(Ok((state.2, state.3.clone(), Arc::clone(&state.4))));
                         state
                     }
                     Err(err) => {
@@ -184,17 +428,17 @@ impl AudioCaptureStream {
                 };
                 let client_guard = ClientGuard { client };
                 let channels = usize::from(format.channels);
-                run_capture_loop(&capture, channels, &stop_worker, &pcm_tx);
+                run_capture_loop(&capture, channels, &stop_worker, &ring);
                 healthy_worker.store(false, Ordering::Release);
                 let _ = (client_guard, resolved_id);
             })
             .map_err(|e| AudioError::Backend(format!("failed to spawn capture thread: {e}")))?;
 
         match init_rx.recv() {
-            Ok(Ok((format, device_id))) => Ok(Self {
+            Ok(Ok((format, device_id, ring))) => Ok(Self {
                 format,
                 device_id,
-                rx: pcm_rx,
+                ring,
                 stop,
                 healthy,
                 join: Some(join),
@@ -227,8 +471,8 @@ impl AudioCaptureStream {
 
     /// Non-blocking drain of all currently queued interleaved `f32` samples.
     pub fn drain_samples(&self, out: &mut Vec<f32>) {
-        while let Ok(chunk) = self.rx.try_recv() {
-            out.extend_from_slice(&chunk);
+        if let Ok(mut ring) = self.ring.lock() {
+            ring.drain_all_into(out);
         }
     }
 }
@@ -246,13 +490,26 @@ fn run_capture_loop(
     capture: &IAudioCaptureClient,
     channels: usize,
     stop_worker: &AtomicBool,
-    pcm_tx: &SyncSender<Vec<f32>>,
+    ring: &Arc<Mutex<SampleRing>>,
 ) {
+    let timer = HighResTimer::new();
+    let mut scratch = Vec::<f32>::with_capacity(2048);
+    let mut consecutive_errors = 0u32;
+
     while !stop_worker.load(Ordering::Acquire) {
         let mut got_packet = false;
+        let mut fatal = false;
         loop {
-            let Ok(packet_frames) = (unsafe { capture.GetNextPacketSize() }) else {
-                break;
+            let packet_frames = match unsafe { capture.GetNextPacketSize() } {
+                Ok(n) => n,
+                Err(err) => {
+                    if is_fatal_wasapi_error(&err) {
+                        fatal = true;
+                    } else {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                    }
+                    break;
+                }
             };
             if packet_frames == 0 {
                 break;
@@ -260,7 +517,7 @@ fn run_capture_loop(
             let mut data_ptr = std::ptr::null_mut::<u8>();
             let mut num_frames = 0u32;
             let mut flags = 0u32;
-            if unsafe {
+            if let Err(err) = unsafe {
                 capture.GetBuffer(
                     &raw mut data_ptr,
                     &raw mut num_frames,
@@ -268,34 +525,50 @@ fn run_capture_loop(
                     None,
                     None,
                 )
-            }
-            .is_err()
-            {
+            } {
+                if is_fatal_wasapi_error(&err) {
+                    fatal = true;
+                } else {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                }
                 break;
             }
 
+            consecutive_errors = 0;
             let sample_count = (num_frames as usize).saturating_mul(channels);
-            let chunk = if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null()
-            {
-                vec![0.0f32; sample_count]
-            } else {
-                let bytes =
-                    unsafe { std::slice::from_raw_parts(data_ptr, sample_count.saturating_mul(4)) };
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect()
-            };
+            scratch.clear();
+            scratch.resize(sample_count, 0.0);
+            if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) == 0 && !data_ptr.is_null() {
+                // Bulk copy little-endian IEEE f32 PCM samples instead of per-sample byte decoding.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data_ptr,
+                        scratch.as_mut_ptr().cast::<u8>(),
+                        sample_count.saturating_mul(4),
+                    );
+                }
+            }
 
-            let _ = unsafe { capture.ReleaseBuffer(num_frames) };
-            let _ = pcm_tx.try_send(chunk);
+            let release_res = unsafe { capture.ReleaseBuffer(num_frames) };
+            if let Err(err) = release_res {
+                if is_fatal_wasapi_error(&err) {
+                    fatal = true;
+                    break;
+                }
+                consecutive_errors = consecutive_errors.saturating_add(1);
+            }
+
+            if let Ok(mut guard) = ring.lock() {
+                guard.push_slice(&scratch);
+            }
             got_packet = true;
         }
 
+        if fatal || consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+            break;
+        }
         if !got_packet {
-            thread::sleep(POLL_INTERVAL);
+            timer.sleep(POLL_INTERVAL);
         }
     }
 }
@@ -305,7 +578,7 @@ fn run_capture_loop(
 pub struct AudioRenderStream {
     format: PcmFormat,
     device_id: String,
-    tx: SyncSender<Vec<f32>>,
+    ring: Arc<Mutex<SampleRing>>,
     stop: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -317,8 +590,8 @@ impl AudioRenderStream {
     #[allow(clippy::too_many_lines)]
     pub fn open(device_id: Option<&str>) -> Result<Self, AudioError> {
         let requested = device_id.map(str::to_owned);
-        let (init_tx, init_rx) = mpsc::channel::<Result<(PcmFormat, String), AudioError>>();
-        let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(STREAM_QUEUE_CHUNKS);
+        let (init_tx, init_rx) =
+            mpsc::channel::<Result<(PcmFormat, String, Arc<Mutex<SampleRing>>), AudioError>>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
         let healthy = Arc::new(AtomicBool::new(true));
@@ -333,6 +606,7 @@ impl AudioRenderStream {
                     )));
                     return;
                 };
+                let _mmcss = MmcssGuard::enter_pro_audio();
 
                 let init = (|| {
                     let (device, resolved_id) =
@@ -346,12 +620,20 @@ impl AudioRenderStream {
                         })?;
                     unsafe { client.Start() }
                         .map_err(|e| AudioError::Backend(format!("IAudioClient::Start: {e}")))?;
-                    Ok((client, render, buffer_frames, format, resolved_id))
+                    let channels = usize::from(format.channels);
+                    let cap_samples = ((format.sample_rate as usize * RING_CAPACITY_MS) / 1_000)
+                        .saturating_mul(channels)
+                        .max(channels * 480);
+                    let ring = Arc::new(Mutex::new(SampleRing::with_capacity_samples(
+                        cap_samples,
+                        channels,
+                    )));
+                    Ok((client, render, buffer_frames, format, resolved_id, ring))
                 })();
 
-                let (client, render, buffer_frames, format, resolved_id) = match init {
+                let (client, render, buffer_frames, format, resolved_id, ring) = match init {
                     Ok(state) => {
-                        let _ = init_tx.send(Ok((state.3, state.4.clone())));
+                        let _ = init_tx.send(Ok((state.3, state.4.clone(), Arc::clone(&state.5))));
                         state
                     }
                     Err(err) => {
@@ -361,78 +643,80 @@ impl AudioRenderStream {
                 };
                 let client_guard = ClientGuard { client };
                 let channels = usize::from(format.channels);
-                let mut pending = VecDeque::<f32>::new();
-
-                let max_pending_samples =
-                    ((format.sample_rate as usize * 30) / 1_000).saturating_mul(channels);
+                let timer = HighResTimer::new();
                 let mut consecutive_errors = 0u32;
 
                 while !stop_worker.load(Ordering::Acquire) {
-                    while let Ok(chunk) = pcm_rx.try_recv() {
-                        pending.extend(chunk);
-                    }
-                    // Keep latency bounded to <= 30 ms; drop oldest whole frames on drift.
-                    if pending.len() > max_pending_samples {
-                        let excess = pending.len() - max_pending_samples;
-                        let drop_samples = (excess / channels) * channels;
-                        pending.drain(..drop_samples);
-                    }
-
-                    let Ok(padding) = (unsafe { client_guard.client.GetCurrentPadding() }) else {
-                        consecutive_errors = consecutive_errors.saturating_add(1);
-                        if consecutive_errors >= 10 {
-                            healthy_worker.store(false, Ordering::Release);
-                            break;
+                    let padding = match unsafe { client_guard.client.GetCurrentPadding() } {
+                        Ok(p) => p,
+                        Err(err) => {
+                            if is_fatal_wasapi_error(&err) {
+                                break;
+                            }
+                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                                break;
+                            }
+                            timer.sleep(POLL_INTERVAL);
+                            continue;
                         }
-                        thread::sleep(POLL_INTERVAL);
-                        continue;
                     };
                     let available_frames = buffer_frames.saturating_sub(padding);
                     if available_frames == 0 {
                         consecutive_errors = 0;
-                        thread::sleep(POLL_INTERVAL);
+                        timer.sleep(POLL_INTERVAL);
                         continue;
                     }
 
-                    let Ok(data_ptr) = (unsafe { render.GetBuffer(available_frames) }) else {
-                        consecutive_errors = consecutive_errors.saturating_add(1);
-                        if consecutive_errors >= 10 {
-                            healthy_worker.store(false, Ordering::Release);
-                            break;
+                    let data_ptr = match unsafe { render.GetBuffer(available_frames) } {
+                        Ok(p) => p,
+                        Err(err) => {
+                            if is_fatal_wasapi_error(&err) {
+                                break;
+                            }
+                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                                break;
+                            }
+                            timer.sleep(POLL_INTERVAL);
+                            continue;
                         }
-                        thread::sleep(POLL_INTERVAL);
-                        continue;
                     };
 
                     consecutive_errors = 0;
                     let sample_count = (available_frames as usize).saturating_mul(channels);
+                    // Safe: WASAPI guarantees `f32`-aligned writable buffer for `WAVE_FORMAT_IEEE_FLOAT`.
+                    #[allow(clippy::cast_ptr_alignment)]
                     let out = unsafe {
-                        std::slice::from_raw_parts_mut(data_ptr, sample_count.saturating_mul(4))
+                        std::slice::from_raw_parts_mut(data_ptr.cast::<f32>(), sample_count)
                     };
-                    for slot in out.as_chunks_mut::<4>().0 {
-                        let sample = pending.pop_front().unwrap_or(0.0);
-                        slot.copy_from_slice(&sample.to_le_bytes());
+                    if let Ok(mut guard) = ring.lock() {
+                        guard.pop_into_slice(out);
+                    } else {
+                        out.fill(0.0);
                     }
 
-                    if unsafe { render.ReleaseBuffer(available_frames, 0) }.is_err() {
+                    if let Err(err) = unsafe { render.ReleaseBuffer(available_frames, 0) } {
+                        if is_fatal_wasapi_error(&err) {
+                            break;
+                        }
                         consecutive_errors = consecutive_errors.saturating_add(1);
-                        if consecutive_errors >= 10 {
-                            healthy_worker.store(false, Ordering::Release);
+                        if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
                             break;
                         }
                     }
                     let _ = resolved_id;
-                    thread::sleep(POLL_INTERVAL);
+                    timer.sleep(POLL_INTERVAL);
                 }
                 healthy_worker.store(false, Ordering::Release);
             })
             .map_err(|e| AudioError::Backend(format!("failed to spawn render thread: {e}")))?;
 
         match init_rx.recv() {
-            Ok(Ok((format, device_id))) => Ok(Self {
+            Ok(Ok((format, device_id, ring))) => Ok(Self {
                 format,
                 device_id,
-                tx: pcm_tx,
+                ring,
                 stop,
                 healthy,
                 join: Some(join),
@@ -463,8 +747,8 @@ impl AudioRenderStream {
         self.healthy.load(Ordering::Acquire)
     }
 
-    /// Enqueues interleaved `f32` PCM samples for playback without blocking.
-    /// Excess chunks are dropped when the bounded queue is full.
+    /// Enqueues interleaved `f32` PCM samples for playback without allocating or blocking.
+    /// Oldest buffered frames are dropped if the 40 ms ring overflows.
     pub fn push_samples(&self, samples: &[f32]) -> Result<(), AudioError> {
         if !self.is_healthy() {
             return Err(AudioError::Backend("render stream invalidated".to_owned()));
@@ -472,12 +756,10 @@ impl AudioRenderStream {
         if samples.is_empty() {
             return Ok(());
         }
-        match self.tx.try_send(samples.to_vec()) {
-            Ok(()) | Err(mpsc::TrySendError::Full(_)) => Ok(()),
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                Err(AudioError::Backend("render stream closed".to_owned()))
-            }
+        if let Ok(mut guard) = self.ring.lock() {
+            guard.push_slice(samples);
         }
+        Ok(())
     }
 }
 

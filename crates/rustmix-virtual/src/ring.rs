@@ -1,7 +1,6 @@
 //! Bounded SPSC-friendly PCM ring buffer bridging USB/IP isochronous packets
 //! and the `RustMix` audio/DSP engine.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 /// Stereo 16-bit PCM sample frame (4 bytes: L i16, R i16).
@@ -24,12 +23,77 @@ pub struct PcmRingBuffer {
 
 #[derive(Debug)]
 struct Inner {
-    buf: VecDeque<u8>,
-    capacity: usize,
+    buf: Box<[u8]>,
+    head: usize,
+    len: usize,
     bytes_written: u64,
     bytes_read: u64,
     overruns: u64,
     underruns: u64,
+}
+
+impl Inner {
+    fn push_slice(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let capacity = self.buf.len();
+        let needed = self.len.saturating_add(data.len());
+        if needed > capacity {
+            let excess = needed - capacity;
+            // Keep stereo 16-bit frame alignment.
+            let drop_bytes = excess.div_ceil(BYTES_PER_FRAME) * BYTES_PER_FRAME;
+            let actual_drop = drop_bytes.min(self.len);
+            self.head = (self.head + actual_drop) % capacity;
+            self.len -= actual_drop;
+            self.overruns = self.overruns.saturating_add(1);
+        }
+        let copy_len = data.len().min(capacity);
+        let start = data.len().saturating_sub(copy_len);
+        let src = &data[start..];
+
+        let tail = (self.head + self.len) % capacity;
+        let first = copy_len.min(capacity - tail);
+        self.buf[tail..tail + first].copy_from_slice(&src[..first]);
+        let rest = copy_len - first;
+        if rest > 0 {
+            self.buf[..rest].copy_from_slice(&src[first..]);
+        }
+        self.len += copy_len;
+        self.bytes_written = self.bytes_written.saturating_add(copy_len as u64);
+    }
+
+    fn pop_slice(&mut self, out: &mut [u8]) -> usize {
+        let capacity = self.buf.len();
+        let available = self.len.min(out.len());
+        if available > 0 {
+            let first = available.min(capacity - self.head);
+            out[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+            let rest = available - first;
+            if rest > 0 {
+                out[first..available].copy_from_slice(&self.buf[..rest]);
+            }
+            self.head = (self.head + available) % capacity;
+            self.len -= available;
+        }
+        if available < out.len() {
+            out[available..].fill(0);
+            self.underruns = self.underruns.saturating_add(1);
+        }
+        self.bytes_read = self.bytes_read.saturating_add(available as u64);
+        available
+    }
+
+    const fn stats(&self) -> PcmBufferStats {
+        PcmBufferStats {
+            buffered_bytes: self.len,
+            capacity_bytes: self.buf.len(),
+            bytes_written: self.bytes_written,
+            bytes_read: self.bytes_read,
+            overruns: self.overruns,
+            underruns: self.underruns,
+        }
+    }
 }
 
 /// Snapshot of ring buffer health counters for spike telemetry.
@@ -49,8 +113,9 @@ impl PcmRingBuffer {
         let capacity = capacity_ms.max(1) * BYTES_PER_MS;
         Self {
             inner: Arc::new(Mutex::new(Inner {
-                buf: VecDeque::with_capacity(capacity),
-                capacity,
+                buf: vec![0u8; capacity].into_boxed_slice(),
+                head: 0,
+                len: 0,
                 bytes_written: 0,
                 bytes_read: 0,
                 overruns: 0,
@@ -62,23 +127,42 @@ impl PcmRingBuffer {
     /// Push PCM bytes into the buffer. If full, oldest whole frames are dropped
     /// to preserve frame alignment and bound end-to-end latency.
     pub fn push(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let needed = inner.buf.len().saturating_add(data.len());
-        if needed > inner.capacity {
-            let excess = needed - inner.capacity;
-            // Keep stereo 16-bit frame alignment.
-            let drop_bytes = excess.div_ceil(BYTES_PER_FRAME) * BYTES_PER_FRAME;
-            let actual_drop = drop_bytes.min(inner.buf.len());
-            inner.buf.drain(..actual_drop);
-            inner.overruns = inner.overruns.saturating_add(1);
+        inner.push_slice(data);
+    }
+
+    /// Push multiple slices under a single mutex acquisition (e.g. all ISO packets in a URB).
+    pub fn push_batch<I, S>(&self, slices: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<[u8]>,
+    {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slice in slices {
+            inner.push_slice(slice.as_ref());
         }
-        let copy_len = data.len().min(inner.capacity);
-        let start = data.len().saturating_sub(copy_len);
-        inner.buf.extend(&data[start..]);
-        inner.bytes_written = inner.bytes_written.saturating_add(copy_len as u64);
+    }
+
+    /// Push contiguous slices described by `(start, end)` offsets inside `data` under a single lock.
+    pub fn push_ranges(&self, data: &[u8], ranges: impl IntoIterator<Item = (usize, usize)>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (start, end) in ranges {
+            if start < end && end <= data.len() {
+                inner.push_slice(&data[start..end]);
+            }
+        }
     }
 
     /// Read exactly `out.len()` bytes into `out`. Any missing tail is zero-filled
@@ -88,19 +172,34 @@ impl PcmRingBuffer {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let available = inner.buf.len().min(out.len());
-        for (dst, src) in out[..available]
-            .iter_mut()
-            .zip(inner.buf.drain(..available))
-        {
-            *dst = src;
+        inner.pop_slice(out)
+    }
+
+    /// Read exactly `out.len()` bytes and return updated buffer telemetry under a single lock.
+    pub fn pop_with_stats(&self, out: &mut [u8]) -> (usize, PcmBufferStats) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let available = inner.pop_slice(out);
+        (available, inner.stats())
+    }
+
+    /// Read exactly `out.len()` bytes without updating underrun counters if skipped,
+    /// returning `(bytes_read, stats)`. Used when a channel is muted or gain is zero.
+    pub fn skip_and_stats(&self, len: usize) -> PcmBufferStats {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let capacity = inner.buf.len();
+        let drop_len = inner.len.min(len);
+        if drop_len > 0 {
+            inner.head = (inner.head + drop_len) % capacity;
+            inner.len -= drop_len;
+            inner.bytes_read = inner.bytes_read.saturating_add(drop_len as u64);
         }
-        if available < out.len() {
-            out[available..].fill(0);
-            inner.underruns = inner.underruns.saturating_add(1);
-        }
-        inner.bytes_read = inner.bytes_read.saturating_add(available as u64);
-        available
+        inner.stats()
     }
 
     /// Current buffer telemetry snapshot.
@@ -109,14 +208,7 @@ impl PcmRingBuffer {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        PcmBufferStats {
-            buffered_bytes: inner.buf.len(),
-            capacity_bytes: inner.capacity,
-            bytes_written: inner.bytes_written,
-            bytes_read: inner.bytes_read,
-            overruns: inner.overruns,
-            underruns: inner.underruns,
-        }
+        inner.stats()
     }
 
     /// Clear queued audio without resetting cumulative counters.
@@ -125,30 +217,32 @@ impl PcmRingBuffer {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.buf.clear();
+        inner.head = 0;
+        inner.len = 0;
     }
 }
 
 /// Convert interleaved 16-bit little-endian stereo PCM bytes into normalized `f32` samples.
 pub fn pcm_s16le_to_f32(bytes: &[u8], out: &mut Vec<f32>) {
+    let count = bytes.len() / 2;
     out.clear();
-    out.reserve(bytes.len() / 2);
+    out.reserve(count);
+    let inv = 1.0_f32 / 32_768.0_f32;
     for &[lo, hi] in bytes.as_chunks::<2>().0 {
-        let sample = i16::from_le_bytes([lo, hi]);
-        out.push(f32::from(sample) / 32_768.0);
+        out.push(f32::from(i16::from_le_bytes([lo, hi])) * inv);
     }
 }
 
 /// Convert normalized `f32` samples (`-1.0..=1.0`) into interleaved 16-bit LE PCM bytes.
 pub fn f32_to_pcm_s16le(samples: &[f32], out: &mut Vec<u8>) {
     out.clear();
-    out.reserve(samples.len() * 2);
-    for &sample in samples {
+    out.resize(samples.len() * 2, 0);
+    for (&sample, slot) in samples.iter().zip(out.as_chunks_mut::<2>().0) {
         let clamped = sample.clamp(-1.0, 1.0);
         // Safe cast: clamped to [-32767.0, 32767.0].
         #[allow(clippy::cast_possible_truncation)]
         let q = (clamped * 32_767.0).round() as i16;
-        out.extend_from_slice(&q.to_le_bytes());
+        *slot = q.to_le_bytes();
     }
 }
 
@@ -194,5 +288,19 @@ mod tests {
         ring.pop(&mut out);
         assert!(out[..BYTES_PER_MS - 8].iter().all(|&b| b == 0xAA));
         assert!(out[BYTES_PER_MS - 8..].iter().all(|&b| b == 0xBB));
+    }
+
+    #[test]
+    fn wrap_around_preserves_order() {
+        let ring = PcmRingBuffer::with_capacity_ms(1); // 192 bytes
+        let a = vec![0x11u8; 160];
+        ring.push(&a);
+        let mut tmp = vec![0u8; 160];
+        assert_eq!(ring.pop(&mut tmp), 160);
+        let b: Vec<u8> = (0u8..80).collect();
+        ring.push(&b);
+        let mut out = vec![0u8; 80];
+        assert_eq!(ring.pop(&mut out), 80);
+        assert_eq!(out, b);
     }
 }

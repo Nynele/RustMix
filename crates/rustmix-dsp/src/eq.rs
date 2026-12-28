@@ -50,6 +50,14 @@ impl ParametricEqProcessor {
             if !band.enabled {
                 continue;
             }
+            // Skip unity-gain shelves/peaking filters: bit-exact bypass at zero CPU cost.
+            if matches!(
+                band.kind,
+                FilterKind::LowShelf | FilterKind::Peaking | FilterKind::HighShelf
+            ) && band.gain_db.abs() < 1e-4
+            {
+                continue;
+            }
             coeffs.push(BiquadCoeffs::from_spec(
                 band.kind,
                 sr,
@@ -108,12 +116,39 @@ impl ParametricEqProcessor {
         }
         let num_filters = self.filters.len();
         let channels = self.channels;
+        // Fast path for the common stereo case (simple index loop avoids
+        // debug-mode iterator overhead while LLVM eliminates bounds checks in release).
+        if channels == 2 {
+            let filters = &self.filters[..num_filters];
+            let (st_l, st_r) = self.states[..num_filters * 2].split_at_mut(num_filters);
+            let mut idx = 0;
+            let end = samples.len() & !1;
+            while idx < end {
+                let mut left = samples[idx];
+                let mut right = samples[idx + 1];
+                let mut fi = 0;
+                while fi < num_filters {
+                    let coeffs = &filters[fi];
+                    left = st_l[fi].process_sample(coeffs, left);
+                    right = st_r[fi].process_sample(coeffs, right);
+                    fi += 1;
+                }
+                samples[idx] = left;
+                samples[idx + 1] = right;
+                idx += 2;
+            }
+            return;
+        }
         for frame in samples.chunks_exact_mut(channels) {
             for (ch, sample) in frame.iter_mut().enumerate() {
                 let mut x = *sample;
                 let base = ch * num_filters;
-                for (i, coeffs) in self.filters.iter().enumerate() {
-                    x = self.states[base + i].process_sample(coeffs, x);
+                for (coeffs, state) in self
+                    .filters
+                    .iter()
+                    .zip(self.states[base..base + num_filters].iter_mut())
+                {
+                    x = state.process_sample(coeffs, x);
                 }
                 *sample = x;
             }

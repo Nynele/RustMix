@@ -11,6 +11,7 @@ pub mod mixer;
 pub mod protocol;
 pub mod ring;
 pub mod server;
+pub mod timer;
 pub mod uac1;
 pub mod usbip_cli;
 

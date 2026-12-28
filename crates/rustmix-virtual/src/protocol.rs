@@ -218,8 +218,13 @@ pub enum UsbIpCommand {
     Unlink(CmdUnlink),
 }
 
-/// Read the next `USBIP_CMD_SUBMIT` or `USBIP_CMD_UNLINK` from an imported TCP stream.
-pub fn read_command(r: &mut impl Read) -> io::Result<UsbIpCommand> {
+/// Read the next `USBIP_CMD_SUBMIT` or `USBIP_CMD_UNLINK` from an imported TCP stream,
+/// reusing `data_buf` and `iso_buf` to avoid per-URB heap allocations on the hot audio path.
+pub fn read_command_into(
+    r: &mut impl Read,
+    data_buf: &mut Vec<u8>,
+    iso_buf: &mut Vec<IsoPacketDesc>,
+) -> io::Result<UsbIpCommandHeader> {
     let mut h = [0u8; HEADER_SIZE];
     r.read_exact(&mut h)?;
 
@@ -255,22 +260,21 @@ pub fn read_command(r: &mut impl Read) -> io::Result<UsbIpCommand> {
                 ));
             }
 
-            let data = if direction == USBIP_DIR_OUT && transfer_buffer_length > 0 {
-                let mut buf = vec![0u8; transfer_buffer_length as usize];
-                r.read_exact(&mut buf)?;
-                buf
-            } else {
-                Vec::new()
-            };
+            data_buf.clear();
+            if direction == USBIP_DIR_OUT && transfer_buffer_length > 0 {
+                data_buf.resize(transfer_buffer_length as usize, 0);
+                r.read_exact(data_buf)?;
+            }
 
-            let mut iso_packets = Vec::with_capacity(iso_count);
+            iso_buf.clear();
+            iso_buf.reserve(iso_count);
             for _ in 0..iso_count {
                 let mut d = [0u8; ISO_DESC_SIZE];
                 r.read_exact(&mut d)?;
-                iso_packets.push(IsoPacketDesc::from_bytes(&d));
+                iso_buf.push(IsoPacketDesc::from_bytes(&d));
             }
 
-            Ok(UsbIpCommand::Submit(CmdSubmit {
+            Ok(UsbIpCommandHeader::Submit(CmdSubmitHeader {
                 seqnum,
                 devid,
                 direction,
@@ -281,13 +285,11 @@ pub fn read_command(r: &mut impl Read) -> io::Result<UsbIpCommand> {
                 number_of_packets,
                 interval,
                 setup,
-                data,
-                iso_packets,
             }))
         }
         USBIP_CMD_UNLINK => {
             let unlink_seqnum = u32_be(&h, 20);
-            Ok(UsbIpCommand::Unlink(CmdUnlink {
+            Ok(UsbIpCommandHeader::Unlink(CmdUnlink {
                 seqnum,
                 devid,
                 direction,
@@ -300,6 +302,91 @@ pub fn read_command(r: &mut impl Read) -> io::Result<UsbIpCommand> {
             format!("unexpected USB/IP command: 0x{other:08x}"),
         )),
     }
+}
+
+/// Fixed-size header fields for a `USBIP_CMD_SUBMIT` request (payload lives in reusable buffers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CmdSubmitHeader {
+    pub seqnum: u32,
+    pub devid: u32,
+    pub direction: u32,
+    pub ep: u32,
+    pub transfer_flags: u32,
+    pub transfer_buffer_length: u32,
+    pub start_frame: u32,
+    pub number_of_packets: u32,
+    pub interval: u32,
+    pub setup: [u8; 8],
+}
+
+/// Allocation-free command header parsed by [`read_command_into`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbIpCommandHeader {
+    Submit(CmdSubmitHeader),
+    Unlink(CmdUnlink),
+}
+
+/// Read the next `USBIP_CMD_SUBMIT` or `USBIP_CMD_UNLINK` from an imported TCP stream.
+pub fn read_command(r: &mut impl Read) -> io::Result<UsbIpCommand> {
+    let mut data = Vec::new();
+    let mut iso_packets = Vec::new();
+    match read_command_into(r, &mut data, &mut iso_packets)? {
+        UsbIpCommandHeader::Submit(hdr) => Ok(UsbIpCommand::Submit(CmdSubmit {
+            seqnum: hdr.seqnum,
+            devid: hdr.devid,
+            direction: hdr.direction,
+            ep: hdr.ep,
+            transfer_flags: hdr.transfer_flags,
+            transfer_buffer_length: hdr.transfer_buffer_length,
+            start_frame: hdr.start_frame,
+            number_of_packets: hdr.number_of_packets,
+            interval: hdr.interval,
+            setup: hdr.setup,
+            data,
+            iso_packets,
+        })),
+        UsbIpCommandHeader::Unlink(u) => Ok(UsbIpCommand::Unlink(u)),
+    }
+}
+
+/// Write a `USBIP_RET_SUBMIT` reply, reusing `out` to avoid per-URB heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn write_ret_submit_into(
+    w: &mut impl Write,
+    out: &mut Vec<u8>,
+    seqnum: u32,
+    devid: u32,
+    direction: u32,
+    ep: u32,
+    status: i32,
+    actual_length: u32,
+    start_frame: u32,
+    number_of_packets: u32,
+    error_count: u32,
+    in_data: &[u8],
+    iso_packets: &[IsoPacketDesc],
+) -> io::Result<()> {
+    out.clear();
+    out.reserve(HEADER_SIZE + in_data.len() + iso_packets.len() * ISO_DESC_SIZE);
+    out.extend_from_slice(&USBIP_RET_SUBMIT.to_be_bytes());
+    out.extend_from_slice(&seqnum.to_be_bytes());
+    out.extend_from_slice(&devid.to_be_bytes());
+    out.extend_from_slice(&direction.to_be_bytes());
+    out.extend_from_slice(&ep.to_be_bytes());
+    out.extend_from_slice(&status.to_be_bytes());
+    out.extend_from_slice(&actual_length.to_be_bytes());
+    out.extend_from_slice(&start_frame.to_be_bytes());
+    out.extend_from_slice(&number_of_packets.to_be_bytes());
+    out.extend_from_slice(&error_count.to_be_bytes());
+    out.extend_from_slice(&[0u8; 8]); // padding
+
+    if direction == USBIP_DIR_IN && !in_data.is_empty() {
+        out.extend_from_slice(in_data);
+    }
+    for pkt in iso_packets {
+        pkt.write_to(out);
+    }
+    w.write_all(out)
 }
 
 /// Write a `USBIP_RET_SUBMIT` reply.
@@ -320,25 +407,21 @@ pub fn write_ret_submit(
 ) -> io::Result<()> {
     let mut out =
         Vec::with_capacity(HEADER_SIZE + in_data.len() + iso_packets.len() * ISO_DESC_SIZE);
-    out.extend_from_slice(&USBIP_RET_SUBMIT.to_be_bytes());
-    out.extend_from_slice(&seqnum.to_be_bytes());
-    out.extend_from_slice(&devid.to_be_bytes());
-    out.extend_from_slice(&direction.to_be_bytes());
-    out.extend_from_slice(&ep.to_be_bytes());
-    out.extend_from_slice(&status.to_be_bytes());
-    out.extend_from_slice(&actual_length.to_be_bytes());
-    out.extend_from_slice(&start_frame.to_be_bytes());
-    out.extend_from_slice(&number_of_packets.to_be_bytes());
-    out.extend_from_slice(&error_count.to_be_bytes());
-    out.extend_from_slice(&[0u8; 8]); // padding
-
-    if direction == USBIP_DIR_IN && !in_data.is_empty() {
-        out.extend_from_slice(in_data);
-    }
-    for pkt in iso_packets {
-        pkt.write_to(&mut out);
-    }
-    w.write_all(&out)
+    write_ret_submit_into(
+        w,
+        &mut out,
+        seqnum,
+        devid,
+        direction,
+        ep,
+        status,
+        actual_length,
+        start_frame,
+        number_of_packets,
+        error_count,
+        in_data,
+        iso_packets,
+    )
 }
 
 /// Write a `USBIP_RET_UNLINK` reply.

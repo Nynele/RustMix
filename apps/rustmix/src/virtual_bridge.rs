@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustmix_audio::{AudioCaptureStream, AudioDevice, AudioRenderStream};
@@ -149,6 +150,8 @@ struct WasapiSinkAdapter {
     active_id: String,
     active_name: String,
     target: Arc<Mutex<Option<(String, String)>>>,
+    target_version: Arc<AtomicU64>,
+    seen_version: u64,
     resample_buf: Vec<f32>,
     phase: f64,
     last_retry: std::time::Instant,
@@ -156,14 +159,7 @@ struct WasapiSinkAdapter {
 
 impl WasapiSinkAdapter {
     fn maybe_reopen(&mut self) {
-        let desired = self
-            .target
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some((id, name)) = desired else {
-            return;
-        };
+        let ver = self.target_version.load(Ordering::Acquire);
         let stream_unhealthy = self.stream.as_ref().is_some_and(|s| !s.is_healthy());
         if stream_unhealthy {
             bridge_log(&format!(
@@ -172,10 +168,23 @@ impl WasapiSinkAdapter {
             ));
             self.stream = None;
         }
+        // Fast path: unchanged target and healthy stream -> 0 mutex locks, 0 String clones.
+        if ver == self.seen_version && self.stream.is_some() {
+            return;
+        }
+        let desired = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.seen_version = ver;
+        let Some((id, name)) = desired else {
+            return;
+        };
         if id == self.active_id && self.stream.is_some() {
             return;
         }
-        // Avoid hammering WASAPI every 2ms if an endpoint is temporarily unavailable at cold start.
+        // Avoid hammering WASAPI every tick if an endpoint is temporarily unavailable at cold start.
         if self.stream.is_none()
             && id == self.active_id
             && self.last_retry.elapsed() < std::time::Duration::from_millis(500)
@@ -283,18 +292,14 @@ struct WasapiSourceAdapter {
     active_id: String,
     active_name: String,
     target: Arc<Mutex<Option<(String, String)>>>,
+    target_version: Arc<AtomicU64>,
+    seen_version: u64,
+    last_retry: std::time::Instant,
 }
 
 impl WasapiSourceAdapter {
     fn maybe_reopen(&mut self) {
-        let desired = self
-            .target
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some((id, name)) = desired else {
-            return;
-        };
+        let ver = self.target_version.load(Ordering::Acquire);
         let stream_unhealthy = self.stream.as_ref().is_some_and(|s| !s.is_healthy());
         if stream_unhealthy {
             bridge_log(&format!(
@@ -303,9 +308,30 @@ impl WasapiSourceAdapter {
             ));
             self.stream = None;
         }
+        // Fast path: unchanged target and healthy stream -> 0 mutex locks, 0 String clones.
+        if ver == self.seen_version && self.stream.is_some() {
+            return;
+        }
+        let desired = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.seen_version = ver;
+        let Some((id, name)) = desired else {
+            return;
+        };
         if id == self.active_id && self.stream.is_some() {
             return;
         }
+        // Backoff prevents hammering WASAPI + disk logging every tick if a mic fails to open.
+        if self.stream.is_none()
+            && id == self.active_id
+            && self.last_retry.elapsed() < std::time::Duration::from_millis(500)
+        {
+            return;
+        }
+        self.last_retry = std::time::Instant::now();
         match AudioCaptureStream::open(Some(&id)) {
             Ok(stream) => {
                 bridge_log(&format!("[bridge] capture <- \"{name}\" (id={id})"));
@@ -314,8 +340,11 @@ impl WasapiSourceAdapter {
                 self.stream = Some(stream);
             }
             Err(err) => {
+                self.active_id = id;
+                self.active_name = name;
                 bridge_log(&format!(
-                    "[bridge] failed to open capture \"{name}\": {err}"
+                    "[bridge] failed to open capture \"{}\": {err}",
+                    self.active_name
                 ));
             }
         }
@@ -353,6 +382,14 @@ pub struct DspHookControls {
     test_tone: Arc<Mutex<Option<ActiveTestTone>>>,
     pub target_output: Arc<Mutex<Option<(String, String)>>>,
     pub target_mic: Arc<Mutex<Option<(String, String)>>>,
+    eq_version: Arc<AtomicU64>,
+    fx_version: Arc<AtomicU64>,
+    mic_version: Arc<AtomicU64>,
+    output_version: Arc<AtomicU64>,
+    mic_target_version: Arc<AtomicU64>,
+    has_test_tone: Arc<AtomicBool>,
+    has_mic_playback: Arc<AtomicBool>,
+    has_mic_cmd: Arc<AtomicBool>,
 }
 
 impl Default for DspHookControls {
@@ -376,11 +413,31 @@ impl Default for DspHookControls {
             test_tone: Arc::new(Mutex::new(None)),
             target_output: Arc::new(Mutex::new(None)),
             target_mic: Arc::new(Mutex::new(None)),
+            eq_version: Arc::new(AtomicU64::new(0)),
+            fx_version: Arc::new(AtomicU64::new(0)),
+            mic_version: Arc::new(AtomicU64::new(0)),
+            output_version: Arc::new(AtomicU64::new(0)),
+            mic_target_version: Arc::new(AtomicU64::new(0)),
+            has_test_tone: Arc::new(AtomicBool::new(false)),
+            has_mic_playback: Arc::new(AtomicBool::new(false)),
+            has_mic_cmd: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
 impl DspHookControls {
+    pub fn mark_eq_dirty(&self) {
+        self.eq_version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn mark_effects_dirty(&self) {
+        self.fx_version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn mark_mic_dirty(&self) {
+        self.mic_version.fetch_add(1, Ordering::Release);
+    }
+
     pub fn set_physical_output(&self, id: String, name: String) {
         if is_virtual_device(&name) {
             return;
@@ -389,6 +446,7 @@ impl DspHookControls {
             .target_output
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id, name));
+        self.output_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_physical_mic(&self, id: String, name: String) {
@@ -399,6 +457,7 @@ impl DspHookControls {
             .target_mic
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id, name));
+        self.mic_target_version.fetch_add(1, Ordering::Release);
     }
 
     /// Trigger a short synthesized test tone inside `channel_idx`'s live DSP pipeline.
@@ -421,6 +480,7 @@ impl DspHookControls {
             frame: 0,
             total_frames,
         });
+        self.has_test_tone.store(true, Ordering::Release);
     }
 
     pub fn send_mic_test_cmd(&self, cmd: MicTestCmd) {
@@ -428,6 +488,8 @@ impl DspHookControls {
             .mic_test_cmd
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cmd;
+        self.has_mic_cmd
+            .store(cmd != MicTestCmd::None, Ordering::Release);
     }
 
     pub fn mic_test_state(&self) -> TestLoopbackState {
@@ -632,6 +694,8 @@ where
             active_id: id,
             active_name: name,
             target: Arc::clone(&dsp_controls.target_output),
+            target_version: Arc::clone(&dsp_controls.output_version),
+            seen_version: dsp_controls.output_version.load(Ordering::Acquire),
             resample_buf: Vec::with_capacity(2048),
             phase: 0.0,
             last_retry: std::time::Instant::now(),
@@ -665,6 +729,9 @@ where
             active_id: id,
             active_name: name,
             target: Arc::clone(&dsp_controls.target_mic),
+            target_version: Arc::clone(&dsp_controls.mic_target_version),
+            seen_version: dsp_controls.mic_target_version.load(Ordering::Acquire),
+            last_retry: std::time::Instant::now(),
         }))
     } else {
         bridge_log("[bridge] init capture: NO physical microphone endpoint found!");
@@ -707,32 +774,55 @@ where
         proc.update_params(eq);
     }
 
+    let eq_ver_shared = Arc::clone(&dsp_controls.eq_version);
+    let fx_ver_shared = Arc::clone(&dsp_controls.fx_version);
+    let has_tone_shared = Arc::clone(&dsp_controls.has_test_tone);
+    let has_mic_play_shared = Arc::clone(&dsp_controls.has_mic_playback);
+    let mut seen_eq_ver = eq_ver_shared.load(Ordering::Acquire);
+    let mut seen_fx_ver = fx_ver_shared.load(Ordering::Acquire);
+
     let channel_dsp: ChannelDspHook = Box::new(move |ch, samples| {
         let Some(idx) = channel_eq_index(ch) else {
             return;
         };
 
-        // Sync live EQ parameters.
-        if let Ok(guard) = eq_shared.try_lock()
-            && guard[idx] != last_eqs[idx]
+        // Sync live EQ parameters only when UI bumped eq_version (0 locks steady state).
+        let eq_ver = eq_ver_shared.load(Ordering::Acquire);
+        if eq_ver != seen_eq_ver
+            && let Ok(guard) = eq_shared.try_lock()
         {
-            last_eqs[idx] = guard[idx].clone();
-            eq_procs[idx].update_params(&last_eqs[idx]);
+            for i in 0..4 {
+                if guard[i] != last_eqs[i] {
+                    last_eqs[i] = guard[i].clone();
+                    eq_procs[i].update_params(&last_eqs[i]);
+                }
+            }
+            seen_eq_ver = eq_ver;
         }
 
-        // Sync live effects parameters.
-        if let Ok(guard) = fx_shared.try_lock() {
-            last_fxs[idx] = guard[idx];
+        // Sync live effects parameters only when UI bumped fx_version (0 locks steady state).
+        let fx_ver = fx_ver_shared.load(Ordering::Acquire);
+        if fx_ver != seen_fx_ver
+            && let Ok(guard) = fx_shared.try_lock()
+        {
+            last_fxs = *guard;
+            seen_fx_ver = fx_ver;
         }
 
         // Inject short test tone into this channel before DSP when triggered from UI.
-        if let Ok(mut guard) = tone_shared.try_lock()
-            && let Some(ref mut tone) = *guard
-            && tone.channel_idx == idx
+        if has_tone_shared.load(Ordering::Acquire)
+            && let Ok(mut guard) = tone_shared.try_lock()
         {
-            mix_test_tone(tone, samples);
-            if tone.frame >= tone.total_frames {
-                *guard = None;
+            if let Some(ref mut tone) = *guard {
+                if tone.channel_idx == idx {
+                    mix_test_tone(tone, samples);
+                    if tone.frame >= tone.total_frames {
+                        *guard = None;
+                        has_tone_shared.store(false, Ordering::Release);
+                    }
+                }
+            } else {
+                has_tone_shared.store(false, Ordering::Release);
             }
         }
 
@@ -745,15 +835,20 @@ where
         // Mix Mic test playback queue into the Game output path (index 0) so the
         // user hears the processed microphone recording in their headphones.
         if idx == 0
+            && has_mic_play_shared.load(Ordering::Acquire)
             && let Ok(mut queue) = mic_play_shared.try_lock()
-            && !queue.is_empty()
         {
-            for frame in samples.as_chunks_mut::<2>().0 {
-                if let Some(mono) = queue.pop_front() {
-                    frame[0] = (frame[0] + mono).clamp(-1.0, 1.0);
-                    frame[1] = (frame[1] + mono).clamp(-1.0, 1.0);
-                } else {
-                    break;
+            if queue.is_empty() {
+                has_mic_play_shared.store(false, Ordering::Release);
+            } else {
+                for frame in samples.as_chunks_mut::<2>().0 {
+                    if let Some(mono) = queue.pop_front() {
+                        frame[0] = (frame[0] + mono).clamp(-1.0, 1.0);
+                        frame[1] = (frame[1] + mono).clamp(-1.0, 1.0);
+                    } else {
+                        has_mic_play_shared.store(false, Ordering::Release);
+                        break;
+                    }
                 }
             }
         }
@@ -777,35 +872,55 @@ where
     let mut mono_scratch = Vec::with_capacity(512);
     let mut raw_mono = Vec::with_capacity(512);
 
+    let mic_ver_shared = Arc::clone(&dsp_controls.mic_version);
+    let has_mic_cmd_shared = Arc::clone(&dsp_controls.has_mic_cmd);
+    let has_mic_play_flag = Arc::clone(&dsp_controls.has_mic_playback);
+    let mut seen_mic_ver = mic_ver_shared.load(Ordering::Acquire);
+
     let mic_dsp: MicDspHook = Box::new(move |samples| {
-        if let Ok(guard) = mic_shared.try_lock()
-            && *guard != last_mic_cfg
+        let mic_ver = mic_ver_shared.load(Ordering::Acquire);
+        if mic_ver != seen_mic_ver
+            && let Ok(guard) = mic_shared.try_lock()
         {
-            last_mic_cfg = guard.clone();
-            mic_chain.set_config(&last_mic_cfg);
+            if *guard != last_mic_cfg {
+                last_mic_cfg = guard.clone();
+                mic_chain.set_config(&last_mic_cfg);
+            }
+            seen_mic_ver = mic_ver;
         }
 
         // Convert stereo interleaved frames to mono.
+        let is_recording = recorder.state() == TestLoopbackState::Recording;
         mono_scratch.clear();
-        raw_mono.clear();
         mono_scratch.reserve(samples.len() / 2);
-        raw_mono.reserve(samples.len() / 2);
-        for frame in samples.chunks_exact(2) {
-            let m = f32::midpoint(frame[0], frame[1]);
-            mono_scratch.push(m);
-            raw_mono.push(m);
+        if is_recording {
+            raw_mono.clear();
+            raw_mono.reserve(samples.len() / 2);
+            for frame in samples.chunks_exact(2) {
+                let m = f32::midpoint(frame[0], frame[1]);
+                mono_scratch.push(m);
+                raw_mono.push(m);
+            }
+        } else {
+            for frame in samples.chunks_exact(2) {
+                mono_scratch.push(f32::midpoint(frame[0], frame[1]));
+            }
         }
 
-        // Handle UI commands for Mic test record / playback.
-        if let Ok(mut cmd_guard) = cmd_shared.try_lock() {
+        // Handle UI commands for Mic test record / playback (0 locks when idle).
+        if has_mic_cmd_shared.load(Ordering::Acquire)
+            && let Ok(mut cmd_guard) = cmd_shared.try_lock()
+        {
             let cmd = *cmd_guard;
             *cmd_guard = MicTestCmd::None;
+            has_mic_cmd_shared.store(false, Ordering::Release);
             match cmd {
                 MicTestCmd::None => {}
                 MicTestCmd::StartRecord => {
                     if let Ok(mut q) = play_shared.try_lock() {
                         q.clear();
                     }
+                    has_mic_play_flag.store(false, Ordering::Release);
                     recorder.start_recording();
                 }
                 MicTestCmd::StopRecord => {
@@ -820,6 +935,7 @@ where
                     {
                         q.clear();
                         q.extend(recorder.processed_samples().iter().copied());
+                        has_mic_play_flag.store(!q.is_empty(), Ordering::Release);
                     }
                 }
                 MicTestCmd::StopPlayback => {
@@ -827,6 +943,7 @@ where
                     if let Ok(mut q) = play_shared.try_lock() {
                         q.clear();
                     }
+                    has_mic_play_flag.store(false, Ordering::Release);
                 }
             }
         }
