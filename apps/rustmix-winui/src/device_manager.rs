@@ -401,23 +401,36 @@ impl DeviceManagerState {
     /// Update connected/disconnected status for all historical devices and append any
     /// newly discovered real physical devices to history and channel priority lists.
     pub fn sync_connected_devices(&mut self, playback: &[String], capture: &[String]) {
-        sync_history_vec(&mut self.playback_history, playback, false);
-        sync_history_vec(&mut self.capture_history, capture, true);
+        self.sync_connected_devices_partial(Some(playback), Some(capture));
+    }
 
-        let playback_channels = [
-            ChannelId::Master,
-            ChannelId::Game,
-            ChannelId::Chat,
-            ChannelId::Media,
-            ChannelId::Aux,
-        ];
-        for ch in playback_channels {
-            let list = self.channel_priority.entry(ch).or_default();
-            append_missing_unique(list, &self.playback_history);
+    /// Update only the endpoint flow(s) that refreshed cleanly so a failed capture
+    /// or playback enumeration never overwrites history with stale data.
+    pub fn sync_connected_devices_partial(
+        &mut self,
+        playback: Option<&[String]>,
+        capture: Option<&[String]>,
+    ) {
+        if let Some(pb) = playback {
+            sync_history_vec(&mut self.playback_history, pb, false);
+            let playback_channels = [
+                ChannelId::Master,
+                ChannelId::Game,
+                ChannelId::Chat,
+                ChannelId::Media,
+                ChannelId::Aux,
+            ];
+            for ch in playback_channels {
+                let list = self.channel_priority.entry(ch).or_default();
+                append_missing_unique(list, &self.playback_history);
+            }
         }
 
-        let mic_list = self.channel_priority.entry(ChannelId::Mic).or_default();
-        append_missing_unique(mic_list, &self.capture_history);
+        if let Some(cap) = capture {
+            sync_history_vec(&mut self.capture_history, cap, true);
+            let mic_list = self.channel_priority.entry(ChannelId::Mic).or_default();
+            append_missing_unique(mic_list, &self.capture_history);
+        }
     }
 
     /// Merge all Windows endpoints across every state (`ACTIVE`, `UNPLUGGED`, `NOTPRESENT`,
@@ -441,31 +454,45 @@ impl DeviceManagerState {
         playback: &[(String, bool, String)],
         capture: &[(String, bool, String)],
     ) {
-        for (name, connected, bus_hint) in playback {
-            merge_history_entry(
-                &mut self.playback_history,
-                name,
-                false,
-                *connected,
-                bus_hint,
-            );
+        self.merge_endpoints_with_bus_partial(Some(playback), Some(capture));
+    }
+
+    /// Merge only the endpoint flow(s) that enumerated cleanly so a failed capture
+    /// or playback enumeration never touches the other flow's history or connectors.
+    pub fn merge_endpoints_with_bus_partial(
+        &mut self,
+        playback: Option<&[(String, bool, String)]>,
+        capture: Option<&[(String, bool, String)]>,
+    ) {
+        if let Some(pb) = playback {
+            for (name, connected, bus_hint) in pb {
+                merge_history_entry(
+                    &mut self.playback_history,
+                    name,
+                    false,
+                    *connected,
+                    bus_hint,
+                );
+            }
+            let playback_channels = [
+                ChannelId::Master,
+                ChannelId::Game,
+                ChannelId::Chat,
+                ChannelId::Media,
+                ChannelId::Aux,
+            ];
+            for ch in playback_channels {
+                let list = self.channel_priority.entry(ch).or_default();
+                append_missing_unique(list, &self.playback_history);
+            }
         }
-        for (name, connected, bus_hint) in capture {
-            merge_history_entry(&mut self.capture_history, name, true, *connected, bus_hint);
+        if let Some(cap) = capture {
+            for (name, connected, bus_hint) in cap {
+                merge_history_entry(&mut self.capture_history, name, true, *connected, bus_hint);
+            }
+            let mic_list = self.channel_priority.entry(ChannelId::Mic).or_default();
+            append_missing_unique(mic_list, &self.capture_history);
         }
-        let playback_channels = [
-            ChannelId::Master,
-            ChannelId::Game,
-            ChannelId::Chat,
-            ChannelId::Media,
-            ChannelId::Aux,
-        ];
-        for ch in playback_channels {
-            let list = self.channel_priority.entry(ch).or_default();
-            append_missing_unique(list, &self.playback_history);
-        }
-        let mic_list = self.channel_priority.entry(ChannelId::Mic).or_default();
-        append_missing_unique(mic_list, &self.capture_history);
     }
 
     /// Return the ordered priority entries for a channel, optionally hiding disconnected ones.
@@ -1034,5 +1061,57 @@ mod tests {
         assert!(reloaded.is_excluded("New Excluded"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partial_sync_and_merge_leave_failed_flow_untouched() {
+        let mut dm = DeviceManagerState::default();
+        dm.sync_connected_devices(&["Speakers".to_owned()], &["Mic A".to_owned()]);
+        dm.merge_all_endpoints_with_bus(
+            &[("Speakers".to_owned(), true, "HDAUDIO".to_owned())],
+            &[("Mic A".to_owned(), true, "USB".to_owned())],
+        );
+
+        // Playback refreshes with a new device; capture fails (None).
+        dm.sync_connected_devices_partial(Some(&["Headphones".to_owned()]), None);
+        dm.merge_endpoints_with_bus_partial(
+            Some(&[("Headphones".to_owned(), true, "BTHENUM".to_owned())]),
+            None,
+        );
+
+        // Playback updated cleanly: Speakers disconnected, Headphones connected.
+        assert!(
+            dm.playback_history
+                .iter()
+                .any(|e| e.name == "Speakers" && !e.connected)
+        );
+        assert!(
+            dm.playback_history
+                .iter()
+                .any(|e| e.name == "Headphones" && e.connected)
+        );
+        // Capture untouched: Mic A remains connected with original USB connector.
+        assert_eq!(dm.capture_history.len(), 1);
+        assert_eq!(dm.capture_history[0].name, "Mic A");
+        assert!(dm.capture_history[0].connected);
+        assert_eq!(dm.capture_history[0].connector, DeviceConnector::Usb);
+
+        // Capture succeeds while playback fails (None): playback stays untouched.
+        dm.sync_connected_devices_partial(None, Some(&["Mic B".to_owned()]));
+        assert!(
+            dm.capture_history
+                .iter()
+                .any(|e| e.name == "Mic A" && !e.connected)
+        );
+        assert!(
+            dm.capture_history
+                .iter()
+                .any(|e| e.name == "Mic B" && e.connected)
+        );
+        assert!(
+            dm.playback_history
+                .iter()
+                .any(|e| e.name == "Headphones" && e.connected)
+        );
     }
 }

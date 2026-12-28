@@ -784,6 +784,7 @@ struct RustMixWinUi {
     hovered_update_dismiss: bool,
     open_dropdown: Option<(DropdownId, f64, f64, f64, f64)>,
     hovered_dropdown_item: Option<usize>,
+    last_hovered_dropdown_item: Option<usize>,
     config: WinUiConfig,
     updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
 }
@@ -973,6 +974,8 @@ impl RustMixWinUi {
         let Some(audio) = self.audio.as_ref() else {
             return;
         };
+        let mut playback_ok = false;
+        let mut capture_ok = false;
 
         if let Ok(all_devices) = audio.list_devices() {
             // Keep only real physical outputs in ComboBoxes so virtual RustMix devices
@@ -1033,25 +1036,9 @@ impl RustMixWinUi {
                 }
             }
             self.devices = devices;
-            let live_playback_names: Vec<String> =
-                self.devices.iter().map(|d| d.name.clone()).collect();
-            let live_capture_names: Vec<String> = self
-                .capture_devices
-                .iter()
-                .map(|d| d.name.clone())
-                .collect();
-            self.config
-                .device_manager
-                .sync_connected_devices(&live_playback_names, &live_capture_names);
-            // Also merge ALL Windows endpoint states (incl. disconnected/non-present Bluetooth devices)
-            // with bus/interface metadata for accurate Windows-style connector icons.
-            let all_pb = rustmix_audio::enumerate_all_endpoints_with_bus(false).unwrap_or_default();
-            let all_cap = rustmix_audio::enumerate_all_endpoints_with_bus(true).unwrap_or_default();
-            self.config
-                .device_manager
-                .merge_all_endpoints_with_bus(&all_pb, &all_cap);
-            // Auto-switch fallback runs once at the end of refresh_audio() after both
-            // playback and capture lists are synced.
+            playback_ok = true;
+            // All-endpoint bus metadata merge runs once after both playback and capture
+            // lists have been refreshed below (avoids duplicate COM enumeration).
         }
 
         if let Ok(all_capture) = audio.list_capture_devices() {
@@ -1101,23 +1088,34 @@ impl RustMixWinUi {
                 }
             }
             self.capture_devices = capture;
-            let live_playback_names: Vec<String> =
-                self.devices.iter().map(|d| d.name.clone()).collect();
-            let live_capture_names: Vec<String> = self
-                .capture_devices
-                .iter()
-                .map(|d| d.name.clone())
-                .collect();
-            self.config
-                .device_manager
-                .sync_connected_devices(&live_playback_names, &live_capture_names);
+            capture_ok = true;
+        }
+
+        if playback_ok || capture_ok {
+            let live_playback_names: Option<Vec<String>> =
+                playback_ok.then(|| self.devices.iter().map(|d| d.name.clone()).collect());
+            let live_capture_names: Option<Vec<String>> = capture_ok.then(|| {
+                self.capture_devices
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .collect()
+            });
+            self.config.device_manager.sync_connected_devices_partial(
+                live_playback_names.as_deref(),
+                live_capture_names.as_deref(),
+            );
             // Also merge ALL Windows endpoint states (incl. disconnected/non-present Bluetooth devices)
-            // with bus/interface metadata for accurate Windows-style connector icons.
-            let all_pb = rustmix_audio::enumerate_all_endpoints_with_bus(false).unwrap_or_default();
-            let all_cap = rustmix_audio::enumerate_all_endpoints_with_bus(true).unwrap_or_default();
+            // with bus/interface metadata for accurate Windows-style connector icons, only for
+            // the flow(s) that refreshed successfully.
+            let all_pb = playback_ok
+                .then(|| rustmix_audio::enumerate_all_endpoints_with_bus(false).ok())
+                .flatten();
+            let all_cap = capture_ok
+                .then(|| rustmix_audio::enumerate_all_endpoints_with_bus(true).ok())
+                .flatten();
             self.config
                 .device_manager
-                .merge_all_endpoints_with_bus(&all_pb, &all_cap);
+                .merge_endpoints_with_bus_partial(all_pb.as_deref(), all_cap.as_deref());
         }
 
         if let Ok(status) = audio.check_rustmix_defaults() {
@@ -1264,6 +1262,8 @@ impl RustMixWinUi {
             && let Ok(mut cfg) = dsp.mic_config.lock()
         {
             cfg.muted = ch_muted;
+            drop(cfg);
+            dsp.mark_mic_dirty();
         }
 
         let Some(audio) = self.audio.as_ref() else {
@@ -1351,6 +1351,8 @@ fn apply_channel_dsp(dsp: &DspHookControls, config: &WinUiConfig, id: ChannelId)
             })
             .collect();
         eqs[idx] = eq;
+        drop(eqs);
+        dsp.mark_eq_dirty();
     }
 
     if let Ok(mut effects) = dsp.channel_effects.lock() {
@@ -1373,6 +1375,8 @@ fn apply_channel_dsp(dsp: &DspHookControls, config: &WinUiConfig, id: ChannelId)
             fx.smart_volume.set_amount(page.smart_vol_level as f32);
         }
         effects[idx] = fx;
+        drop(effects);
+        dsp.mark_effects_dirty();
     }
 }
 
@@ -1424,7 +1428,7 @@ impl RustMixWinUi {
             if let Some(mic_state) = self.states.iter().find(|s| s.id == ChannelId::Mic) {
                 cfg.muted = mic_state.muted;
             }
-            log_line(&format!(
+            let summary = format!(
                 "MicDSP synced: nc={} ({:.0}%), gate={} ({:.0} dB, auto={}), comp={} (ratio {:.1}:1, thr {:.0} dB)",
                 cfg.noise_cancellation.enabled,
                 cfg.noise_cancellation.intensity * 100.0,
@@ -1434,7 +1438,10 @@ impl RustMixWinUi {
                 cfg.compressor.enabled,
                 cfg.compressor.ratio,
                 cfg.compressor.threshold_db
-            ));
+            );
+            drop(cfg);
+            dsp.mark_mic_dirty();
+            log_line(&summary);
         }
     }
 
@@ -3784,45 +3791,58 @@ impl RustMixWinUi {
             (trigger_top - actual_h - 4.0).max(12.0)
         };
 
-        let mut rows: Vec<View> = Vec::with_capacity(items.len());
+        let item_count = items.len();
+        let hovered_idx = self.hovered_dropdown_item;
+        let has_configure_footer = matches!(id, DropdownId::Device(_));
+        // Same sliding accent-pill behavior as the sidebar: the single orange highlight
+        // follows hover across all options (including Configure…) instead of staying stuck
+        // on the selected item; when not hovering, it glides back to the selected item.
+        // If nothing is selected, keep the pill at its last hovered row while it fades out.
+        // The checkmark tick always stays on the selected item.
+        let (pill_target_y, pill_visible) = dropdown_pill_state(
+            hovered_idx,
+            self.last_hovered_dropdown_item,
+            selected,
+            item_count,
+            has_configure_footer,
+            row_h,
+        );
+        let hover_pill = Border::new()
+            .height(row_h)
+            .corner_radius(5.0)
+            .background(Color {
+                a: if is_dark { 46 } else { 32 },
+                r: accent.r,
+                g: accent.g,
+                b: accent.b,
+            })
+            .border_brush(Color {
+                a: if is_dark { 64 } else { 44 },
+                r: accent.r,
+                g: accent.g,
+                b: accent.b,
+            })
+            .border_thickness(1.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Top)
+            .is_hit_test_visible(false)
+            .translation(0.0, pill_target_y)
+            .translation_transition(Duration::from_millis(160))
+            .opacity(if pill_visible { 1.0 } else { 0.0 })
+            .opacity_transition(Duration::from_millis(130));
+
+        let mut rows: Vec<View> = Vec::with_capacity(item_count);
         for (idx, label) in items.into_iter().enumerate() {
             let is_sel = selected == Some(idx);
-            let is_hov = self.hovered_dropdown_item == Some(idx);
-            let row_bg = if is_sel {
-                Color {
-                    a: if is_dark { 46 } else { 32 },
-                    r: accent.r,
-                    g: accent.g,
-                    b: accent.b,
-                }
-            } else if is_hov {
-                if is_dark {
-                    Color {
-                        a: 26,
-                        r: 255,
-                        g: 255,
-                        b: 255,
-                    }
-                } else {
-                    Color {
-                        a: 16,
-                        r: 0,
-                        g: 0,
-                        b: 0,
-                    }
-                }
-            } else {
-                Color {
+            let row = Border::new()
+                .height(row_h)
+                .corner_radius(5.0)
+                .background(Color {
                     a: 0,
                     r: 0,
                     g: 0,
                     b: 0,
-                }
-            };
-            let row = Border::new()
-                .height(row_h)
-                .corner_radius(5.0)
-                .background(row_bg)
+                })
                 .padding(windows_reactor::Thickness::new(10.0, 0.0, 10.0, 0.0))
                 .pointer_cursor(InputSystemCursorShape::Arrow)
                 .on_pointer_entered(
@@ -3858,6 +3878,7 @@ impl RustMixWinUi {
             rows.push(row.into());
         }
         if let DropdownId::Device(ch_id) = id {
+            let configure_idx = item_count;
             rows.push(
                 Rectangle::new()
                     .height(1.0)
@@ -3878,6 +3899,12 @@ impl RustMixWinUi {
                         b: 0,
                     })
                     .pointer_cursor(InputSystemCursorShape::Arrow)
+                    .on_pointer_entered(ctx.callback(move |_: PointerEventInfo| {
+                        Msg::HoverDropdownItem(Some(configure_idx))
+                    }))
+                    .on_pointer_exited(
+                        ctx.callback(|_: PointerEventInfo| Msg::HoverDropdownItem(None)),
+                    )
                     .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
                         Msg::OpenDeviceManagerForChannel(ch_id)
                     }))
@@ -3912,7 +3939,7 @@ impl RustMixWinUi {
             .background(menu_bg)
             .padding(3.0)
             .pointer_cursor(InputSystemCursorShape::Arrow)
-            .content(list)
+            .content(Grid::new().children((hover_pill, list)))
             .margin(windows_reactor::Thickness::new(left, top, 0.0, 0.0))
             .horizontal_alignment(HorizontalAlignment::Left)
             .vertical_alignment(VerticalAlignment::Top);
@@ -6451,6 +6478,7 @@ impl Component for RustMixWinUi {
             hovered_update_dismiss: false,
             open_dropdown: None,
             hovered_dropdown_item: None,
+            last_hovered_dropdown_item: None,
             config,
             updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
         };
@@ -6521,6 +6549,7 @@ impl Component for RustMixWinUi {
                 if self.open_dropdown.is_some() && flyout_win32::escape_pressed() {
                     self.open_dropdown = None;
                     self.hovered_dropdown_item = None;
+                    self.last_hovered_dropdown_item = None;
                 }
                 // Handle Enter (commit) and Esc (cancel) while editing inline channel %.
                 #[cfg(target_os = "windows")]
@@ -6599,9 +6628,9 @@ impl Component for RustMixWinUi {
                         self.virtual_status
                     ));
                 }
-                // Live hot-plug check: detect disconnected/reconnected headphones & mics every ~1.2s
+                // Live hot-plug check: detect disconnected/reconnected headphones & mics every ~3s
                 // and auto-switch ALL channels + physical WASAPI bridge immediately.
-                if self.last_device_auto_check.elapsed() >= Duration::from_millis(1200)
+                if self.last_device_auto_check.elapsed() >= Duration::from_millis(3000)
                     && let Some(audio) = self.audio.as_ref()
                 {
                     self.last_device_auto_check = Instant::now();
@@ -6747,48 +6776,50 @@ impl Component for RustMixWinUi {
                     // ring buffer (Windows only migrates streams on reopen), map that
                     // vacated ring's live peak to the app's assigned meter column so
                     // the visual meter follows the assignment instantly.
-                    let slot_of = |ch: ChannelId| -> Option<usize> {
-                        match ch {
-                            ChannelId::Game => Some(1),
-                            ChannelId::Chat => Some(2),
-                            ChannelId::Media => Some(3),
-                            ChannelId::Aux => Some(4),
-                            ChannelId::Master | ChannelId::Mic => None,
-                        }
-                    };
-                    let mut assigned_counts = [0usize; 5];
-                    for (s, _) in self.session_hold.values() {
-                        let key = clean_display_name(&s.display_name).to_ascii_lowercase();
-                        let ch = self
-                            .config
-                            .assignments
-                            .get(&key)
-                            .copied()
-                            .or_else(|| self.assignments.get(&s.id).copied())
-                            .unwrap_or_else(|| classify_session(s));
-                        if let Some(slot) = slot_of(ch) {
-                            assigned_counts[slot] = assigned_counts[slot].saturating_add(1);
-                        }
-                    }
-                    let mut moved_from = [false; 5];
-                    for (app_key, &origin_ch) in &self.ring_origin {
-                        let Some(src_slot) = slot_of(origin_ch) else {
-                            continue;
+                    if !self.ring_origin.is_empty() {
+                        let slot_of = |ch: ChannelId| -> Option<usize> {
+                            match ch {
+                                ChannelId::Game => Some(1),
+                                ChannelId::Chat => Some(2),
+                                ChannelId::Media => Some(3),
+                                ChannelId::Aux => Some(4),
+                                ChannelId::Master | ChannelId::Mic => None,
+                            }
                         };
-                        if assigned_counts[src_slot] > 0 || raw[src_slot] <= 0.004 {
-                            continue;
+                        let mut assigned_counts = [0usize; 5];
+                        for (s, _) in self.session_hold.values() {
+                            let key = clean_display_name(&s.display_name).to_ascii_lowercase();
+                            let ch = self
+                                .config
+                                .assignments
+                                .get(&key)
+                                .copied()
+                                .or_else(|| self.assignments.get(&s.id).copied())
+                                .unwrap_or_else(|| classify_session(s));
+                            if let Some(slot) = slot_of(ch) {
+                                assigned_counts[slot] = assigned_counts[slot].saturating_add(1);
+                            }
                         }
-                        if let Some(&target_ch) = self.config.assignments.get(app_key)
-                            && target_ch != origin_ch
-                            && let Some(dst_slot) = slot_of(target_ch)
-                        {
-                            raw[dst_slot] = raw[dst_slot].max(raw[src_slot]);
-                            moved_from[src_slot] = true;
+                        let mut moved_from = [false; 5];
+                        for (app_key, &origin_ch) in &self.ring_origin {
+                            let Some(src_slot) = slot_of(origin_ch) else {
+                                continue;
+                            };
+                            if assigned_counts[src_slot] > 0 || raw[src_slot] <= 0.004 {
+                                continue;
+                            }
+                            if let Some(&target_ch) = self.config.assignments.get(app_key)
+                                && target_ch != origin_ch
+                                && let Some(dst_slot) = slot_of(target_ch)
+                            {
+                                raw[dst_slot] = raw[dst_slot].max(raw[src_slot]);
+                                moved_from[src_slot] = true;
+                            }
                         }
-                    }
-                    for slot in 1..=4 {
-                        if moved_from[slot] {
-                            raw[slot] = 0.0;
+                        for slot in 1..=4 {
+                            if moved_from[slot] {
+                                raw[slot] = 0.0;
+                            }
                         }
                     }
                     let attack_alpha = 1.0 - (-dt_s / METER_ATTACK_TAU_S).exp();
@@ -7307,10 +7338,12 @@ impl Component for RustMixWinUi {
                 self.settings_category = cat;
                 self.open_dropdown = None;
                 self.hovered_dropdown_item = None;
+                self.last_hovered_dropdown_item = None;
             }
             Msg::OpenDeviceManagerForChannel(ch_id) => {
                 self.open_dropdown = None;
                 self.hovered_dropdown_item = None;
+                self.last_hovered_dropdown_item = None;
                 self.dm_channel = ch_id;
                 self.settings_category = Some(SettingsCategory::Devices);
                 self.page = Page::Settings;
@@ -7488,6 +7521,7 @@ impl Component for RustMixWinUi {
                 if self.open_dropdown.is_some_and(|(cur, ..)| cur == id) {
                     self.open_dropdown = None;
                     self.hovered_dropdown_item = None;
+                    self.last_hovered_dropdown_item = None;
                 } else {
                     #[cfg(target_os = "windows")]
                     let (ax, ay, ww, wh) =
@@ -7496,18 +7530,24 @@ impl Component for RustMixWinUi {
                     let (ax, ay, ww, wh) = (360.0, 220.0, 1280.0, 720.0);
                     self.open_dropdown = Some((id, ax, ay, ww, wh));
                     self.hovered_dropdown_item = None;
+                    self.last_hovered_dropdown_item = None;
                 }
             }
             Msg::CloseDropdown => {
                 self.open_dropdown = None;
                 self.hovered_dropdown_item = None;
+                self.last_hovered_dropdown_item = None;
             }
             Msg::HoverDropdownItem(idx) => {
                 self.hovered_dropdown_item = idx;
+                if let Some(i) = idx {
+                    self.last_hovered_dropdown_item = Some(i);
+                }
             }
             Msg::PickDropdownItem { id, index } => {
                 self.open_dropdown = None;
                 self.hovered_dropdown_item = None;
+                self.last_hovered_dropdown_item = None;
                 match id {
                     DropdownId::Device(ch_id) => {
                         let live_devs = if ch_id == ChannelId::Mic {
@@ -10692,6 +10732,8 @@ impl Application for RustMixApp {
                                     mcfg.compressor.ratio = comp_lvl.mul_add(11.0, 1.0);
                                     mcfg.compressor.threshold_db = comp_lvl.mul_add(-32.0, -6.0);
                                     mcfg.compressor.makeup_gain_db = 0.0;
+                                    drop(mcfg);
+                                    controls.mark_mic_dirty();
                                 }
                             },
                         ) {
@@ -10931,6 +10973,8 @@ impl Application for RustMixApp {
                         && let Ok(mut cfg) = dsp.mic_config.lock()
                     {
                         cfg.muted = new_muted;
+                        drop(cfg);
+                        dsp.mark_mic_dirty();
                     }
                 } else {
                     shared
@@ -11179,5 +11223,83 @@ fn main() {
 
     if let Err(err) = App::run_application::<RustMixApp>(()) {
         log_line(&format!("WinUI 3 app failed: {err:?}"));
+    }
+}
+
+fn dropdown_pill_state(
+    hovered_idx: Option<usize>,
+    last_hovered_idx: Option<usize>,
+    selected: Option<usize>,
+    item_count: usize,
+    has_configure_footer: bool,
+    row_h: f64,
+) -> (f64, bool) {
+    let active_pill_idx = hovered_idx.or(selected);
+    let pill_target_y = active_pill_idx.or(last_hovered_idx).map_or(0.0, |i| {
+        if has_configure_footer && i >= item_count {
+            // Past the 1px hairline + 1px top + 1px bottom margin onto Configure…
+            (item_count as f64) * row_h + 3.0
+        } else {
+            (i.min(item_count.saturating_sub(1)) as f64) * row_h
+        }
+    });
+    let pill_visible = active_pill_idx
+        .is_some_and(|i| i < item_count || (has_configure_footer && i == item_count));
+    (pill_target_y, pill_visible)
+}
+
+#[cfg(test)]
+mod dropdown_pill_tests {
+    use super::dropdown_pill_state;
+
+    const ROW_H: f64 = 24.0;
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < f64::EPSILON,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn hover_moves_pill_to_hovered_row_and_shows_it() {
+        let (y, visible) = dropdown_pill_state(Some(3), Some(3), Some(1), 5, false, ROW_H);
+        assert_close(y, 3.0 * ROW_H);
+        assert!(visible);
+    }
+
+    #[test]
+    fn leaving_item_with_selection_glides_back_to_selected_row() {
+        let (y, visible) = dropdown_pill_state(None, Some(4), Some(1), 5, false, ROW_H);
+        assert_close(y, 1.0 * ROW_H);
+        assert!(visible);
+    }
+
+    #[test]
+    fn leaving_item_without_selection_stays_at_last_hovered_row_while_fading_out() {
+        let (y, visible) = dropdown_pill_state(None, Some(3), None, 5, false, ROW_H);
+        assert_close(y, 3.0 * ROW_H);
+        assert!(!visible);
+    }
+
+    #[test]
+    fn leaving_configure_footer_without_selection_stays_on_footer_while_fading_out() {
+        let (y, visible) = dropdown_pill_state(None, Some(3), None, 3, true, ROW_H);
+        assert_close(y, 3.0 * ROW_H + 3.0);
+        assert!(!visible);
+    }
+
+    #[test]
+    fn no_hover_no_history_and_no_selection_defaults_to_origin_hidden() {
+        let (y, visible) = dropdown_pill_state(None, None, None, 4, true, ROW_H);
+        assert_close(y, 0.0);
+        assert!(!visible);
+    }
+
+    #[test]
+    fn stale_last_hover_without_footer_clamps_to_last_row_hidden() {
+        let (y, visible) = dropdown_pill_state(None, Some(6), None, 4, false, ROW_H);
+        assert_close(y, 3.0 * ROW_H);
+        assert!(!visible);
     }
 }

@@ -14,20 +14,42 @@ use std::time::{Duration, Instant};
 
 use crate::mixer::{
     BridgeControls, BridgeControlsState, BridgeStats, ChannelDspHook, MicDspHook, PcmSink,
-    PcmSource, apply_ramp_in, mix_render_block, process_mic_block,
+    PcmSource, apply_ramp_in, mix_render_block_numeric, process_mic_block_numeric,
 };
-use crate::ring::{BYTES_PER_MS, DEFAULT_SAMPLE_RATE};
+use crate::ring::{BYTES_PER_FRAME, BYTES_PER_MS, DEFAULT_SAMPLE_RATE, PcmRingBuffer};
+use crate::timer::HighResTimer;
 use crate::usbip_cli::{attach_local, default_usbip_exe, detach_port, parse_attached_port};
 use crate::{RustMixChannel, ServerStats, UsbIpServer, create_all_channels};
 
 /// Maximum stereo frames drained per single render pump tick (20 ms at 48 kHz).
 const MAX_BLOCK_FRAMES: usize = (DEFAULT_SAMPLE_RATE as usize * 20) / 1_000;
-/// Target steady sleep interval between pump iterations.
-const BRIDGE_POLL_MS: u64 = 2;
+/// Maximum backlog drift allowed before resyncing clock (40 ms at 48 kHz).
+const MAX_CATCHUP_FRAMES: u64 = (DEFAULT_SAMPLE_RATE as u64 * 40) / 1_000;
+/// Target steady sleep interval between pump iterations (4 ms = 250 Hz with `HighResTimer`).
+const BRIDGE_POLL_MS: u64 = 4;
 /// Minimum frames to mix on a tick so tiny wakeups don't cause excessive overhead.
 const MIN_BLOCK_FRAMES: usize = (DEFAULT_SAMPLE_RATE as usize * 2) / 1_000;
 /// Smooth cold-start ramp-in duration (`200 ms` at 48 kHz) from muted to saved level.
 const STARTUP_RAMP_IN_FRAMES: u64 = (DEFAULT_SAMPLE_RATE as u64 * 200) / 1_000;
+
+/// Resynchronize the monotonic render clock after a scheduling stall while
+/// discarding stale queued input above a single `MAX_BLOCK_FRAMES` mix block.
+fn resync_render_clock(
+    target_frames: u64,
+    total_frames_emitted: &mut u64,
+    render_rings: &[(RustMixChannel, PcmRingBuffer)],
+) -> bool {
+    let owed = target_frames.saturating_sub(*total_frames_emitted);
+    if owed <= MAX_CATCHUP_FRAMES {
+        return false;
+    }
+    *total_frames_emitted = target_frames.saturating_sub(MAX_BLOCK_FRAMES as u64);
+    let max_bytes = MAX_BLOCK_FRAMES * BYTES_PER_FRAME;
+    for (_, ring) in render_rings {
+        ring.trim_to_max_bytes(max_bytes);
+    }
+    true
+}
 
 /// Configuration for [`VirtualAudioHost`].
 #[derive(Clone, Copy, Debug)]
@@ -44,7 +66,7 @@ impl Default for HostConfig {
     fn default() -> Self {
         Self {
             tcp_port: 0,
-            buffer_ms: 28,
+            buffer_ms: 40,
             auto_attach: true,
         }
     }
@@ -162,9 +184,14 @@ impl VirtualAudioHost {
                     let mut raw_scratch = Vec::with_capacity(MAX_BLOCK_FRAMES * 4);
                     let mut ch_scratch = Vec::with_capacity(MAX_BLOCK_FRAMES * 2);
                     let mut mix_out = Vec::with_capacity(MAX_BLOCK_FRAMES * 2);
+                    let timer = HighResTimer::new();
+                    let poll_interval = Duration::from_millis(BRIDGE_POLL_MS);
 
                     let start = Instant::now();
                     let mut total_frames_emitted = 0u64;
+                    let mut mixed_frames = 0u64;
+                    let mut last_dev_name: Option<String> =
+                        pcm_sink.device_name().map(str::to_owned);
 
                     while !stop.load(Ordering::Relaxed) {
                         // Monotonic clock-accurate frame count owed at 48 kHz.
@@ -172,10 +199,16 @@ impl VirtualAudioHost {
                             u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
                         let target_frames =
                             (elapsed_us.saturating_mul(u64::from(DEFAULT_SAMPLE_RATE))) / 1_000_000;
+                        // Prevent runaway catch-up bursts and discard stale queued backlog after stalls.
+                        resync_render_clock(
+                            target_frames,
+                            &mut total_frames_emitted,
+                            &render_rings,
+                        );
                         let owed = target_frames.saturating_sub(total_frames_emitted);
 
                         let frames_to_mix = if owed < MIN_BLOCK_FRAMES as u64 {
-                            thread::sleep(Duration::from_millis(BRIDGE_POLL_MS.min(2)));
+                            timer.sleep(poll_interval);
                             continue;
                         } else {
                             usize::try_from(owed)
@@ -183,21 +216,23 @@ impl VirtualAudioHost {
                                 .min(MAX_BLOCK_FRAMES)
                         };
 
-                        let snapshot = ctrl.snapshot();
-                        let (mut ch_peaks, mut master_peak) = mix_render_block(
+                        let snapshot = ctrl.numeric_snapshot();
+                        let tel = mix_render_block_numeric(
                             &render_rings,
-                            &snapshot,
+                            snapshot,
                             dsp.as_mut(),
                             frames_to_mix,
                             &mut raw_scratch,
                             &mut ch_scratch,
                             &mut mix_out,
                         );
-                        let prev_emitted = total_frames_emitted;
-                        if prev_emitted < STARTUP_RAMP_IN_FRAMES {
-                            apply_ramp_in(&mut mix_out, prev_emitted, STARTUP_RAMP_IN_FRAMES);
+                        let mut ch_peaks = tel.channel_peaks;
+                        let mut master_peak = tel.master_peak;
+                        let prev_mixed = mixed_frames;
+                        if prev_mixed < STARTUP_RAMP_IN_FRAMES {
+                            apply_ramp_in(&mut mix_out, prev_mixed, STARTUP_RAMP_IN_FRAMES);
                             #[allow(clippy::cast_precision_loss)]
-                            let end_factor = (prev_emitted.saturating_add(frames_to_mix as u64)
+                            let end_factor = (prev_mixed.saturating_add(frames_to_mix as u64)
                                 as f32
                                 / STARTUP_RAMP_IN_FRAMES as f32)
                                 .clamp(0.0, 1.0);
@@ -206,50 +241,47 @@ impl VirtualAudioHost {
                             }
                             master_peak = mix_out.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
                         }
+                        mixed_frames = mixed_frames.saturating_add(frames_to_mix as u64);
                         total_frames_emitted =
                             total_frames_emitted.saturating_add(frames_to_mix as u64);
 
-                        let (mut underruns, mut overruns, mut max_buffered) = (0u64, 0u64, 0usize);
-                        for (_, ring) in &render_rings {
-                            let rs = ring.stats();
-                            underruns = underruns.saturating_add(rs.underruns);
-                            overruns = overruns.saturating_add(rs.overruns);
-                            max_buffered = max_buffered.max(rs.buffered_bytes);
-                        }
                         #[allow(clippy::cast_precision_loss)]
-                        let latency_ms = max_buffered as f32 / BYTES_PER_MS as f32;
+                        let latency_ms = tel.max_buffered_bytes as f32 / BYTES_PER_MS as f32;
 
+                        let push_res = pcm_sink.push_samples(&mix_out);
+                        let dev_name_changed = pcm_sink
+                            .device_name()
+                            .is_some_and(|n| last_dev_name.as_deref() != Some(n));
+                        if dev_name_changed {
+                            last_dev_name = pcm_sink.device_name().map(str::to_owned);
+                        }
+
+                        // Single stats lock per tick instead of three separate acquisitions.
                         {
                             let mut st = stats
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             st.channel_peaks[..4].copy_from_slice(&ch_peaks);
                             st.master_peak = master_peak;
-                            st.render_underruns = underruns;
-                            st.render_overruns = overruns;
+                            st.render_underruns = tel.underruns;
+                            st.render_overruns = tel.overruns;
                             st.estimated_latency_ms = latency_ms;
-                            if let Some(name) = pcm_sink.device_name() {
-                                st.render_device_name = Some(name.to_owned());
+                            if dev_name_changed {
+                                st.render_device_name.clone_from(&last_dev_name);
+                            }
+                            match push_res {
+                                Ok(()) => {
+                                    st.render_frames_written = st
+                                        .render_frames_written
+                                        .saturating_add(frames_to_mix as u64);
+                                }
+                                Err(err) => {
+                                    st.render_errors = st.render_errors.saturating_add(1);
+                                    st.last_render_error = Some(err);
+                                }
                             }
                         }
-                        match pcm_sink.push_samples(&mix_out) {
-                            Ok(()) => {
-                                let mut st = stats
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                st.render_frames_written = st
-                                    .render_frames_written
-                                    .saturating_add(frames_to_mix as u64);
-                            }
-                            Err(err) => {
-                                let mut st = stats
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                st.render_errors = st.render_errors.saturating_add(1);
-                                st.last_render_error = Some(err);
-                            }
-                        }
-                        thread::sleep(Duration::from_millis(BRIDGE_POLL_MS.min(2)));
+                        timer.sleep(poll_interval);
                     }
 
                     let mut st = stats
@@ -278,16 +310,18 @@ impl VirtualAudioHost {
 
                     let mut captured = Vec::with_capacity(MAX_BLOCK_FRAMES * 2);
                     let mut pcm_out = Vec::with_capacity(MAX_BLOCK_FRAMES * 4);
+                    let timer = HighResTimer::new();
+                    let poll_interval = Duration::from_millis(BRIDGE_POLL_MS);
 
                     while !stop.load(Ordering::Relaxed) {
                         match pcm_source.drain_samples(&mut captured) {
                             Ok(()) => {
                                 if !captured.is_empty() {
-                                    let snapshot = ctrl.snapshot();
+                                    let snapshot = ctrl.numeric_snapshot();
                                     let frames = (captured.len() / 2) as u64;
-                                    let mic_peak = process_mic_block(
+                                    let mic_peak = process_mic_block_numeric(
                                         &mic_ring,
-                                        &snapshot,
+                                        snapshot,
                                         dsp.as_mut(),
                                         &mut captured,
                                         &mut pcm_out,
@@ -308,7 +342,7 @@ impl VirtualAudioHost {
                                 st.last_mic_error = Some(err);
                             }
                         }
-                        thread::sleep(Duration::from_millis(BRIDGE_POLL_MS.min(2)));
+                        timer.sleep(poll_interval);
                     }
 
                     let mut st = stats
@@ -477,5 +511,39 @@ impl VirtualAudioHost {
 impl Drop for VirtualAudioHost {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resync_trims_stale_ring_backlog_without_burst() {
+        let ring = PcmRingBuffer::with_capacity_ms(40);
+        ring.push(&vec![0x11u8; 20 * BYTES_PER_MS]);
+        ring.push(&vec![0x22u8; 20 * BYTES_PER_MS]);
+        let rings = [(RustMixChannel::Game, ring)];
+
+        let target_frames = (u64::from(DEFAULT_SAMPLE_RATE) * 250) / 1_000;
+        let mut total_frames_emitted = 0u64;
+
+        assert!(resync_render_clock(
+            target_frames,
+            &mut total_frames_emitted,
+            &rings
+        ));
+        assert_eq!(
+            total_frames_emitted,
+            target_frames - MAX_BLOCK_FRAMES as u64
+        );
+        assert_eq!(
+            rings[0].1.stats().buffered_bytes,
+            MAX_BLOCK_FRAMES * BYTES_PER_FRAME
+        );
+
+        let mut block = vec![0u8; MAX_BLOCK_FRAMES * BYTES_PER_FRAME];
+        rings[0].1.pop(&mut block);
+        assert!(block.iter().all(|&b| b == 0x22));
     }
 }

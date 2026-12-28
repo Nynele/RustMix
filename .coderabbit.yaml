@@ -1,0 +1,11 @@
+# CodeRabbit configuration for Nynele/RustMix
+# Enable automatic reviews on non-default base branches.
+# Without base_branches, CodeRabbit skips PRs targeting
+# branches other than the default branch (main), e.g. development.
+version: 3
+reviews:
+  auto_review:
+    enabled: true
+    base_branches:
+      - development
+      - beta
