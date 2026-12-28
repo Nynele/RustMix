@@ -451,6 +451,27 @@ struct DmDragState {
     start_y: f64,
 }
 
+/// Active pointer drag state for Mixer vertical volume faders.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FaderDragState {
+    channel: ChannelId,
+    pointer_id: u32,
+}
+
+/// Only primary (left) pointer presses start a Mixer fader drag.
+const fn should_start_fader_drag(right_pressed: bool, middle_pressed: bool) -> bool {
+    !right_pressed && !middle_pressed
+}
+
+/// Returns `true` when an event belongs to the currently captured fader drag.
+fn fader_drag_matches(active: Option<FaderDragState>, channel: ChannelId, pointer_id: u32) -> bool {
+    active
+        == Some(FaderDragState {
+            channel,
+            pointer_id,
+        })
+}
+
 #[derive(Clone, Debug)]
 enum Msg {
     Noop,
@@ -485,14 +506,21 @@ enum Msg {
     CommitVolumeEdit(ChannelId),
     FaderPointerDown {
         id: ChannelId,
+        pointer_id: u32,
         y: f64,
     },
     FaderPointerMove {
         id: ChannelId,
+        pointer_id: u32,
         y: f64,
         pressed: bool,
     },
-    FaderPointerUp,
+    FaderPointerUp {
+        id: ChannelId,
+        pointer_id: u32,
+        y: f64,
+    },
+    FaderPointerCancel(ChannelId),
     EqGraphPointerDown {
         id: ChannelId,
         x: f64,
@@ -662,7 +690,7 @@ struct RustMixWinUi {
     drag: Option<DragState>,
     editing_vol: Option<ChannelId>,
     editing_vol_text: String,
-    dragging_fader: Option<ChannelId>,
+    dragging_fader: Option<FaderDragState>,
     dragging_eq: Option<(ChannelId, usize)>,
     chat_mix: ChatMix,
     defaults: DefaultEndpointStatus,
@@ -1990,17 +2018,37 @@ impl RustMixWinUi {
                     .height(meter_h)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
+                    .capture_pointer_on_press(true)
                     .on_pointer_pressed(ctx.callback(move |ev: PointerEventInfo| {
-                        Msg::FaderPointerDown { id: ch_id, y: ev.y }
+                        if !should_start_fader_drag(
+                            ev.is_right_button_pressed,
+                            ev.is_middle_button_pressed,
+                        ) {
+                            return Msg::Noop;
+                        }
+                        Msg::FaderPointerDown {
+                            id: ch_id,
+                            pointer_id: ev.pointer_id,
+                            y: ev.y,
+                        }
                     }))
                     .on_pointer_moved(ctx.callback(move |ev: PointerEventInfo| {
                         Msg::FaderPointerMove {
                             id: ch_id,
+                            pointer_id: ev.pointer_id,
                             y: ev.y,
                             pressed: ev.is_left_button_pressed,
                         }
                     }))
-                    .on_pointer_released(ctx.callback(|_: PointerEventInfo| Msg::FaderPointerUp))
+                    .on_pointer_released(ctx.callback(move |ev: PointerEventInfo| {
+                        Msg::FaderPointerUp {
+                            id: ch_id,
+                            pointer_id: ev.pointer_id,
+                            y: ev.y,
+                        }
+                    }))
+                    .on_pointer_capture_lost(ctx.callback(move |()| Msg::FaderPointerCancel(ch_id)))
+                    .on_pointer_canceled(ctx.callback(move |()| Msg::FaderPointerCancel(ch_id)))
                     .grid_column(0)
                     .content(
                         Canvas::new()
@@ -6995,8 +7043,11 @@ impl Component for RustMixWinUi {
                     self.editing_vol_text.clear();
                 }
             }
-            Msg::FaderPointerDown { id, y } => {
-                self.dragging_fader = Some(id);
+            Msg::FaderPointerDown { id, pointer_id, y } => {
+                self.dragging_fader = Some(FaderDragState {
+                    channel: id,
+                    pointer_id,
+                });
                 let val = fader_y_to_pct(y);
                 #[allow(clippy::cast_possible_truncation)]
                 let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
@@ -7008,8 +7059,32 @@ impl Component for RustMixWinUi {
                 save_config = true;
                 sync_app = true;
             }
-            Msg::FaderPointerMove { id, y, pressed } => {
-                if self.dragging_fader == Some(id) && pressed {
+            Msg::FaderPointerMove {
+                id,
+                pointer_id,
+                y,
+                pressed,
+            } => {
+                if fader_drag_matches(self.dragging_fader, id, pointer_id) {
+                    if pressed {
+                        let val = fader_y_to_pct(y);
+                        #[allow(clippy::cast_possible_truncation)]
+                        let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
+                        if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
+                            state.set_volume(vol.min(1.0));
+                        }
+                        self.config.channel_volumes.insert(id, vol);
+                        self.apply_channel_audio(id);
+                        save_config = true;
+                        sync_app = true;
+                    } else {
+                        self.dragging_fader = None;
+                    }
+                }
+            }
+            Msg::FaderPointerUp { id, pointer_id, y } => {
+                if fader_drag_matches(self.dragging_fader, id, pointer_id) {
+                    self.dragging_fader = None;
                     let val = fader_y_to_pct(y);
                     #[allow(clippy::cast_possible_truncation)]
                     let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
@@ -7020,12 +7095,12 @@ impl Component for RustMixWinUi {
                     self.apply_channel_audio(id);
                     save_config = true;
                     sync_app = true;
-                } else if !pressed && self.dragging_fader == Some(id) {
-                    self.dragging_fader = None;
                 }
             }
-            Msg::FaderPointerUp => {
-                self.dragging_fader = None;
+            Msg::FaderPointerCancel(id) => {
+                if self.dragging_fader.is_some_and(|d| d.channel == id) {
+                    self.dragging_fader = None;
+                }
             }
             Msg::EqGraphPointerDown { id, x, y } => {
                 let page = self.config.playback_pages.entry(id).or_default();
@@ -8770,10 +8845,13 @@ fn fader_y_from_pct(pct: f64) -> f64 {
     h * (1.0 - clamped / 150.0)
 }
 
-fn fader_y_to_pct(y: f64) -> f64 {
-    let h = current_fader_height();
-    let norm = (1.0 - y / h).clamp(0.0, 1.0);
+fn fader_y_to_pct_with_height(y: f64, h: f64) -> f64 {
+    let norm = (1.0 - y / h.max(1.0)).clamp(0.0, 1.0);
     norm * 150.0
+}
+
+fn fader_y_to_pct(y: f64) -> f64 {
+    fader_y_to_pct_with_height(y, current_fader_height())
 }
 
 fn eq_x_to_band(x: f64) -> usize {
@@ -11032,5 +11110,43 @@ fn main() {
 
     if let Err(err) = App::run_application::<RustMixApp>(()) {
         log_line(&format!("WinUI 3 app failed: {err:?}"));
+    }
+}
+
+#[cfg(test)]
+mod fader_drag_tests {
+    use super::*;
+
+    #[test]
+    fn fader_drag_only_starts_on_primary_button() {
+        assert!(should_start_fader_drag(false, false));
+        assert!(!should_start_fader_drag(true, false));
+        assert!(!should_start_fader_drag(false, true));
+        assert!(!should_start_fader_drag(true, true));
+    }
+
+    #[test]
+    fn fader_drag_matches_channel_and_pointer_id() {
+        let active = Some(FaderDragState {
+            channel: ChannelId::Game,
+            pointer_id: 42,
+        });
+        assert!(fader_drag_matches(active, ChannelId::Game, 42));
+        assert!(!fader_drag_matches(active, ChannelId::Game, 99));
+        assert!(!fader_drag_matches(active, ChannelId::Chat, 42));
+        assert!(!fader_drag_matches(None, ChannelId::Game, 42));
+    }
+
+    #[test]
+    fn fader_y_projection_clamps_to_zero_and_150_percent() {
+        let h = 320.0;
+        assert!((fader_y_to_pct_with_height(-120.0, h) - 150.0).abs() < 1e-9);
+        assert!((fader_y_to_pct_with_height(0.0, h) - 150.0).abs() < 1e-9);
+        assert!((fader_y_to_pct_with_height(h / 3.0, h) - 100.0).abs() < 1e-6);
+        assert!((fader_y_to_pct_with_height(h * 0.5, h) - 75.0).abs() < 1e-9);
+        assert!((fader_y_to_pct_with_height(h, h) - 0.0).abs() < 1e-9);
+        assert!((fader_y_to_pct_with_height(h + 250.0, h) - 0.0).abs() < 1e-9);
+        // Zero-height guard
+        assert!(fader_y_to_pct_with_height(10.0, 0.0).is_finite());
     }
 }
