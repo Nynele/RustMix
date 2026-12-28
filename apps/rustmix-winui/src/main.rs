@@ -1442,6 +1442,36 @@ impl RustMixWinUi {
             .content(content)
     }
 
+    fn mixer_infobar_visible(&self) -> bool {
+        let startup_in_progress = self
+            .shared
+            .borrow()
+            .startup
+            .lock()
+            .ok()
+            .is_some_and(|st| st.in_progress);
+        if startup_in_progress {
+            return true;
+        }
+        let any_rustmix_default = self.defaults.playback_is_rustmix_game
+            || self.defaults.capture_is_rustmix_mic
+            || self
+                .defaults
+                .playback_default_name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"))
+            || self
+                .defaults
+                .capture_default_name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"));
+        !any_rustmix_default
+    }
+
+    fn current_mixer_fader_height(&self) -> f64 {
+        current_fader_height_for_banner(self.mixer_infobar_visible())
+    }
+
     fn build_infobar(&self, ctx: &ViewContext<Self>) -> View {
         // Show non-blocking startup progress while WASAPI + parallel USB/IP attach run
         let startup_info = self
@@ -1469,16 +1499,9 @@ impl RustMixWinUi {
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .content(
                     Grid::new()
-                        .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                        .columns([GridLength::Star(1.0), GridLength::Auto])
                         .column_spacing(12.0)
                         .children((
-                            Rectangle::new()
-                                .width(4.0)
-                                .height(24.0)
-                                .radius_x(2.0)
-                                .radius_y(2.0)
-                                .fill(accent)
-                                .vertical_alignment(VerticalAlignment::Center),
                             StackPanel::new()
                                 .spacing(2.0)
                                 .vertical_alignment(VerticalAlignment::Center)
@@ -1491,12 +1514,12 @@ impl RustMixWinUi {
                                         .font_size(11.5)
                                         .opacity(0.78),
                                 ))
-                                .grid_column(1),
+                                .grid_column(0),
                             TextBlock::new().text(format!("{elapsed_ms} ms"))
                                 .font_size(11.5)
                                 .opacity(0.75)
                                 .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(2),
+                                .grid_column(1),
                         )),
                 )
                 .into();
@@ -1553,28 +1576,20 @@ impl RustMixWinUi {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .content(
                 Grid::new()
-                    .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
                     .column_spacing(12.0)
                     .children((
-                        Rectangle::new()
-                            .width(4.0)
-                            .height(24.0)
-                            .radius_x(2.0)
-                            .radius_y(2.0)
-                            .fill(badge)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(0),
                         TextBlock::new()
                             .text(msg)
                             .text_wrapping(TextWrapping::Wrap)
                             .font_size(13.0)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(1),
+                            .grid_column(0),
                         Button::new()
                             .content("Click to auto set defaults")
                             .vertical_alignment(VerticalAlignment::Center)
                             .on_click(ctx.message(Msg::AutoSetDefaults))
-                            .grid_column(2),
+                            .grid_column(1),
                     )),
             )
             .into()
@@ -1783,10 +1798,8 @@ impl RustMixWinUi {
                         .unwrap_or(0.0)
                         .clamp(0.0, 1.0)
                 };
-                let meter_h = current_fader_height();
-                let meter_fill_h = (f64::from(meter_peak) * meter_h).clamp(0.0, meter_h);
-                let hold_top =
-                    ((1.0 - f64::from(hold_peak)) * meter_h - 1.0).clamp(0.0, meter_h - 2.0);
+                let meter_h = self.current_mixer_fader_height();
+                let tick_y = fader_y_from_pct_with_height(100.0, meter_h);
                 let meter_color = if meter_peak > 0.88 {
                     Color {
                         a: 255,
@@ -1804,88 +1817,67 @@ impl RustMixWinUi {
                 } else {
                     ch_dot_color
                 };
-                // 100% nominal mark + subtle grey extension zone (100%–150%) on meter rail
+                // Shared rounded capsule geometry matching the fader line exactly in width & radius.
                 let mut meter_children: Vec<View> = vec![
-                    Rectangle::new()
-                        .width(8.0)
-                        .height(meter_h)
-                        .radius_x(4.0)
-                        .radius_y(4.0)
-                        .fill(self.subtle_surface())
-                        .canvas_left(0.0)
-                        .canvas_top(0.0)
-                        .into(),
-                    Rectangle::new()
-                        .width(8.0)
-                        .height(meter_h * (50.0 / 150.0))
-                        .radius_x(4.0)
-                        .radius_y(0.0)
-                        .fill(Color {
+                    rounded_panel(
+                        0.0,
+                        0.0,
+                        MIXER_METER_WIDTH,
+                        meter_h,
+                        CornerRadius::uniform(MIXER_METER_RADIUS),
+                        self.subtle_surface(),
+                    ),
+                    rounded_panel(
+                        0.0,
+                        0.0,
+                        MIXER_METER_WIDTH,
+                        tick_y,
+                        CornerRadius::new(MIXER_METER_RADIUS, MIXER_METER_RADIUS, 0.0, 0.0),
+                        Color {
                             a: 48,
                             r: 160,
                             g: 166,
                             b: 178,
-                        })
-                        .canvas_left(0.0)
-                        .canvas_top(0.0)
-                        .into(),
-                    Rectangle::new()
-                        .width(10.0)
-                        .height(1.5)
-                        .fill(Color {
+                        },
+                    ),
+                    rounded_rect(
+                        (MIXER_METER_WIDTH - MIXER_METER_TICK_WIDTH) * 0.5,
+                        tick_y - MIXER_TICK_HEIGHT * 0.5,
+                        MIXER_METER_TICK_WIDTH,
+                        MIXER_TICK_HEIGHT,
+                        MIXER_TICK_RADIUS,
+                        Color {
                             a: 185,
                             r: 220,
                             g: 224,
                             b: 232,
-                        })
-                        .canvas_left(-1.0)
-                        .canvas_top(meter_h * (50.0 / 150.0))
-                        .into(),
+                        },
+                    ),
                 ];
-                if meter_fill_h > 0.5 {
-                    meter_children.push(
-                        Rectangle::new()
-                            .width(8.0)
-                            .height(meter_fill_h.max(2.0))
-                            .radius_x(4.0)
-                            .radius_y(4.0)
-                            .fill(meter_color)
-                            .canvas_left(0.0)
-                            .canvas_top(meter_h - meter_fill_h.max(2.0))
-                            .into(),
-                    );
+                if let Some(seg) = compute_meter_fill_geometry(meter_peak, meter_h) {
+                    meter_children.push(render_capsule_segment(seg, meter_color));
                 }
-                if hold_peak > 0.02 {
-                    meter_children.push(
-                        Rectangle::new()
-                            .width(8.0)
-                            .height(2.0)
-                            .radius_x(1.0)
-                            .radius_y(1.0)
-                            .fill(Color {
-                                a: 235,
-                                r: 245,
-                                g: 247,
-                                b: 252,
-                            })
-                            .canvas_left(0.0)
-                            .canvas_top(hold_top)
-                            .into(),
-                    );
+                if let Some(seg) = compute_meter_peak_hold_geometry(hold_peak, meter_h) {
+                    meter_children.push(render_capsule_segment(
+                        seg,
+                        Color {
+                            a: 235,
+                            r: 245,
+                            g: 247,
+                            b: 252,
+                        },
+                    ));
                 }
                 let meter_bar = Canvas::new()
-                    .width(8.0)
+                    .width(MIXER_METER_WIDTH)
                     .height(meter_h)
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_column(1)
                     .children(meter_children);
-                let fader_w = 34.0_f64;
-                let track_w = 6.0_f64;
+                let fader_w = MIXER_FADER_HIT_WIDTH;
+                let track_w = MIXER_FADER_TRACK_WIDTH;
                 let track_x = (fader_w - track_w) * 0.5;
-                let tick_y = fader_y_from_pct(100.0);
-                let thumb_y = fader_y_from_pct(f64::from(vol_f32) * 100.0);
-                let fill_top = thumb_y.max(tick_y);
-                let fill_h = (meter_h - fill_top).max(0.0);
+                let thumb_y = fader_y_from_pct_with_height(f64::from(vol_f32) * 100.0, meter_h);
                 // Follow the single user-selected accent color everywhere (logo, faders, EQ, tray).
                 let blue_fill = accent;
                 let boost_zone_bg = Color {
@@ -1907,52 +1899,42 @@ impl RustMixWinUi {
                     b: 238,
                 };
                 let mut fader_children: Vec<View> = vec![
-                    // Lower 0-100% track
-                    Rectangle::new()
-                        .width(track_w)
-                        .height(meter_h - tick_y)
-                        .radius_x(3.0)
-                        .radius_y(3.0)
-                        .fill(base_track_bg)
-                        .canvas_left(track_x)
-                        .canvas_top(tick_y)
-                        .into(),
-                    // Upper 100-150% grey extension zone
-                    Rectangle::new()
-                        .width(track_w)
-                        .height(tick_y)
-                        .radius_x(3.0)
-                        .radius_y(3.0)
-                        .fill(boost_zone_bg)
-                        .canvas_left(track_x)
-                        .canvas_top(0.0)
-                        .into(),
+                    // Lower 0-100% track (flat top meets boost zone seamlessly at 100%)
+                    rounded_panel(
+                        track_x,
+                        tick_y,
+                        track_w,
+                        (meter_h - tick_y).max(0.0),
+                        CornerRadius::new(0.0, 0.0, MIXER_FADER_RADIUS, MIXER_FADER_RADIUS),
+                        base_track_bg,
+                    ),
+                    // Upper 100-150% grey extension zone (rounded top pill, flat bottom at 100%)
+                    rounded_panel(
+                        track_x,
+                        0.0,
+                        track_w,
+                        tick_y,
+                        CornerRadius::new(MIXER_FADER_RADIUS, MIXER_FADER_RADIUS, 0.0, 0.0),
+                        boost_zone_bg,
+                    ),
                 ];
-                if fill_h > 0.5 {
-                    fader_children.push(
-                        Rectangle::new()
-                            .width(track_w)
-                            .height(fill_h)
-                            .radius_x(3.0)
-                            .radius_y(3.0)
-                            .fill(blue_fill)
-                            .canvas_left(track_x)
-                            .canvas_top(fill_top)
-                            .into(),
-                    );
+                if let Some(mut seg) =
+                    compute_fader_fill_geometry(f64::from(vol_f32) * 100.0, meter_h, tick_y)
+                {
+                    seg.left += track_x;
+                    fader_children.push(render_capsule_segment(seg, blue_fill));
                 }
-                // Crisp tick mark at 100%
-                fader_children.push(
-                    Rectangle::new()
-                        .width(18.0)
-                        .height(1.5)
-                        .fill(tick_color)
-                        .canvas_left((fader_w - 18.0) * 0.5)
-                        .canvas_top(tick_y - 0.75)
-                        .into(),
-                );
-                // Draggable thumb knob
-                let thumb_size = 18.0_f64;
+                // Crisp rounded tick mark at 100%
+                fader_children.push(rounded_rect(
+                    (fader_w - MIXER_FADER_TICK_WIDTH) * 0.5,
+                    tick_y - MIXER_TICK_HEIGHT * 0.5,
+                    MIXER_FADER_TICK_WIDTH,
+                    MIXER_TICK_HEIGHT,
+                    MIXER_TICK_RADIUS,
+                    tick_color,
+                ));
+                // Draggable thumb knob (Ellipse for smooth anti-aliased circle at all DPI scales)
+                let thumb_size = MIXER_FADER_THUMB_SIZE;
                 let thumb_stroke = if f64::from(vol_f32) > 1.005 {
                     Color {
                         a: 255,
@@ -6997,7 +6979,7 @@ impl Component for RustMixWinUi {
             }
             Msg::FaderPointerDown { id, y } => {
                 self.dragging_fader = Some(id);
-                let val = fader_y_to_pct(y);
+                let val = fader_y_to_pct_with_height(y, self.current_mixer_fader_height());
                 #[allow(clippy::cast_possible_truncation)]
                 let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
                 if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
@@ -7010,7 +6992,7 @@ impl Component for RustMixWinUi {
             }
             Msg::FaderPointerMove { id, y, pressed } => {
                 if self.dragging_fader == Some(id) && pressed {
-                    let val = fader_y_to_pct(y);
+                    let val = fader_y_to_pct_with_height(y, self.current_mixer_fader_height());
                     #[allow(clippy::cast_possible_truncation)]
                     let vol = (val / 100.0).clamp(0.0, 1.5) as f32;
                     if let Some(state) = self.states.iter_mut().find(|s| s.id == id) {
@@ -8753,27 +8735,245 @@ const EQ_GRAPH_H: f64 = 200.0;
 const EQ_PAD_TOP: f64 = 18.0;
 const EQ_PAD_BOTTOM: f64 = 18.0;
 
-fn current_fader_height() -> f64 {
+// Shared Mixer rail dimensions used by BOTH the volume fader line and level meter/visor
+// across all 6 strips (including Master) so both match exactly in width and corner radius.
+const MIXER_RAIL_WIDTH: f64 = 6.0;
+const MIXER_RAIL_RADIUS: f64 = MIXER_RAIL_WIDTH * 0.5;
+
+const MIXER_METER_WIDTH: f64 = MIXER_RAIL_WIDTH;
+const MIXER_METER_RADIUS: f64 = MIXER_RAIL_RADIUS;
+const MIXER_METER_TICK_WIDTH: f64 = 8.0;
+const MIXER_PEAK_HOLD_HEIGHT: f64 = 2.0;
+const MIXER_PEAK_HOLD_RADIUS: f64 = MIXER_PEAK_HOLD_HEIGHT * 0.5;
+
+const MIXER_FADER_HIT_WIDTH: f64 = 34.0;
+const MIXER_FADER_TRACK_WIDTH: f64 = MIXER_RAIL_WIDTH;
+const MIXER_FADER_RADIUS: f64 = MIXER_RAIL_RADIUS;
+const MIXER_FADER_TICK_WIDTH: f64 = 18.0;
+const MIXER_FADER_THUMB_SIZE: f64 = 18.0;
+
+const MIXER_TICK_HEIGHT: f64 = 1.5;
+const MIXER_TICK_RADIUS: f64 = MIXER_TICK_HEIGHT * 0.5;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CapsuleSegment {
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+    corner_radius: CornerRadius,
+}
+
+fn clamp_pill_radius(max_radius: f64, height: f64) -> f64 {
+    max_radius.max(0.0).min(height.max(0.0) * 0.5)
+}
+
+/// Computes the maximum centered width of a horizontal rounded bar (`height = 2 * bar_r`)
+/// placed at `[top, top + 2 * bar_r]` so it remains strictly inside a vertical capsule
+/// (`width x height`, semicircle caps of radius `width / 2`).
+fn capsule_rounded_band_width(
+    capsule_w: f64,
+    capsule_h: f64,
+    top: f64,
+    band_h: f64,
+    bar_r: f64,
+) -> f64 {
+    let w = capsule_w.max(0.0);
+    let h = capsule_h.max(0.0);
+    let br = clamp_pill_radius(bar_r, band_h);
+    let outer_r = (w * 0.5).min(h * 0.5);
+    if w <= 0.0 || h <= 0.0 || outer_r <= 0.0 {
+        return 0.0;
+    }
+    let yc = (top + band_h * 0.5).clamp(br, (h - br).max(br));
+    let dy = if yc < outer_r {
+        outer_r - yc
+    } else if yc > h - outer_r {
+        yc - (h - outer_r)
+    } else {
+        return w;
+    };
+    let radial = (outer_r - br).max(0.0);
+    let max_center_dx = (radial * radial - dy * dy).max(0.0).sqrt();
+    (2.0 * (max_center_dx + br)).min(w)
+}
+
+/// Shared rounded geometry for the Mixer level-meter fill across 0%, low, mid, near-full,
+/// and 100%/clipping levels so the fill never overflows the outer pill silhouette.
+fn compute_meter_fill_geometry(meter_peak: f32, meter_h: f64) -> Option<CapsuleSegment> {
+    let h = meter_h.max(0.0);
+    let raw_fill_h = (f64::from(meter_peak.clamp(0.0, 1.0)) * h).clamp(0.0, h);
+    if raw_fill_h <= 0.5 || h <= 0.0 {
+        return None;
+    }
+    let fill_h = raw_fill_h.max(2.0).min(h);
+    let r = MIXER_METER_RADIUS.min(h * 0.5);
+    if fill_h < MIXER_METER_WIDTH {
+        // Internally tangent dot inside the bottom semicircle cap prevents corner overflow at low levels.
+        let d = fill_h.min(MIXER_METER_WIDTH);
+        return Some(CapsuleSegment {
+            left: (MIXER_METER_WIDTH - d) * 0.5,
+            top: h - d,
+            width: d,
+            height: d,
+            corner_radius: CornerRadius::uniform(d * 0.5),
+        });
+    }
+    Some(CapsuleSegment {
+        left: 0.0,
+        top: h - fill_h,
+        width: MIXER_METER_WIDTH,
+        height: fill_h,
+        corner_radius: CornerRadius::uniform(r),
+    })
+}
+
+/// Shared rounded geometry for the Mixer peak-hold indicator, clipped to stay inside the
+/// capsule's top and bottom semicircle caps even at 100% / clipping.
+fn compute_meter_peak_hold_geometry(hold_peak: f32, meter_h: f64) -> Option<CapsuleSegment> {
+    let h = meter_h.max(0.0);
+    let clamped = hold_peak.clamp(0.0, 1.0);
+    if clamped <= 0.02 || h <= 0.0 {
+        return None;
+    }
+    let bar_h = MIXER_PEAK_HOLD_HEIGHT;
+    let top = ((1.0 - f64::from(clamped)) * h - bar_h * 0.5).clamp(0.0, (h - bar_h).max(0.0));
+    let width =
+        capsule_rounded_band_width(MIXER_METER_WIDTH, h, top, bar_h, MIXER_PEAK_HOLD_RADIUS)
+            .max(bar_h);
+    Some(CapsuleSegment {
+        left: (MIXER_METER_WIDTH - width) * 0.5,
+        top,
+        width,
+        height: bar_h,
+        corner_radius: CornerRadius::uniform(clamp_pill_radius(MIXER_PEAK_HOLD_RADIUS, bar_h)),
+    })
+}
+
+/// Shared rounded geometry for the Mixer fader filled bar (relative to the track's left edge).
+/// Uses a flat top at 100% to meet the boost zone and tick mark without a pinched seam, and an
+/// internally tangent rounded cap at very low levels so nothing protrudes past the track bottom.
+fn compute_fader_fill_geometry(pct: f64, meter_h: f64, tick_y: f64) -> Option<CapsuleSegment> {
+    let h = meter_h.max(0.0);
+    let thumb_y = fader_y_from_pct_with_height(pct, h);
+    let fill_top = thumb_y.max(tick_y);
+    let fill_h = (h - fill_top).max(0.0);
+    if fill_h <= 0.5 || h <= 0.0 {
+        return None;
+    }
+    let r = MIXER_FADER_RADIUS.min(h * 0.5);
+    if fill_h < MIXER_FADER_TRACK_WIDTH {
+        let d = fill_h.min(MIXER_FADER_TRACK_WIDTH);
+        return Some(CapsuleSegment {
+            left: (MIXER_FADER_TRACK_WIDTH - d) * 0.5,
+            top: h - d,
+            width: d,
+            height: d,
+            corner_radius: CornerRadius::uniform(d * 0.5),
+        });
+    }
+    let top_r = if fill_top <= tick_y + 0.5 { 0.0 } else { r };
+    Some(CapsuleSegment {
+        left: 0.0,
+        top: fill_top,
+        width: MIXER_FADER_TRACK_WIDTH,
+        height: fill_h,
+        corner_radius: CornerRadius::new(top_r, top_r, r, r),
+    })
+}
+
+fn rounded_panel(
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+    corner_radius: CornerRadius,
+    fill: Color,
+) -> View {
+    Border::new()
+        .width(width)
+        .height(height)
+        .corner_radius(corner_radius)
+        .background(fill)
+        .canvas_left(left)
+        .canvas_top(top)
+        .into()
+}
+
+fn rounded_rect(left: f64, top: f64, width: f64, height: f64, radius: f64, fill: Color) -> View {
+    let r = clamp_pill_radius(radius, width.min(height));
+    Rectangle::new()
+        .width(width)
+        .height(height)
+        .radius_x(r)
+        .radius_y(r)
+        .fill(fill)
+        .canvas_left(left)
+        .canvas_top(top)
+        .into()
+}
+
+/// Dispatches a `CapsuleSegment` to the WinUI 3 primitive that rounds cleanly at its exact size:
+/// - Circular low-level dots use `Ellipse`.
+/// - Segments >= 8 DIPs wide with per-corner radii use `Border`.
+/// - Narrower uniform-radius segments (e.g. 6 DIP fader fill, 2 DIP peak hold) use `Rectangle`.
+fn render_capsule_segment(seg: CapsuleSegment, fill: Color) -> View {
+    let cr = seg.corner_radius;
+    let is_uniform = (cr.top_left - cr.top_right).abs() < 1e-6
+        && (cr.top_left - cr.bottom_left).abs() < 1e-6
+        && (cr.top_left - cr.bottom_right).abs() < 1e-6;
+    if is_uniform
+        && (seg.width - seg.height).abs() < 1e-6
+        && (cr.top_left - seg.width * 0.5).abs() < 1e-6
+    {
+        return Ellipse::new()
+            .width(seg.width)
+            .height(seg.height)
+            .fill(fill)
+            .canvas_left(seg.left)
+            .canvas_top(seg.top)
+            .into();
+    }
+    if is_uniform {
+        rounded_rect(seg.left, seg.top, seg.width, seg.height, cr.top_left, fill)
+    } else {
+        rounded_panel(seg.left, seg.top, seg.width, seg.height, cr, fill)
+    }
+}
+
+fn fader_y_from_pct_with_height(pct: f64, h: f64) -> f64 {
+    let clamped = pct.clamp(0.0, 150.0);
+    h.max(0.0) * (1.0 - clamped / 150.0)
+}
+
+fn current_fader_height_for_banner(banner_visible: bool) -> f64 {
     #[cfg(target_os = "windows")]
     let win_h = flyout_win32::main_client_size_dip()
         .map(|(_, h)| h)
         .unwrap_or(720.0);
     #[cfg(not(target_os = "windows"))]
     let win_h = 720.0_f64;
-    // Reserve ~400px for titlebar + header + channel title + device picker + %/mute + Assigned apps + padding.
-    (win_h - 400.0).clamp(210.0, 620.0)
+    // Reserve ~432px (plus ~76px when the Mixer infobar is visible) so the rounded top/bottom
+    // caps of fader_canvas and meter_bar are never clipped by Grid row 2 or neighboring rows.
+    let reserve = if banner_visible { 508.0 } else { 432.0 };
+    (win_h - reserve).clamp(180.0, 620.0)
+}
+
+fn current_fader_height() -> f64 {
+    current_fader_height_for_banner(false)
 }
 
 fn fader_y_from_pct(pct: f64) -> f64 {
-    let h = current_fader_height();
-    let clamped = pct.clamp(0.0, 150.0);
-    h * (1.0 - clamped / 150.0)
+    fader_y_from_pct_with_height(pct, current_fader_height())
+}
+
+fn fader_y_to_pct_with_height(y: f64, h: f64) -> f64 {
+    let norm = (1.0 - y / h.max(1.0)).clamp(0.0, 1.0);
+    norm * 150.0
 }
 
 fn fader_y_to_pct(y: f64) -> f64 {
-    let h = current_fader_height();
-    let norm = (1.0 - y / h).clamp(0.0, 1.0);
-    norm * 150.0
+    fader_y_to_pct_with_height(y, current_fader_height())
 }
 
 fn eq_x_to_band(x: f64) -> usize {
@@ -11032,5 +11232,166 @@ fn main() {
 
     if let Err(err) = App::run_application::<RustMixApp>(()) {
         log_line(&format!("WinUI 3 app failed: {err:?}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_inside_capsule(seg: CapsuleSegment, capsule_w: f64, capsule_h: f64) {
+        assert!(seg.width > 0.0);
+        assert!(seg.height > 0.0);
+        assert!(seg.left >= -1e-6);
+        assert!(seg.top >= -1e-6);
+        assert!(seg.left + seg.width <= capsule_w + 1e-6);
+        assert!(seg.top + seg.height <= capsule_h + 1e-6);
+        // Radii must be finite, non-negative, and bounded by half the smaller dimension.
+        let cr = seg.corner_radius;
+        assert!(cr.is_finite_non_negative());
+        let max_r = (seg.width.min(seg.height)) * 0.5 + 1e-6;
+        assert!(cr.top_left <= max_r);
+        assert!(cr.top_right <= max_r);
+        assert!(cr.bottom_right <= max_r);
+        assert!(cr.bottom_left <= max_r);
+        // Check each corner circle center stays within the outer capsule boundary.
+        let outer_r = (capsule_w * 0.5).min(capsule_h * 0.5);
+        let corners = [
+            (seg.left + cr.top_left, seg.top + cr.top_left, cr.top_left),
+            (
+                seg.left + seg.width - cr.top_right,
+                seg.top + cr.top_right,
+                cr.top_right,
+            ),
+            (
+                seg.left + seg.width - cr.bottom_right,
+                seg.top + seg.height - cr.bottom_right,
+                cr.bottom_right,
+            ),
+            (
+                seg.left + cr.bottom_left,
+                seg.top + seg.height - cr.bottom_left,
+                cr.bottom_left,
+            ),
+        ];
+        for (cx, cy, r) in corners {
+            let cap_cy = if cy < outer_r {
+                outer_r
+            } else if cy > capsule_h - outer_r {
+                capsule_h - outer_r
+            } else {
+                cy
+            };
+            let dx = cx - capsule_w * 0.5;
+            let dy = cy - cap_cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            assert!(
+                dist + r <= outer_r + 1e-6,
+                "corner ({cx}, {cy}) r={r} overflows capsule {capsule_w}x{capsule_h} (dist={dist}, outer_r={outer_r})"
+            );
+        }
+    }
+
+    #[test]
+    fn meter_fill_is_hidden_at_zero_and_rounded_at_all_levels() {
+        let h = 320.0;
+        assert_eq!(compute_meter_fill_geometry(0.0, h), None);
+        assert_eq!(compute_meter_fill_geometry(0.001, h), None);
+
+        for peak in [0.005_f32, 0.01, 0.02, 0.05, 0.25, 0.5, 0.67, 0.9, 0.99, 1.0] {
+            let seg = compute_meter_fill_geometry(peak, h).expect("fill should be visible");
+            assert_inside_capsule(seg, MIXER_METER_WIDTH, h);
+            assert!(seg.corner_radius.top_left > 0.0);
+            assert!(seg.corner_radius.bottom_left > 0.0);
+        }
+
+        // At 100% the fill matches the full outer capsule silhouette.
+        let full = compute_meter_fill_geometry(1.0, h).expect("full fill");
+        assert!((full.top - 0.0).abs() < 1e-6);
+        assert!((full.height - h).abs() < 1e-6);
+        assert_eq!(
+            full.corner_radius,
+            CornerRadius::uniform(MIXER_METER_RADIUS)
+        );
+    }
+
+    #[test]
+    fn meter_peak_hold_stays_clipped_inside_capsule_caps() {
+        let h = 320.0;
+        assert_eq!(compute_meter_peak_hold_geometry(0.0, h), None);
+        assert_eq!(compute_meter_peak_hold_geometry(0.02, h), None);
+
+        for peak in [0.025_f32, 0.05, 0.5, 0.95, 0.99, 1.0] {
+            let seg = compute_meter_peak_hold_geometry(peak, h).expect("peak hold visible");
+            assert_inside_capsule(seg, MIXER_METER_WIDTH, h);
+            assert_eq!(
+                seg.corner_radius,
+                CornerRadius::uniform(MIXER_PEAK_HOLD_RADIUS)
+            );
+        }
+
+        // At 100% / clipping the peak-hold marker must narrow inside the top semicircle cap.
+        let top = compute_meter_peak_hold_geometry(1.0, h).expect("clipping peak hold");
+        assert!(top.width < MIXER_METER_WIDTH);
+    }
+
+    #[test]
+    fn fader_fill_has_clean_rounded_ends_and_flat_seam_at_100_pct() {
+        let h = 320.0;
+        let tick_y = fader_y_from_pct_with_height(100.0, h);
+        assert_eq!(compute_fader_fill_geometry(0.0, h, tick_y), None);
+
+        for pct in [1.0, 2.0, 5.0, 25.0, 50.0, 99.0, 100.0, 125.0, 150.0] {
+            let seg = compute_fader_fill_geometry(pct, h, tick_y).expect("fader fill visible");
+            assert_inside_capsule(seg, MIXER_FADER_TRACK_WIDTH, h);
+            assert!(seg.corner_radius.bottom_left > 0.0);
+            assert!(seg.corner_radius.bottom_right > 0.0);
+        }
+
+        // At 100% and 150% the fill stops cleanly at tick_y with a flat top (no pinch seam).
+        for pct in [100.0, 150.0] {
+            let seg = compute_fader_fill_geometry(pct, h, tick_y).expect("fill at/above 100%");
+            assert!((seg.top - tick_y).abs() < 1e-6);
+            assert_eq!(seg.corner_radius.top_left, 0.0);
+            assert_eq!(seg.corner_radius.top_right, 0.0);
+            assert_eq!(seg.corner_radius.bottom_left, MIXER_FADER_RADIUS);
+            assert_eq!(seg.corner_radius.bottom_right, MIXER_FADER_RADIUS);
+        }
+    }
+
+    #[test]
+    fn mixer_hit_area_and_scaling_heights_are_preserved() {
+        // Hit area must stay 34 DIPs wide; meter/visor and fader rails must match exactly.
+        assert_eq!(MIXER_FADER_HIT_WIDTH, 34.0);
+        assert_eq!(MIXER_METER_WIDTH, MIXER_FADER_TRACK_WIDTH);
+        assert_eq!(MIXER_METER_WIDTH, MIXER_RAIL_WIDTH);
+        assert_eq!(MIXER_METER_RADIUS, MIXER_FADER_RADIUS);
+        assert_eq!(MIXER_METER_RADIUS, MIXER_RAIL_RADIUS);
+        // Geometry invariants must hold across banner-visible/hidden min/default/max fader heights.
+        for h in [180.0, 249.0, 325.0, 480.0, 620.0] {
+            let tick_y = fader_y_from_pct_with_height(100.0, h);
+            let m_full = compute_meter_fill_geometry(1.0, h).expect("meter 100%");
+            let f_full = compute_fader_fill_geometry(100.0, h, tick_y).expect("fader 100%");
+            assert_eq!(m_full.width, f_full.width);
+            assert_eq!(
+                m_full.corner_radius.bottom_left,
+                f_full.corner_radius.bottom_left
+            );
+            assert_eq!(
+                m_full.corner_radius.bottom_right,
+                f_full.corner_radius.bottom_right
+            );
+            assert_inside_capsule(
+                compute_meter_fill_geometry(0.99, h).expect("meter 99%"),
+                MIXER_METER_WIDTH,
+                h,
+            );
+            assert_inside_capsule(
+                compute_meter_peak_hold_geometry(1.0, h).expect("peak 100%"),
+                MIXER_METER_WIDTH,
+                h,
+            );
+            assert_inside_capsule(f_full, MIXER_FADER_TRACK_WIDTH, h);
+        }
     }
 }
