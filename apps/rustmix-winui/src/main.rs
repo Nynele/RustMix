@@ -51,7 +51,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,11 +74,11 @@ use virtual_bridge::{
 use windows_reactor::{
     App, Application, ApplicationContext, ApplicationView, ApplicationViewContext, Border, Button,
     Canvas, Color, Component, ComponentContext, CornerRadius, Ellipse, FontIcon, Grid, GridLength,
-    HorizontalAlignment, Image, InputSystemCursorShape, Key, Line, LocalSender, Menu, MenuItem,
-    NotifyIcon, Orientation, PointerEventInfo, Rectangle, ScreenPoint, ScrollBarVisibility,
-    ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment, TextBlock, TextBox,
-    TextWrapping, TitleBar, VerticalAlignment, View, ViewContext, WindowTheme,
-    WindowTitleBarHeight, WindowVisuals,
+    HorizontalAlignment, Image, InputSystemCursorShape, Key, KeyEventInfo, Line, LocalSender, Menu,
+    MenuItem, NotifyIcon, Orientation, PointerEventInfo, Rectangle, RoutedCallback, ScreenPoint,
+    ScrollBarVisibility, ScrollViewer, Slider, StackPanel, SystemBackdrop, TextAlignment,
+    TextBlock, TextBox, TextWrapping, TitleBar, VerticalAlignment, View, ViewContext, VirtualKey,
+    WindowTheme, WindowTitleBarHeight, WindowVisuals,
 };
 
 const DEFAULT_ACCENT: [u8; 3] = [245, 148, 66];
@@ -378,22 +378,18 @@ impl WinUiConfig {
         cfg
     }
 
-    fn save(&self) {
+    fn save(&self) -> Result<(), String> {
         let path = Self::path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                if fs::rename(&tmp, &path).is_err() {
-                    let _ = fs::write(&path, &json);
-                    let _ = fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = fs::write(&path, &json);
-            }
-        }
+        let json = serde_json::to_string_pretty(self).map_err(|err| {
+            let msg = format!("Config serialize failed: {err}");
+            log_line(&msg);
+            msg
+        })?;
+        write_config_atomic(&path, &json).map_err(|err| {
+            let msg = format!("Config save failed for {}: {err}", path.display());
+            log_line(&msg);
+            msg
+        })
     }
 
     fn capture_states(&mut self, states: &[ChannelState]) {
@@ -411,6 +407,166 @@ impl WinUiConfig {
             if let Some(&muted) = self.channel_mutes.get(&st.id) {
                 st.muted = muted;
             }
+        }
+    }
+}
+
+fn write_config_atomic(path: &Path, json: &str) -> std::io::Result<()> {
+    write_config_atomic_with(path, json, |tmp, dest| fs::rename(tmp, dest))
+}
+
+fn write_config_atomic_with<F>(path: &Path, json: &str, rename: F) -> std::io::Result<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("winui_config.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn defaults_has_any_rustmix(defaults: &DefaultEndpointStatus) -> bool {
+    defaults.playback_is_rustmix_game
+        || defaults.capture_is_rustmix_mic
+        || defaults
+            .playback_default_name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"))
+        || defaults
+            .capture_default_name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"))
+}
+
+fn infobar_is_visible(startup_in_progress: bool, defaults: &DefaultEndpointStatus) -> bool {
+    startup_in_progress || !defaults_has_any_rustmix(defaults)
+}
+
+fn device_list_changed(new_list: &[AudioDevice], current: &[AudioDevice]) -> bool {
+    new_list.len() != current.len()
+        || new_list
+            .iter()
+            .zip(current.iter())
+            .any(|(a, b)| a.id != b.id)
+}
+
+fn apply_hotplug_list(
+    scanned: Option<Vec<AudioDevice>>,
+    current: &mut Vec<AudioDevice>,
+    cached_names: &mut Vec<String>,
+    config_cached_names: &mut Vec<String>,
+    config_cached_devices: &mut Vec<CachedDevice>,
+    require_nonempty: bool,
+) -> bool {
+    let Some(list) = scanned else {
+        // Enumeration error: keep live inventory and persisted fallback names untouched.
+        return false;
+    };
+    if require_nonempty && list.is_empty() {
+        return false;
+    }
+    if !device_list_changed(&list, current) {
+        return false;
+    }
+    if !list.is_empty() {
+        *cached_names = list
+            .iter()
+            .map(|d| compact_device_name(&d.name).to_string())
+            .collect();
+        config_cached_names.clone_from(cached_names);
+        *config_cached_devices = list
+            .iter()
+            .map(|d| CachedDevice {
+                id: d.id.clone(),
+                name: d.name.clone(),
+            })
+            .collect();
+    }
+    *current = list;
+    true
+}
+
+fn resolve_selected_device_label(
+    selected_id: Option<&str>,
+    selected_idx: Option<usize>,
+    live_devices: &[AudioDevice],
+    cached_devices: &[CachedDevice],
+    cached_names: &[String],
+    offline_suffix: &str,
+    unverified_label: &str,
+) -> String {
+    if let Some(id) = selected_id {
+        if let Some(dev) = live_devices.iter().find(|d| d.id == id) {
+            return compact_device_name(&dev.name).to_string();
+        }
+        if let Some(cached) = cached_devices.iter().find(|d| d.id == id) {
+            let name = compact_device_name(&cached.name);
+            return if live_devices.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name}{offline_suffix}")
+            };
+        }
+        return unverified_label.to_string();
+    }
+    if !live_devices.is_empty() {
+        selected_idx
+            .and_then(|i| live_devices.get(i))
+            .map(|d| compact_device_name(&d.name).to_string())
+            .unwrap_or_default()
+    } else {
+        selected_idx
+            .and_then(|i| cached_names.get(i))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+fn resync_selected_device_indices(
+    channels: &[Channel],
+    selected_ids: &HashMap<ChannelId, String>,
+    playback_devices: &[AudioDevice],
+    capture_devices: &[AudioDevice],
+    selected_idx: &mut HashMap<ChannelId, usize>,
+) {
+    for ch in channels {
+        let Some(saved_id) = selected_ids.get(&ch.id) else {
+            continue;
+        };
+        let list = if ch.kind == ChannelKind::Capture {
+            capture_devices
+        } else {
+            playback_devices
+        };
+        if let Some(pos) = list.iter().position(|d| &d.id == saved_id) {
+            selected_idx.insert(ch.id, pos);
+        } else {
+            selected_idx.remove(&ch.id);
         }
     }
 }
@@ -455,6 +611,7 @@ struct DmDragState {
 enum Msg {
     Noop,
     Tick,
+    EscapePressed,
     Navigate(Option<String>),
     OpenChannel(ChannelId),
     StartDrag {
@@ -1442,6 +1599,17 @@ impl RustMixWinUi {
             .content(content)
     }
 
+    fn infobar_visible(&self) -> bool {
+        let startup_in_progress = self
+            .shared
+            .borrow()
+            .startup
+            .lock()
+            .ok()
+            .is_some_and(|st| st.in_progress);
+        infobar_is_visible(startup_in_progress, &self.defaults)
+    }
+
     fn build_infobar(&self, ctx: &ViewContext<Self>) -> View {
         // Show non-blocking startup progress while WASAPI + parallel USB/IP attach run
         let startup_info = self
@@ -1501,19 +1669,7 @@ impl RustMixWinUi {
                 )
                 .into();
         }
-        let any_rustmix_default = self.defaults.playback_is_rustmix_game
-            || self.defaults.capture_is_rustmix_mic
-            || self
-                .defaults
-                .playback_default_name
-                .as_deref()
-                .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"))
-            || self
-                .defaults
-                .capture_default_name
-                .as_deref()
-                .is_some_and(|n| n.to_ascii_lowercase().contains("rustmix"));
-        if any_rustmix_default {
+        if defaults_has_any_rustmix(&self.defaults) {
             return StackPanel::new().into();
         }
         let mut msg =
@@ -1582,27 +1738,6 @@ impl RustMixWinUi {
 
     #[allow(clippy::too_many_lines)]
     fn build_mixer_page(&self, ctx: &ViewContext<Self>) -> View {
-        let live_playback_names: Vec<String> = self
-            .devices
-            .iter()
-            .map(|d| compact_device_name(&d.name).to_string())
-            .collect();
-        let live_capture_names: Vec<String> = self
-            .capture_devices
-            .iter()
-            .map(|d| compact_device_name(&d.name).to_string())
-            .collect();
-        let playback_names = if !live_playback_names.is_empty() {
-            &live_playback_names
-        } else {
-            &self.cached_playback_names
-        };
-        let capture_names = if !live_capture_names.is_empty() {
-            &live_capture_names
-        } else {
-            &self.cached_capture_names
-        };
-
         let accent = self.accent_color();
         let col_count = self.channels.len().max(1);
 
@@ -1614,11 +1749,30 @@ impl RustMixWinUi {
                 let state = &self.states[idx];
                 let ch_id = ch.id;
                 let selected = self.selected_device_idx.get(&ch_id).copied();
-                let names = if ch.kind == ChannelKind::Capture {
-                    capture_names.clone()
+                let (live_devs, cached_devs, cached_names) = if ch.kind == ChannelKind::Capture {
+                    (
+                        &self.capture_devices,
+                        &self.config.cached_capture_devices,
+                        &self.cached_capture_names,
+                    )
                 } else {
-                    playback_names.clone()
+                    (
+                        &self.devices,
+                        &self.config.cached_playback_devices,
+                        &self.cached_playback_names,
+                    )
                 };
+                let selected_label = resolve_selected_device_label(
+                    self.config.selected_devices.get(&ch_id).map(String::as_str),
+                    selected,
+                    live_devs,
+                    cached_devs,
+                    cached_names,
+                    self.config.language.tr(" (offline)", " (sin conexión)"),
+                    self.config
+                        .language
+                        .tr("Device unavailable", "Dispositivo no disponible"),
+                );
                 let ch_dot_color = match ch_id {
                     ChannelId::Master => accent,
                     ChannelId::Game => Color {
@@ -2161,9 +2315,7 @@ impl RustMixWinUi {
                                 self.build_accent_dropdown(
                                     DropdownId::Device(ch_id),
                                     Some(self.config.language.tr("Device", "Dispositivo")),
-                                    selected
-                                        .and_then(|i| names.get(i).map(String::as_str))
-                                        .unwrap_or(""),
+                                    &selected_label,
                                     self.config
                                         .language
                                         .tr("Select device", "Elegir dispositivo"),
@@ -3025,6 +3177,7 @@ impl RustMixWinUi {
                 } else {
                     &self.devices
                 };
+                let sel_id = self.config.selected_devices.get(&ch_id).map(String::as_str);
                 let sel_raw = self.selected_device_idx.get(&ch_id).copied();
                 let mut names = Vec::new();
                 let mut sel_filtered = None;
@@ -3032,7 +3185,12 @@ impl RustMixWinUi {
                     if self.config.device_manager.is_excluded(&dev.name) {
                         continue;
                     }
-                    if sel_raw == Some(raw_idx) {
+                    let is_selected = if let Some(id) = sel_id {
+                        dev.id == id
+                    } else {
+                        sel_raw == Some(raw_idx)
+                    };
+                    if is_selected {
                         sel_filtered = Some(names.len());
                     }
                     names.push(compact_device_name(&dev.name).to_string());
@@ -3914,7 +4072,7 @@ impl RustMixWinUi {
         let lang = self.config.language;
 
         // Spotlight coordinates are in LIVE FULL-WINDOW client DIP space.
-        let has_banner = self.banner_note.is_some();
+        let has_banner = self.infobar_visible();
         let (sx, sy, sw, sh) = tour_spotlight_rect(
             step,
             sidebar_w,
@@ -6243,8 +6401,11 @@ impl Drop for RustMixWinUi {
     fn drop(&mut self) {
         self.config.capture_states(&self.states);
         self.config.chat_mix_balance = self.chat_mix.balance();
-        self.config.save();
-        clear_config_dirty();
+        if self.config.save().is_ok() {
+            clear_config_dirty();
+        } else {
+            mark_config_dirty();
+        }
         let mut shared = self.shared.borrow_mut();
         shared.config = self.config.clone();
         shared.states.clone_from(&self.states);
@@ -6427,42 +6588,29 @@ impl Component for RustMixWinUi {
                         }
                     }
                 }
-                // Close open custom dropdown or guide tour on Escape.
+                // Handle Enter (commit) while editing inline channel % (Escape is window-scoped via PreviewKeyDown).
                 #[cfg(target_os = "windows")]
-                if flyout_win32::escape_pressed() {
-                    if self.open_dropdown.is_some() {
-                        self.open_dropdown = None;
-                        self.hovered_dropdown_item = None;
-                    } else if self.tour_step.is_some() {
-                        self.tour_step = None;
-                    }
-                }
-                // Handle Enter (commit) and Esc (cancel) while editing inline channel %.
-                #[cfg(target_os = "windows")]
-                if let Some(edit_id) = self.editing_vol {
-                    if flyout_win32::escape_pressed() {
-                        self.editing_vol = None;
-                        self.editing_vol_text.clear();
-                    } else if flyout_win32::enter_pressed() {
-                        let cleaned: String = self
-                            .editing_vol_text
-                            .chars()
-                            .filter(|c| c.is_ascii_digit() || *c == '.')
-                            .collect();
-                        if let Ok(parsed) = cleaned.parse::<f64>() {
-                            #[allow(clippy::cast_possible_truncation)]
-                            let vol = (parsed / 100.0).clamp(0.0, 1.5) as f32;
-                            if let Some(state) = self.states.iter_mut().find(|s| s.id == edit_id) {
-                                state.set_volume(vol.min(1.0));
-                            }
-                            self.config.channel_volumes.insert(edit_id, vol);
-                            self.apply_channel_audio(edit_id);
-                            save_config = true;
-                            sync_app = true;
+                if let Some(edit_id) = self.editing_vol
+                    && flyout_win32::enter_pressed()
+                {
+                    let cleaned: String = self
+                        .editing_vol_text
+                        .chars()
+                        .filter(|c| c.is_ascii_digit() || *c == '.')
+                        .collect();
+                    if let Ok(parsed) = cleaned.parse::<f64>() {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let vol = (parsed / 100.0).clamp(0.0, 1.5) as f32;
+                        if let Some(state) = self.states.iter_mut().find(|s| s.id == edit_id) {
+                            state.set_volume(vol.min(1.0));
                         }
-                        self.editing_vol = None;
-                        self.editing_vol_text.clear();
+                        self.config.channel_volumes.insert(edit_id, vol);
+                        self.apply_channel_audio(edit_id);
+                        save_config = true;
+                        sync_app = true;
                     }
+                    self.editing_vol = None;
+                    self.editing_vol_text.clear();
                 }
                 // Keep header virtual_status synced with background attach progress
                 // even after the audio runtime itself has been adopted.
@@ -6520,54 +6668,41 @@ impl Component for RustMixWinUi {
                     && let Some(audio) = self.audio.as_ref()
                 {
                     self.last_device_auto_check = Instant::now();
-                    let new_pb: Vec<AudioDevice> = audio
-                        .list_devices()
-                        .ok()
-                        .map(|list| {
+                    let new_pb: Option<Vec<AudioDevice>> = audio.list_devices().ok().map(|list| {
+                        list.into_iter()
+                            .filter(|d| !is_virtual_device(&d.name))
+                            .collect()
+                    });
+                    let new_cap: Option<Vec<AudioDevice>> =
+                        audio.list_capture_devices().ok().map(|list| {
                             list.into_iter()
                                 .filter(|d| !is_virtual_device(&d.name))
                                 .collect()
-                        })
-                        .unwrap_or_default();
-                    let new_cap: Vec<AudioDevice> = audio
-                        .list_capture_devices()
-                        .ok()
-                        .map(|list| {
-                            list.into_iter()
-                                .filter(|d| !is_virtual_device(&d.name))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let pb_changed = !new_pb.is_empty()
-                        && (new_pb.len() != self.devices.len()
-                            || new_pb
-                                .iter()
-                                .zip(self.devices.iter())
-                                .any(|(a, b)| a.id != b.id));
-                    let cap_changed = new_cap.len() != self.capture_devices.len()
-                        || new_cap
-                            .iter()
-                            .zip(self.capture_devices.iter())
-                            .any(|(a, b)| a.id != b.id);
+                        });
+                    let pb_changed = apply_hotplug_list(
+                        new_pb,
+                        &mut self.devices,
+                        &mut self.cached_playback_names,
+                        &mut self.config.cached_playback_names,
+                        &mut self.config.cached_playback_devices,
+                        true,
+                    );
+                    let cap_changed = apply_hotplug_list(
+                        new_cap,
+                        &mut self.capture_devices,
+                        &mut self.cached_capture_names,
+                        &mut self.config.cached_capture_names,
+                        &mut self.config.cached_capture_devices,
+                        false,
+                    );
                     if pb_changed || cap_changed {
-                        if !new_pb.is_empty() {
-                            self.cached_playback_names = new_pb
-                                .iter()
-                                .map(|d| compact_device_name(&d.name).to_string())
-                                .collect();
-                            self.config
-                                .cached_playback_names
-                                .clone_from(&self.cached_playback_names);
-                            self.devices = new_pb;
-                        }
-                        self.cached_capture_names = new_cap
-                            .iter()
-                            .map(|d| compact_device_name(&d.name).to_string())
-                            .collect();
-                        self.config
-                            .cached_capture_names
-                            .clone_from(&self.cached_capture_names);
-                        self.capture_devices = new_cap;
+                        resync_selected_device_indices(
+                            &self.channels,
+                            &self.config.selected_devices,
+                            &self.devices,
+                            &self.capture_devices,
+                            &mut self.selected_device_idx,
+                        );
                         save_config = true;
                         let live_pb_names: Vec<String> =
                             self.devices.iter().map(|d| d.name.clone()).collect();
@@ -6788,6 +6923,17 @@ impl Component for RustMixWinUi {
                     let _ = token;
                     Msg::Tick
                 });
+            }
+            Msg::EscapePressed => {
+                if self.open_dropdown.is_some() {
+                    self.open_dropdown = None;
+                    self.hovered_dropdown_item = None;
+                } else if self.editing_vol.is_some() {
+                    self.editing_vol = None;
+                    self.editing_vol_text.clear();
+                } else if self.tour_step.is_some() {
+                    self.tour_step = None;
+                }
             }
             Msg::OpenChannel(id) => {
                 if id != ChannelId::Master {
@@ -7521,8 +7667,11 @@ impl Component for RustMixWinUi {
                 if let Some(info) = info_opt {
                     self.config.capture_states(&self.states);
                     self.config.chat_mix_balance = self.chat_mix.balance();
-                    self.config.save();
-                    clear_config_dirty();
+                    if self.config.save().is_ok() {
+                        clear_config_dirty();
+                    } else {
+                        mark_config_dirty();
+                    }
                     let st_arc = std::sync::Arc::clone(&self.updater_state);
                     let cfg_path = WinUiConfig::path();
                     if let Ok(mut st) = st_arc.lock() {
@@ -8365,15 +8514,26 @@ impl Component for RustMixWinUi {
                     .into(),
             );
         }
-        let final_root: View = if layers.len() == 1 {
-            layers.pop().unwrap()
-        } else {
-            Grid::new()
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .vertical_alignment(VerticalAlignment::Stretch)
-                .children(layers)
-                .into()
-        };
+        let escape_sender = ctx.sender();
+        let escape_active =
+            self.open_dropdown.is_some() || self.editing_vol.is_some() || self.tour_step.is_some();
+        let final_root: View = Border::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .on_preview_key_down(RoutedCallback::new(move |ev: KeyEventInfo| {
+                if ev.key == VirtualKey::ESCAPE && !ev.status.was_down && escape_active {
+                    let _ = escape_sender.send(Msg::EscapePressed);
+                    return true;
+                }
+                false
+            }))
+            .content(
+                Grid::new()
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .children(layers),
+            )
+            .into();
         ctx.window_frame("", final_root)
     }
 }
@@ -8682,11 +8842,19 @@ fn tour_card_placement(
     let content_w = (win_w - sidebar_w).max(400.0);
     let pad = 22.0;
     match step {
-        // Step 1 (Refresh): sit neatly left of Refresh inside the top header band.
+        // Step 1 (Refresh / debug status): sit left of spotlight if space permits, else below.
         0 => {
-            let cw = (content_w - 180.0).clamp(420.0, 680.0);
-            let cx = (sx - 14.0 - cw).max(sidebar_w + pad);
-            (cx, 12.0, cw)
+            let min_cw = 420.0;
+            let avail_left = sx - 14.0 - (sidebar_w + pad);
+            if avail_left >= min_cw {
+                let cw = (content_w - 180.0).clamp(min_cw, 680.0).min(avail_left);
+                let cx = sx - 14.0 - cw;
+                (cx, 12.0, cw)
+            } else {
+                let cw = (content_w - pad * 2.0).clamp(min_cw, 680.0);
+                let cx = sidebar_w + (content_w - cw) * 0.5;
+                (cx, sb + 14.0, cw)
+            }
         }
         // Step 2 (Set defaults & Discord): docked bottom bar, keeping all 6 columns & faders clear.
         1 => {
@@ -8728,22 +8896,216 @@ mod tour_tests {
 
     #[test]
     fn guide_steps_stay_within_viewport_and_avoid_spotlight_overlap() {
+        let card_h = 72.0;
         for &(win_w, win_h) in &[(1280.0, 720.0), (1600.0, 900.0)] {
             for &sidebar_w in &[200.0, 52.0] {
-                for step in 0..7 {
-                    let (sx, sy, sw, sh) =
-                        tour_spotlight_rect(step, sidebar_w, win_w, win_h, false, 40, false);
-                    let sr = (sx + sw).min(win_w);
-                    let sb = (sy + sh).min(win_h);
-                    assert!(sx >= 0.0 && sy >= 0.0 && sr <= win_w && sb <= win_h);
-                    assert!(sw >= 32.0 && sh >= 32.0);
-                    let (cx, cy, cw) =
-                        tour_card_placement(step, sidebar_w, win_w, win_h, sx, sy, sr, sb);
-                    assert!(cx >= sidebar_w && cx + cw <= win_w + 1.0);
-                    assert!(cy >= 0.0 && cy + 72.0 <= win_h);
+                for &show_debug in &[false, true] {
+                    let status_lens: &[usize] = if show_debug { &[40, 47, 120] } else { &[40] };
+                    for &status_chars in status_lens {
+                        for &has_banner in &[false, true] {
+                            for step in 0..7 {
+                                let (sx, sy, sw, sh) = tour_spotlight_rect(
+                                    step,
+                                    sidebar_w,
+                                    win_w,
+                                    win_h,
+                                    show_debug,
+                                    status_chars,
+                                    has_banner,
+                                );
+                                // Assert raw spotlight bounds BEFORE clipping to viewport.
+                                assert!(
+                                    sx >= 0.0 && sy >= 0.0 && sx + sw <= win_w && sy + sh <= win_h,
+                                    "step {step} raw spotlight ({sx}, {sy}, {sw}x{sh}) out of bounds for {win_w}x{win_h} (sidebar={sidebar_w}, debug={show_debug}, chars={status_chars}, banner={has_banner})"
+                                );
+                                assert!(sw >= 32.0 && sh >= 32.0);
+                                let sr = (sx + sw).min(win_w);
+                                let sb = (sy + sh).min(win_h);
+                                let (cx, cy, cw) = tour_card_placement(
+                                    step, sidebar_w, win_w, win_h, sx, sy, sr, sb,
+                                );
+                                assert!(
+                                    cx >= sidebar_w && cx + cw <= win_w + 1.0,
+                                    "step {step} card x out of bounds: {cx} + {cw} vs [{sidebar_w}, {win_w}]"
+                                );
+                                assert!(
+                                    cy >= 0.0 && cy + card_h <= win_h,
+                                    "step {step} card y out of bounds: {cy} + {card_h} vs {win_h}"
+                                );
+                                let separated = (cx + cw) <= sx
+                                    || cx >= (sx + sw)
+                                    || (cy + card_h) <= sy
+                                    || cy >= (sy + sh);
+                                assert!(
+                                    separated,
+                                    "step {step} card ({cx}, {cy}, {cw}x{card_h}) overlaps spotlight ({sx}, {sy}, {sw}x{sh}) at {win_w}x{win_h} (sidebar={sidebar_w}, debug={show_debug}, chars={status_chars}, banner={has_banner})"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn infobar_visibility_matches_renderer_when_one_default_is_rustmix() {
+        let partial = DefaultEndpointStatus {
+            playback_is_rustmix_game: true,
+            capture_is_rustmix_mic: false,
+            playback_default_name: Some("RustMix - Game".into()),
+            capture_default_name: Some("USB Mic".into()),
+            ..Default::default()
+        };
+        assert!(!infobar_is_visible(false, &partial));
+        assert!(infobar_is_visible(true, &partial));
+
+        let none = DefaultEndpointStatus::default();
+        assert!(infobar_is_visible(false, &none));
+    }
+
+    #[test]
+    fn atomic_config_write_replaces_existing_file_and_cleans_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustmix_cfg_ok_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let path = dir.join("winui_config.json");
+        let _ = fs::remove_dir_all(&dir);
+        write_config_atomic(&path, r#"{"v":1}"#).unwrap();
+        write_config_atomic(&path, r#"{"v":2}"#).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"v":2}"#);
+        let tmp = path.with_file_name(format!(".winui_config.json.{}.tmp", std::process::id()));
+        assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_config_write_preserves_existing_file_on_rename_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustmix_cfg_fail_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let path = dir.join("winui_config.json");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"preserved":true}"#).unwrap();
+        let res = write_config_atomic_with(&path, r#"{"partial":"#, |_tmp, _dest| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated lock",
+            ))
+        });
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"preserved":true}"#);
+        let tmp = path.with_file_name(format!(".winui_config.json.{}.tmp", std::process::id()));
+        assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selected_device_label_tracks_endpoint_id_across_reorders_and_missing() {
+        let mic_a = AudioDevice {
+            id: "mic-a".into(),
+            name: "Mic A".into(),
+            is_default: false,
+        };
+        let mic_b = AudioDevice {
+            id: "mic-b".into(),
+            name: "Mic B".into(),
+            is_default: false,
+        };
+        let cached = vec![
+            CachedDevice {
+                id: "mic-a".into(),
+                name: "Mic A".into(),
+            },
+            CachedDevice {
+                id: "mic-b".into(),
+                name: "Mic B".into(),
+            },
+        ];
+        let cached_names = vec!["Mic A".into(), "Mic B".into()];
+
+        // Reordered live list: mic-b moved to index 0, mic-a moved to index 1.
+        // Saved endpoint is still mic-a while stale index is 0.
+        let label = resolve_selected_device_label(
+            Some("mic-a"),
+            Some(0),
+            &[mic_b.clone(), mic_a],
+            &cached,
+            &cached_names,
+            " (offline)",
+            "Device unavailable",
+        );
+        assert_eq!(label, "Mic A");
+
+        // Endpoint missing from non-empty live list: must NOT show mic-b at index 0.
+        let missing = resolve_selected_device_label(
+            Some("mic-a"),
+            Some(0),
+            &[mic_b],
+            &cached,
+            &cached_names,
+            " (offline)",
+            "Device unavailable",
+        );
+        assert_eq!(missing, "Mic A (offline)");
+
+        // Endpoint absent from both live and cached lists: explicit unverified label.
+        let unknown = resolve_selected_device_label(
+            Some("mic-ghost"),
+            Some(0),
+            &[],
+            &cached,
+            &cached_names,
+            " (offline)",
+            "Device unavailable",
+        );
+        assert_eq!(unknown, "Device unavailable");
+    }
+
+    #[test]
+    fn hotplug_poll_preserves_state_on_error_and_remembers_names_on_empty() {
+        let mut live = vec![AudioDevice {
+            id: "mic-1".into(),
+            name: "Studio Mic".into(),
+            is_default: true,
+        }];
+        let mut cached_names = vec!["Studio Mic".to_string()];
+        let mut cfg_names = cached_names.clone();
+        let mut cfg_devs = vec![CachedDevice {
+            id: "mic-1".into(),
+            name: "Studio Mic".into(),
+        }];
+
+        // Enumeration error (None) changes nothing.
+        assert!(!apply_hotplug_list(
+            None,
+            &mut live,
+            &mut cached_names,
+            &mut cfg_names,
+            &mut cfg_devs,
+            false,
+        ));
+        assert_eq!(live.len(), 1);
+        assert_eq!(cached_names, vec!["Studio Mic"]);
+        assert_eq!(cfg_names, vec!["Studio Mic"]);
+
+        // Genuinely empty successful scan clears live list but preserves fallback names.
+        assert!(apply_hotplug_list(
+            Some(Vec::new()),
+            &mut live,
+            &mut cached_names,
+            &mut cfg_names,
+            &mut cfg_devs,
+            false,
+        ));
+        assert_eq!(live, [] as [AudioDevice; 0]);
+        assert_eq!(cached_names, vec!["Studio Mic"]);
+        assert_eq!(cfg_names, vec!["Studio Mic"]);
     }
 }
 
@@ -11027,8 +11389,11 @@ impl RustMixApp {
         let mut shared = self.shared.borrow_mut();
         let states_snapshot = shared.states.clone();
         shared.config.capture_states(&states_snapshot);
-        shared.config.save();
-        clear_config_dirty();
+        if shared.config.save().is_ok() {
+            clear_config_dirty();
+        } else {
+            mark_config_dirty();
+        }
     }
 }
 
