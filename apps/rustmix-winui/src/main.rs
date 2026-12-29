@@ -14854,10 +14854,13 @@ fn localize_startup_stage(stage: &str, lang: AppLanguage) -> String {
 
 fn installed_changelog_notes(lang: AppLanguage) -> &'static str {
     if lang.resolve() == AppLanguage::Spanish {
-        r"## RustMix v0.2.0-beta.3
-- Entrada permanente de **Novedades** en la barra lateral para consultar los cambios tras cada actualización.
-- Traducción completa al español en Mezclador, canales de reproducción (EQ, audio espacial, refuerzo, volumen inteligente), Micrófono, Ajustes, bandeja y notificaciones.
-- Ocultada la entrada **Guía** hasta que la versión rediseñada esté lista.
+        r"## RustMix v0.2.0-beta.4
+- Entrada permanente de **Novedades** en la barra lateral para consultar los cambios tras cada actualización (sin pill redundante junto al título).
+- Traducción completa al español en Mezclador, canales de reproducción (EQ, audio espacial, refuerzo, volumen inteligente), Micrófono, Ajustes, bandeja, estado de arranque, canal de actualización y notificaciones.
+- Hover y fondo de selección unificados en **Novedades** para coincidir con **Ajustes**.
+
+## RustMix v0.2.0-beta.3
+- Ocultada la entrada **Guía** hasta que la versión rediseñada basada en hover esté lista.
 
 ## RustMix v0.2.0-beta.2
 - Enrutamiento por canal estable al desconectar/reconectar auriculares USB o jack y al reiniciar desde la bandeja.
@@ -14872,9 +14875,12 @@ fn installed_changelog_notes(lang: AppLanguage) -> &'static str {
 ## RustMix v0.2.0-beta.1
 - Primera versión beta pública con 5 canales virtuales (`Game`, `Chat`, `Media`, `Aux`, `Mic`), DSP de micrófono y actualizador automático."
     } else {
-        r"## RustMix v0.2.0-beta.3
-- Permanent **What's new** entry in the sidebar to view release highlights and changelog history after updates.
-- Complete Spanish localization across Mixer, playback channels (EQ, spatial audio, volume boost, smart volume), Microphone, Settings, tray, and notifications.
+        r"## RustMix v0.2.0-beta.4
+- Permanent **What's new** entry in the sidebar to view release highlights and changelog history after updates (redundant version pill removed from header).
+- Complete Spanish localization across Mixer, playback channels (EQ, spatial audio, volume boost, smart volume), Microphone, Settings, tray, startup stages, update channel labels, and notifications.
+- Unified hover and selected row backgrounds on **What's new** to match **Settings**.
+
+## RustMix v0.2.0-beta.3
 - Hidden unfinished **Guide** entry until the hover-based setup guide lands.
 
 ## RustMix v0.2.0-beta.2
