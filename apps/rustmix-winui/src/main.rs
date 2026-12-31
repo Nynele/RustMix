@@ -15606,6 +15606,100 @@ mod tests {
     }
 
     #[test]
+    fn cold_boot_missing_preferred_fallback_and_restart_recovery() {
+        let headset = AudioDevice {
+            id: "out-headset".to_owned(),
+            name: "Headphones (Nothing Headphone (a))".to_owned(),
+            is_default: false,
+        };
+        let speakers = AudioDevice {
+            id: "out-speakers".to_owned(),
+            name: "Speakers (Realtek)".to_owned(),
+            is_default: true,
+        };
+
+        let mut dm = device_manager::DeviceManagerState {
+            auto_switch_fallback: true,
+            ..Default::default()
+        };
+        dm.channel_priority.insert(
+            ChannelId::Master,
+            vec![headset.name.clone(), speakers.name.clone()],
+        );
+
+        // 1. Cold boot with preferred headset absent -> immediate fallback to Speakers.
+        let mut selected = HashMap::new();
+        selected.insert(ChannelId::Master, headset.id.clone());
+        let mut selected_idx = HashMap::new();
+        let dsp = DspHookControls::default();
+        assert!(dsp.target_output.lock().unwrap().is_none());
+
+        sync_channel_group_and_bridge(
+            std::slice::from_ref(&speakers),
+            &[ChannelId::Master],
+            &selected,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&0));
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-speakers")
+        );
+
+        // 2. Preferred headset powers on later -> automatically rebinds bridge to headset.
+        sync_channel_group_and_bridge(
+            &[speakers.clone(), headset.clone()],
+            &[ChannelId::Master],
+            &selected,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&1));
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-headset")
+        );
+
+        // 3. Restart after broken empty cold boot (target_output = None, stale saved id)
+        //    -> recovers immediately when any eligible device is present.
+        let dsp_restart = DspHookControls::default();
+        selected.insert(ChannelId::Master, "out-stale-deleted".to_owned());
+        selected_idx.clear();
+        sync_channel_group_and_bridge(
+            &[speakers],
+            &[ChannelId::Master],
+            &selected,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp_restart),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&0));
+        assert_eq!(
+            dsp_restart
+                .target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-speakers")
+        );
+    }
+
+    #[test]
     fn meter_peak_hold_stays_clipped_inside_capsule_caps() {
         let h = 320.0;
         assert_eq!(compute_meter_peak_hold_geometry(0.0, h), None);

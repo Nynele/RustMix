@@ -149,12 +149,78 @@ struct WasapiSinkAdapter {
     stream: Option<AudioRenderStream>,
     active_id: String,
     active_name: String,
+    failed_id: Option<String>,
+    failed_attempts: u32,
     target: Arc<Mutex<Option<(String, String)>>>,
     target_version: Arc<AtomicU64>,
     seen_version: u64,
     resample_buf: Vec<f32>,
     phase: f64,
     last_retry: std::time::Instant,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_render_switch<S>(
+    stream: &mut Option<S>,
+    active_id: &mut String,
+    active_name: &mut String,
+    failed_id: &mut Option<String>,
+    failed_attempts: &mut u32,
+    seen_version: &mut u64,
+    last_retry: &mut std::time::Instant,
+    phase: &mut f64,
+    ver: u64,
+    desired: Option<(String, String)>,
+    now: std::time::Instant,
+    open: impl FnOnce(&str) -> Result<S, String>,
+    format_info: impl FnOnce(&S) -> (u32, u16),
+) -> bool {
+    let Some((id, name)) = desired else {
+        *seen_version = ver;
+        *failed_id = None;
+        *failed_attempts = 0;
+        return false;
+    };
+    if id == *active_id && stream.is_some() {
+        *seen_version = ver;
+        *failed_id = None;
+        *failed_attempts = 0;
+        return false;
+    }
+    // Exponential backoff avoids hammering WASAPI or burning CPU when an output
+    // endpoint is missing or invalidated (e.g. cold boot with headset powered off).
+    if failed_id.as_deref() == Some(id.as_str())
+        && now.saturating_duration_since(*last_retry) < capture_retry_backoff(*failed_attempts)
+    {
+        return false;
+    }
+    *last_retry = now;
+    match open(&id) {
+        Ok(new_stream) => {
+            let (sample_rate, channels) = format_info(&new_stream);
+            bridge_log(&format!(
+                "[bridge] render -> \"{name}\" ({sample_rate} Hz, {channels} ch, id={id})"
+            ));
+            *active_id = id;
+            *active_name = name;
+            *failed_id = None;
+            *failed_attempts = 0;
+            *seen_version = ver;
+            *phase = 0.0;
+            *stream = Some(new_stream);
+            false
+        }
+        Err(err) => {
+            // Preserve any healthy open stream's identity and keep the target pending
+            // so subsequent ticks retry with exponential backoff. Log only on the first
+            // failure per target ID to prevent disk/CPU spam.
+            let should_log = record_capture_failure(failed_id, failed_attempts, id);
+            if should_log {
+                bridge_log(&format!("[bridge] failed to open render \"{name}\": {err}"));
+            }
+            should_log
+        }
+    }
 }
 
 impl WasapiSinkAdapter {
@@ -177,39 +243,24 @@ impl WasapiSinkAdapter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        self.seen_version = ver;
-        let Some((id, name)) = desired else {
-            return;
-        };
-        if id == self.active_id && self.stream.is_some() {
-            return;
-        }
-        // Avoid hammering WASAPI every tick if an endpoint is temporarily unavailable at cold start.
-        if self.stream.is_none()
-            && id == self.active_id
-            && self.last_retry.elapsed() < std::time::Duration::from_millis(500)
-        {
-            return;
-        }
-        self.last_retry = std::time::Instant::now();
-        match AudioRenderStream::open(Some(&id)) {
-            Ok(stream) => {
-                let fmt = stream.format();
-                bridge_log(&format!(
-                    "[bridge] render -> \"{name}\" ({} Hz, {} ch, id={id})",
-                    fmt.sample_rate, fmt.channels
-                ));
-                self.active_id = id;
-                self.active_name = name;
-                self.phase = 0.0;
-                self.stream = Some(stream);
-            }
-            Err(err) => {
-                self.active_id = id;
-                self.active_name = name.clone();
-                bridge_log(&format!("[bridge] failed to open render \"{name}\": {err}"));
-            }
-        }
+        reconcile_render_switch(
+            &mut self.stream,
+            &mut self.active_id,
+            &mut self.active_name,
+            &mut self.failed_id,
+            &mut self.failed_attempts,
+            &mut self.seen_version,
+            &mut self.last_retry,
+            &mut self.phase,
+            ver,
+            desired,
+            std::time::Instant::now(),
+            |id| AudioRenderStream::open(Some(id)).map_err(|e| e.to_string()),
+            |s| {
+                let fmt = s.format();
+                (fmt.sample_rate, fmt.channels)
+            },
+        );
     }
 }
 
@@ -760,10 +811,14 @@ where
                 None
             }
         };
+        let failed_id = stream.is_none().then(|| id.clone());
+        let failed_attempts = u32::from(stream.is_none());
         Some(Box::new(WasapiSinkAdapter {
             stream,
             active_id: id,
             active_name: name,
+            failed_id,
+            failed_attempts,
             target: Arc::clone(&dsp_controls.target_output),
             target_version: Arc::clone(&dsp_controls.output_version),
             seen_version: dsp_controls.output_version.load(Ordering::Acquire),
@@ -772,8 +827,22 @@ where
             last_retry: std::time::Instant::now(),
         }))
     } else {
-        bridge_log("[bridge] init render: NO physical playback endpoint found!");
-        None
+        // Always attach a live adapter even when zero eligible playback endpoints exist at
+        // cold boot; otherwise audio is permanently black-holed when a headset connects later.
+        bridge_log("[bridge] init render: NO physical playback endpoint found — awaiting hot-plug");
+        Some(Box::new(WasapiSinkAdapter {
+            stream: None,
+            active_id: String::new(),
+            active_name: String::new(),
+            failed_id: None,
+            failed_attempts: 0,
+            target: Arc::clone(&dsp_controls.target_output),
+            target_version: Arc::clone(&dsp_controls.output_version),
+            seen_version: 0,
+            resample_buf: Vec::with_capacity(2048),
+            phase: 0.0,
+            last_retry: std::time::Instant::now(),
+        }))
     };
 
     let source: Option<Box<dyn PcmSource>> = if let Some((id, name)) = picked_mic {
@@ -809,8 +878,21 @@ where
             last_retry: std::time::Instant::now(),
         }))
     } else {
-        bridge_log("[bridge] init capture: NO physical microphone endpoint found!");
-        None
+        // Always attach a live adapter so a microphone plugged in after cold boot recovers.
+        bridge_log(
+            "[bridge] init capture: NO physical microphone endpoint found — awaiting hot-plug",
+        );
+        Some(Box::new(WasapiSourceAdapter {
+            stream: None,
+            active_id: String::new(),
+            active_name: String::new(),
+            failed_id: None,
+            failed_attempts: 0,
+            target: Arc::clone(&dsp_controls.target_mic),
+            target_version: Arc::clone(&dsp_controls.mic_target_version),
+            seen_version: 0,
+            last_retry: std::time::Instant::now(),
+        }))
     };
 
     // Per-channel playback DSP processors (48 kHz stereo): EQ + Spatial + Boost + Smart Volume.
@@ -1272,6 +1354,146 @@ mod tests {
             },
         );
         assert!(!opened);
+        assert_eq!(failed_id, None);
+        assert_eq!(failed_attempts, 0);
+        assert_eq!(seen_version, 2);
+    }
+
+    #[test]
+    fn cold_boot_empty_render_recovers_when_preferred_headset_appears() {
+        let t0 = std::time::Instant::now();
+        let mut stream: Option<&'static str> = None;
+        let mut active_id = String::new();
+        let mut active_name = String::new();
+        let mut failed_id = None;
+        let mut failed_attempts = 0u32;
+        let mut seen_version = 0u64;
+        let mut last_retry = t0;
+        let mut phase = 0.75f64;
+
+        // Cold boot with zero eligible endpoints: stays idle with no error.
+        let logged = reconcile_render_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            &mut phase,
+            0,
+            None,
+            t0,
+            |_| Err("should not open".to_owned()),
+            |_| (48_000, 2),
+        );
+        assert!(!logged);
+        assert_eq!(stream, None);
+        assert_eq!(failed_attempts, 0);
+
+        // Preferred headset powers on later: hot-plug bumps target_version and opens immediately.
+        reconcile_render_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            &mut phase,
+            1,
+            Some(("id-headset".to_owned(), "Headphones (Nothing)".to_owned())),
+            t0 + std::time::Duration::from_millis(20),
+            |id| {
+                assert_eq!(id, "id-headset");
+                Ok("stream-headset")
+            },
+            |_| (48_000, 2),
+        );
+        assert_eq!(stream, Some("stream-headset"));
+        assert_eq!(active_id, "id-headset");
+        assert_eq!(active_name, "Headphones (Nothing)");
+        assert_eq!(failed_id, None);
+        assert_eq!(failed_attempts, 0);
+        assert_eq!(seen_version, 1);
+        assert!((phase - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn cold_boot_render_failure_backs_off_and_recovers_on_retry_or_fallback() {
+        let t0 = std::time::Instant::now();
+        let mut stream: Option<&'static str> = None;
+        let mut active_id = String::new();
+        let mut active_name = String::new();
+        let mut failed_id = None;
+        let mut failed_attempts = 0u32;
+        let mut seen_version = 0u64;
+        let mut last_retry = t0;
+        let mut phase = 0.0f64;
+
+        // First open fails (e.g. 0x88890004 during cold boot): logs once and arms 500ms backoff.
+        let logged = reconcile_render_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            &mut phase,
+            1,
+            Some(("id-headset".to_owned(), "Headphones".to_owned())),
+            t0,
+            |_| Err("0x88890004".to_owned()),
+            |_| (48_000, 2),
+        );
+        assert!(logged);
+        assert_eq!(failed_id.as_deref(), Some("id-headset"));
+        assert_eq!(failed_attempts, 1);
+
+        // Inside 500ms backoff window: does not retry or spam WASAPI.
+        let mut retried = false;
+        reconcile_render_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            &mut phase,
+            1,
+            Some(("id-headset".to_owned(), "Headphones".to_owned())),
+            t0 + std::time::Duration::from_millis(200),
+            |_| {
+                retried = true;
+                Ok("stream-headset")
+            },
+            |_| (48_000, 2),
+        );
+        assert!(!retried);
+
+        // Switching to a fallback device bypasses the previous device's backoff immediately.
+        reconcile_render_switch(
+            &mut stream,
+            &mut active_id,
+            &mut active_name,
+            &mut failed_id,
+            &mut failed_attempts,
+            &mut seen_version,
+            &mut last_retry,
+            &mut phase,
+            2,
+            Some(("id-fallback".to_owned(), "Speakers".to_owned())),
+            t0 + std::time::Duration::from_millis(250),
+            |id| {
+                assert_eq!(id, "id-fallback");
+                Ok("stream-fallback")
+            },
+            |_| (48_000, 2),
+        );
+        assert_eq!(stream, Some("stream-fallback"));
+        assert_eq!(active_id, "id-fallback");
         assert_eq!(failed_id, None);
         assert_eq!(failed_attempts, 0);
         assert_eq!(seen_version, 2);
