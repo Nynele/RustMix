@@ -151,6 +151,7 @@ struct WasapiSinkAdapter {
     active_name: String,
     failed_id: Option<String>,
     failed_attempts: u32,
+    failed_output_id: Arc<Mutex<Option<String>>>,
     target: Arc<Mutex<Option<(String, String)>>>,
     target_version: Arc<AtomicU64>,
     seen_version: u64,
@@ -243,6 +244,7 @@ impl WasapiSinkAdapter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let prev_failed = self.failed_id.clone();
         reconcile_render_switch(
             &mut self.stream,
             &mut self.active_id,
@@ -261,6 +263,12 @@ impl WasapiSinkAdapter {
                 (fmt.sample_rate, fmt.channels)
             },
         );
+        if self.failed_id != prev_failed {
+            *self
+                .failed_output_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = self.failed_id.clone();
+        }
     }
 }
 
@@ -503,6 +511,7 @@ pub struct DspHookControls {
     pub mic_playback_queue: Arc<Mutex<VecDeque<f32>>>,
     test_tone: Arc<Mutex<Option<ActiveTestTone>>>,
     pub target_output: Arc<Mutex<Option<(String, String)>>>,
+    pub failed_output_id: Arc<Mutex<Option<String>>>,
     pub target_mic: Arc<Mutex<Option<(String, String)>>>,
     eq_version: Arc<AtomicU64>,
     fx_version: Arc<AtomicU64>,
@@ -534,6 +543,7 @@ impl Default for DspHookControls {
             mic_playback_queue: Arc::new(Mutex::new(VecDeque::with_capacity(48_000))),
             test_tone: Arc::new(Mutex::new(None)),
             target_output: Arc::new(Mutex::new(None)),
+            failed_output_id: Arc::new(Mutex::new(None)),
             target_mic: Arc::new(Mutex::new(None)),
             eq_version: Arc::new(AtomicU64::new(0)),
             fx_version: Arc::new(AtomicU64::new(0)),
@@ -813,12 +823,19 @@ where
         };
         let failed_id = stream.is_none().then(|| id.clone());
         let failed_attempts = u32::from(stream.is_none());
+        if failed_id.is_some() {
+            *dsp_controls
+                .failed_output_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = failed_id.clone();
+        }
         Some(Box::new(WasapiSinkAdapter {
             stream,
             active_id: id,
             active_name: name,
             failed_id,
             failed_attempts,
+            failed_output_id: Arc::clone(&dsp_controls.failed_output_id),
             target: Arc::clone(&dsp_controls.target_output),
             target_version: Arc::clone(&dsp_controls.output_version),
             seen_version: dsp_controls.output_version.load(Ordering::Acquire),
@@ -836,6 +853,7 @@ where
             active_name: String::new(),
             failed_id: None,
             failed_attempts: 0,
+            failed_output_id: Arc::clone(&dsp_controls.failed_output_id),
             target: Arc::clone(&dsp_controls.target_output),
             target_version: Arc::clone(&dsp_controls.output_version),
             seen_version: 0,
