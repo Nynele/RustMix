@@ -1497,11 +1497,42 @@ impl RustMixWinUi {
 
         // Single physical output bridge follows Master priority; align all playback channels
         // to that effective device so Mixer labels, Settings, and bridge always agree.
+        // If the bridge reported a failed open (e.g. 0x88890004 AUDCLNT_E_DEVICE_INVALIDATED)
+        // for an endpoint that Windows still enumerates, quarantine it until it disappears
+        // and fall back immediately to the next eligible device in priority order.
+        let quarantined_pb_id = self.dsp.as_ref().and_then(|dsp| {
+            let mut failed = dsp
+                .failed_output_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(fid) = failed.clone() {
+                if self.devices.iter().any(|d| d.id == fid) {
+                    return Some(fid);
+                }
+                // Endpoint disappeared from enumeration: clear quarantine so returning
+                // headphones are retried immediately on re-arrival.
+                *failed = None;
+            }
+            None
+        });
+        let eligible_pb_names: Vec<String> = if let Some(ref fid) = quarantined_pb_id {
+            self.devices
+                .iter()
+                .filter(|d| d.id != *fid)
+                .map(|d| d.name.clone())
+                .collect()
+        } else {
+            live_pb_names.clone()
+        };
         let effective_pb_pos = self
             .config
             .device_manager
-            .resolve_best_device(ChannelId::Master, &live_pb_names)
-            .and_then(|best| self.devices.iter().position(|d| d.name == best));
+            .resolve_best_device(ChannelId::Master, &eligible_pb_names)
+            .and_then(|best| {
+                self.devices.iter().position(|d| {
+                    d.name == best && quarantined_pb_id.as_deref() != Some(d.id.as_str())
+                })
+            });
         if let Some(pos) = effective_pb_pos {
             let dev = self.devices[pos].clone();
             for ch in [
@@ -15609,6 +15640,137 @@ mod tests {
                 .map(|(id, _)| id.as_str()),
             Some("out-b")
         );
+    }
+
+    #[test]
+    fn cold_boot_missing_preferred_fallback_and_restart_recovery() {
+        let headset = AudioDevice {
+            id: "out-headset".to_owned(),
+            name: "Headphones (Nothing Headphone (a))".to_owned(),
+            is_default: false,
+        };
+        let speakers = AudioDevice {
+            id: "out-speakers".to_owned(),
+            name: "Speakers (Realtek)".to_owned(),
+            is_default: true,
+        };
+
+        let mut dm = device_manager::DeviceManagerState {
+            auto_switch_fallback: true,
+            ..Default::default()
+        };
+        dm.channel_priority.insert(
+            ChannelId::Master,
+            vec![headset.name.clone(), speakers.name.clone()],
+        );
+
+        // 1. Cold boot with preferred headset absent -> immediate fallback to Speakers.
+        let mut selected = HashMap::new();
+        selected.insert(ChannelId::Master, headset.id.clone());
+        let mut selected_idx = HashMap::new();
+        let dsp = DspHookControls::default();
+        assert!(dsp.target_output.lock().unwrap().is_none());
+
+        sync_channel_group_and_bridge(
+            std::slice::from_ref(&speakers),
+            &[ChannelId::Master],
+            &selected,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&0));
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-speakers")
+        );
+
+        // 2. Preferred headset powers on later -> automatically rebinds bridge to headset.
+        sync_channel_group_and_bridge(
+            &[speakers.clone(), headset.clone()],
+            &[ChannelId::Master],
+            &selected,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&1));
+        assert_eq!(
+            dsp.target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-headset")
+        );
+
+        // 3. Restart after broken empty cold boot (target_output = None, stale saved id)
+        //    -> recovers immediately when any eligible device is present.
+        let dsp_restart = DspHookControls::default();
+        selected.insert(ChannelId::Master, "out-stale-deleted".to_owned());
+        selected_idx.clear();
+        sync_channel_group_and_bridge(
+            &[speakers],
+            &[ChannelId::Master],
+            &selected,
+            &mut selected_idx,
+            false,
+            &dm,
+            Some(&dsp_restart),
+        );
+        assert_eq!(selected_idx.get(&ChannelId::Master), Some(&0));
+        assert_eq!(
+            dsp_restart
+                .target_output
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("out-speakers")
+        );
+    }
+
+    #[test]
+    fn quarantined_failed_output_falls_back_even_when_still_enumerated() {
+        let headset = AudioDevice {
+            id: "out-headset".to_owned(),
+            name: "Headphones (Nothing Headphone (a))".to_owned(),
+            is_default: false,
+        };
+        let speakers = AudioDevice {
+            id: "out-speakers".to_owned(),
+            name: "Headphones (Krom Kapsule Microphone)".to_owned(),
+            is_default: true,
+        };
+        let dm = device_manager::DeviceManagerState {
+            auto_switch_fallback: true,
+            channel_priority: HashMap::from([(
+                ChannelId::Master,
+                vec![headset.name.clone(), speakers.name.clone()],
+            )]),
+            ..Default::default()
+        };
+        let devs = [headset.clone(), speakers.clone()];
+        let failed_id = Some(headset.id.as_str());
+        let eligible_names: Vec<String> = devs
+            .iter()
+            .filter(|d| failed_id != Some(d.id.as_str()))
+            .map(|d| d.name.clone())
+            .collect();
+        let picked = dm
+            .resolve_best_device(ChannelId::Master, &eligible_names)
+            .and_then(|best| {
+                devs.iter()
+                    .position(|d| d.name == best && failed_id != Some(d.id.as_str()))
+            });
+        assert_eq!(picked, Some(1));
+        assert_eq!(devs[1].name, speakers.name);
     }
 
     #[test]
