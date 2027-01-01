@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="m3-bg" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFA666"/>
+      <stop offset="55%" stop-color="#FF832B"/>
+      <stop offset="100%" stop-color="#E86200"/>
+    </linearGradient>
+    <linearGradient id="m3-sheen" x1="120" y1="40" x2="360" y2="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE3CF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFE3CF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <!-- Material 3 Expressive soft squircle container -->
+  <rect x="24" y="24" width="464" height="464" rx="156" fill="url(#m3-bg)"/>
+  <!-- Left M3 Expressive fader channel -->
+  <rect x="142" y="132" width="44" height="248" rx="22" fill="#3B1800" fill-opacity="0.24"/>
+  <rect x="142" y="246" width="44" height="134" rx="22" fill="#3B1800"/>
+  <rect x="122" y="208" width="84" height="24" rx="12" fill="#3B1800"/>
+  <!-- Center M3 Expressive fader channel (tall hero bar) -->
+  <rect x="234" y="106" width="44" height="300" rx="22" fill="#3B1800" fill-opacity="0.24"/>
+  <rect x="234" y="182" width="44" height="224" rx="22" fill="#3B1800"/>
+  <rect x="214" y="144" width="84" height="24" rx="12" fill="#3B1800"/>
+  <!-- Right M3 Expressive fader channel -->
+  <rect x="326" y="132" width="44" height="248" rx="22" fill="#3B1800" fill-opacity="0.24"/>
+  <rect x="326" y="284" width="44" height="96" rx="22" fill="#3B1800"/>
+  <rect x="306" y="246" width="84" height="24" rx="12" fill="#3B1800"/>
+</svg>

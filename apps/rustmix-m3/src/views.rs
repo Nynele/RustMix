@@ -17,9 +17,9 @@ use rustmix_dsp::MicPreset;
 
 use super::mic_reactor::MicReactorSnapshot;
 use super::{
-    APP_CHANNELS, EqCurveProgram, Message, NavGlyph, NavIconProgram, RustMixM3, SettingsCategory,
-    UpdateChannel, channel_glyph, channel_label, compact_device_name, filter_short_label, ic,
-    theme,
+    APP_CHANNELS, BrandMarkProgram, EqCurveProgram, Message, NavGlyph, NavIconProgram, RustMixM3,
+    SettingsCategory, UpdateChannel, channel_glyph, channel_label, compact_device_name,
+    filter_short_label, ic, theme,
 };
 
 const FILTER_KINDS: [(FilterKind, &str); 5] = [
@@ -1379,10 +1379,20 @@ impl RustMixM3 {
             SettingsCategory::About => {
                 let card = container(
                     column![
-                        text("RustMix").size(22).color(text_primary),
-                        text(format!("Version v{}", env!("CARGO_PKG_VERSION")))
-                            .size(13)
-                            .color(accent),
+                        row![
+                            Canvas::new(BrandMarkProgram { accent })
+                                .width(64)
+                                .height(64),
+                            column![
+                                text("RustMix").size(24).color(text_primary),
+                                text(format!("Version v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(13)
+                                    .color(accent),
+                            ]
+                            .spacing(4),
+                        ]
+                        .spacing(16)
+                        .align_y(Vertical::Center),
                         text("Pure Rust desktop audio mixer built on Iced with Google Material 3 Expressive design tokens.")
                             .size(13)
                             .color(text_muted),

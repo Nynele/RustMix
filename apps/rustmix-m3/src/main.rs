@@ -1198,14 +1198,9 @@ impl RustMixM3 {
             };
 
         let brand = row![
-            container(Space::with_width(0).height(0))
-                .width(12)
-                .height(12)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(accent)),
-                    border: iced::border::rounded(6.0),
-                    ..Default::default()
-                }),
+            Canvas::new(BrandMarkProgram { accent })
+                .width(34)
+                .height(34),
             text("RustMix").size(22).color(text_primary),
         ]
         .spacing(12)
@@ -2094,6 +2089,140 @@ impl canvas::Program<Message> for EqCurveProgram<'_> {
     }
 }
 
+struct BrandMarkProgram {
+    accent: Color,
+}
+
+impl canvas::Program<Message> for BrandMarkProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let s = bounds.width.min(bounds.height).max(1.0);
+        let u = s / 512.0;
+
+        // Soft Material 3 Expressive squircle badge
+        let bg = Path::rounded_rectangle(Point::new(0.0, 0.0), Size::new(s, s), (s * 0.34).into());
+        frame.fill(&bg, self.accent);
+
+        let ink = Color::from_rgb8(0x3B, 0x18, 0x00);
+        let ink_soft = Color::from_rgba8(0x3B, 0x18, 0x00, 0.24);
+
+        // Three symmetrical M3 Expressive split-track faders with capsule handles
+        let channels: [(f32, f32, f32, f32); 3] = [
+            // (x, track_top, track_h, handle_y)
+            (142.0, 128.0, 256.0, 224.0),
+            (234.0, 102.0, 308.0, 160.0),
+            (326.0, 128.0, 256.0, 266.0),
+        ];
+        for (x, top, track_h, hy) in channels {
+            let tw = 44.0 * u;
+            let track = Path::rounded_rectangle(
+                Point::new(x * u, top * u),
+                Size::new(tw, track_h * u),
+                (tw * 0.5).into(),
+            );
+            frame.fill(&track, ink_soft);
+
+            let active_top = hy + 34.0;
+            let active_h = (top + track_h - active_top).max(16.0);
+            let active = Path::rounded_rectangle(
+                Point::new(x * u, active_top * u),
+                Size::new(tw, active_h * u),
+                (tw * 0.5).into(),
+            );
+            frame.fill(&active, ink);
+
+            let hw = 84.0 * u;
+            let hh = 26.0 * u;
+            let cx = (x + 22.0) * u;
+            let handle = Path::rounded_rectangle(
+                Point::new(cx - hw * 0.5, hy * u),
+                Size::new(hw, hh),
+                (hh * 0.5).into(),
+            );
+            frame.fill(&handle, ink);
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Generate a crisp 64x64 RGBA window/taskbar icon matching `BrandMarkProgram`.
+#[allow(clippy::many_single_char_names)]
+fn build_m3_window_icon() -> Option<iced::window::Icon> {
+    const N: usize = 64;
+    let mut rgba = vec![0u8; N * N * 4];
+    let n = N as f32;
+
+    let in_round_rect = |px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32| -> bool {
+        let cx = (px - (x + w * 0.5)).abs() - (w * 0.5 - r);
+        let cy = (py - (y + h * 0.5)).abs() - (h * 0.5 - r);
+        let dx = cx.max(0.0);
+        let dy = cy.max(0.0);
+        dx.hypot(dy) <= r
+    };
+
+    let channels: [(f32, f32, f32, f32); 3] = [
+        (17.5, 16.0, 32.0, 28.0),
+        (29.0, 12.8, 38.4, 20.0),
+        (40.5, 16.0, 32.0, 33.2),
+    ];
+
+    for py in 0..N {
+        for px in 0..N {
+            let x = px as f32 + 0.5;
+            let y = py as f32 + 0.5;
+            if !in_round_rect(x, y, 2.0, 2.0, n - 4.0, n - 4.0, 20.5) {
+                continue;
+            }
+            let t = ((x + y) / (2.0 * n)).clamp(0.0, 1.0);
+            let mut r = lerp(255.0, 232.0, t);
+            let mut g = lerp(164.0, 102.0, t);
+            let mut b = lerp(102.0, 8.0, t);
+
+            let mut on_ink = false;
+            let mut on_soft = false;
+            for (cx, top, th, hy) in channels {
+                if in_round_rect(x, y, cx, top, 5.5, th, 2.75) {
+                    on_soft = true;
+                }
+                let active_top = hy + 4.3;
+                let active_h = (top + th - active_top).max(2.0);
+                if in_round_rect(x, y, cx, active_top, 5.5, active_h, 2.75)
+                    || in_round_rect(x, y, cx - 2.5, hy, 10.5, 3.2, 1.6)
+                {
+                    on_ink = true;
+                }
+            }
+            if on_ink {
+                r = 59.0;
+                g = 24.0;
+                b = 0.0;
+            } else if on_soft {
+                r = lerp(r, 59.0, 0.24);
+                g = lerp(g, 24.0, 0.24);
+                b = lerp(b, 0.0, 0.24);
+            }
+
+            let idx = (py * N + px) * 4;
+            rgba[idx] = r as u8;
+            rgba[idx + 1] = g as u8;
+            rgba[idx + 2] = b as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+
+    iced::window::icon::from_rgba(rgba, N as u32, N as u32).ok()
+}
+
 fn main() -> iced::Result {
     iced::application(
         "RustMix — Material 3 Expressive",
@@ -2105,6 +2234,7 @@ fn main() -> iced::Result {
     .window_size(Size::new(1440.0, 800.0))
     .window(iced::window::Settings {
         min_size: Some(Size::new(1080.0, 640.0)),
+        icon: build_m3_window_icon(),
         ..Default::default()
     })
     .run()
