@@ -249,7 +249,7 @@ mod streams;
 #[allow(unsafe_code, clippy::ref_as_ptr, clippy::inline_always)]
 mod wasapi;
 #[cfg(windows)]
-pub use policy_config::set_app_render_endpoint;
+pub use policy_config::{set_app_render_endpoint, set_default_endpoint_all_roles};
 #[cfg(windows)]
 pub use streams::{AudioCaptureStream, AudioRenderStream};
 #[cfg(windows)]

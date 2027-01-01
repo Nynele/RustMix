@@ -1330,6 +1330,10 @@ impl RustMixM3 {
                 return iced::window::get_latest().and_then(iced::window::toggle_maximize);
             }
             Message::CloseWindow => {
+                // Gracefully detach virtual USB/IP ports before exit so usbaudio.sys never wedges.
+                if let Some(mut host) = self.virtual_host.take() {
+                    host.shutdown();
+                }
                 return iced::window::get_latest().and_then(iced::window::close);
             }
             Message::SelectEqNode(id, idx) => {
@@ -1632,19 +1636,68 @@ impl RustMixM3 {
             }
             Message::SetRustMixDefaults => {
                 let lang = self.config.language;
+                if let Some(a) = &self.audio {
+                    if let Ok(d) = a.list_devices() {
+                        self.devices = d;
+                    }
+                    if let Ok(c) = a.list_capture_devices() {
+                        self.capture_devices = c;
+                    }
+                }
                 let (game_id, mic_id) =
                     system::find_rustmix_default_targets(&self.devices, &self.capture_devices);
+                let game_id = game_id.map(str::to_string);
+                let mic_id = mic_id.map(str::to_string);
                 if game_id.is_some() || mic_id.is_some() {
-                    let msg = lang.tr(
-                        "RustMix virtual endpoints detected. Open Windows Sound settings to confirm default roles if needed.",
-                        "Endpoints virtuales de RustMix detectados. Confirma los roles predeterminados en Sonido de Windows si hace falta.",
-                    );
-                    self.defaults_status = Some(msg.to_string());
-                    self.toast = Some((msg.to_string(), Instant::now() + Duration::from_secs(5)));
+                    let mut ok_count = 0usize;
+                    let mut last_err: Option<String> = None;
+                    if let Some(id) = game_id.as_deref() {
+                        match rustmix_audio::set_default_endpoint_all_roles(id) {
+                            Ok(()) => ok_count += 1,
+                            Err(e) => last_err = Some(e.to_string()),
+                        }
+                    }
+                    if let Some(id) = mic_id.as_deref() {
+                        match rustmix_audio::set_default_endpoint_all_roles(id) {
+                            Ok(()) => ok_count += 1,
+                            Err(e) => last_err = Some(e.to_string()),
+                        }
+                    }
+                    if let Some(a) = &self.audio {
+                        if let Ok(d) = a.list_devices() {
+                            self.devices = d;
+                        }
+                        if let Ok(c) = a.list_capture_devices() {
+                            self.capture_devices = c;
+                        }
+                    }
+                    let msg = if ok_count > 0 && last_err.is_none() {
+                        lang.tr(
+                            "RustMix virtual devices set as Windows defaults (all roles).",
+                            "Dispositivos virtuales de RustMix fijados como predeterminados (todos los roles).",
+                        )
+                        .to_string()
+                    } else if let Some(err) = last_err {
+                        format!(
+                            "{}: {err}",
+                            lang.tr(
+                                "Could not set all default roles",
+                                "No se pudieron fijar todos los roles predeterminados"
+                            )
+                        )
+                    } else {
+                        lang.tr(
+                            "Could not set Windows default devices.",
+                            "No se pudieron fijar los dispositivos predeterminados de Windows.",
+                        )
+                        .to_string()
+                    };
+                    self.defaults_status = Some(msg.clone());
+                    self.toast = Some((msg, Instant::now() + Duration::from_secs(5)));
                 } else {
                     let msg = lang.tr(
-                        "No RustMix virtual driver endpoints found yet (Phase 2 virtual bridge).",
-                        "Aún no se detectan endpoints virtuales de RustMix (puente virtual Fase 2).",
+                        "RustMix virtual endpoints are still attaching — click Refresh in a moment.",
+                        "Los endpoints virtuales de RustMix aún se están acoplando — pulsa Actualizar en un momento.",
                     );
                     self.defaults_status = Some(msg.to_string());
                     self.toast = Some((msg.to_string(), Instant::now() + Duration::from_secs(5)));
