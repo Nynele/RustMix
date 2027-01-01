@@ -31,6 +31,55 @@ const FILTER_KINDS: [(FilterKind, &str); 5] = [
     (FilterKind::LowPass, "Low Pass"),
 ];
 
+/// Material 3 Expressive horizontal slider style with crisp thick active/inactive
+/// track lines and authentic disabled visuals when gated off.
+fn m3_slider_style(
+    accent: Color,
+    track_bg: Color,
+    text_muted: Color,
+    enabled: bool,
+) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+    move |_, status| {
+        let active = if enabled {
+            accent
+        } else {
+            Color {
+                a: 0.30,
+                ..text_muted
+            }
+        };
+        let inactive = if enabled {
+            track_bg
+        } else {
+            Color {
+                a: 0.14,
+                ..text_muted
+            }
+        };
+        let handle_w = if enabled && matches!(status, slider::Status::Dragged) {
+            8.0
+        } else {
+            6.0
+        };
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (Background::Color(active), Background::Color(inactive)),
+                width: 8.0,
+                border: iced::border::rounded(999.0),
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Rectangle {
+                    width: handle_w as u16,
+                    border_radius: 999.0.into(),
+                },
+                background: Background::Color(active),
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            },
+        }
+    }
+}
+
 /// Live expressive M3 rounded-bar waveform reactor driven by real `MicDspChain` samples.
 struct MicReactorProgram {
     snapshot: MicReactorSnapshot,
@@ -149,53 +198,81 @@ impl RustMixM3 {
         .width(Length::Fill)
         .height(230);
 
+        let eq_on = eq.enabled;
         let mut pills = Row::new().spacing(8);
         for (i, node) in eq.nodes.iter().enumerate() {
             let is_sel = i == sel_idx;
             let lbl = format!("{} · {}", i + 1, filter_short_label(node.kind));
-            let fg = if is_sel {
+            let fg = if !eq_on {
+                Color {
+                    a: 0.36,
+                    ..text_muted
+                }
+            } else if is_sel {
                 on_sec_container
             } else if node.enabled {
                 text_primary
             } else {
                 text_muted
             };
-            pills = pills.push(
-                button(
-                    text(lbl)
-                        .size(12)
-                        .align_x(Horizontal::Center)
-                        .width(Length::Fill)
-                        .color(fg),
-                )
-                .width(Length::FillPortion(1))
-                .padding(Padding::from([9, 6]))
-                .style(move |_, status| button::Style {
-                    background: Some(Background::Color(if is_sel {
-                        sec_container
-                    } else if matches!(status, button::Status::Hovered) {
-                        high_bg
-                    } else {
-                        pill_bg
-                    })),
-                    border: iced::border::rounded(if is_sel { 14.0 } else { 999.0 }),
-                    ..Default::default()
-                })
-                .on_press(Message::SelectEqNode(id, i)),
-            );
+            let btn = button(
+                text(lbl)
+                    .size(12)
+                    .align_x(Horizontal::Center)
+                    .width(Length::Fill)
+                    .color(fg),
+            )
+            .width(Length::FillPortion(1))
+            .padding(Padding::from([9, 6]))
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(if !eq_on {
+                    Color {
+                        a: if is_sel { 0.22 } else { 0.12 },
+                        ..text_muted
+                    }
+                } else if is_sel {
+                    sec_container
+                } else if matches!(status, button::Status::Hovered) {
+                    high_bg
+                } else {
+                    pill_bg
+                })),
+                border: iced::border::rounded(if is_sel { 14.0 } else { 999.0 }),
+                ..Default::default()
+            });
+            pills = pills.push(if eq_on {
+                btn.on_press(Message::SelectEqNode(id, i))
+            } else {
+                btn
+            });
         }
 
-        // Clean default inspector: Frequency + Gain only.
+        // Clean default inspector: Frequency + Gain only (disabled & dimmed when EQ is Off).
+        let eq_label_color = if eq_on {
+            text_muted
+        } else {
+            Color {
+                a: 0.38,
+                ..text_muted
+            }
+        };
         let basic_sliders = row![
             column![
                 text(format!("Frequency · {:.0} Hz", sel_node.freq_hz))
                     .size(12.5)
-                    .color(text_muted),
+                    .color(eq_label_color),
                 slider(
                     20.0_f64.ln()..=20_000.0_f64.ln(),
                     sel_node.freq_hz.ln(),
-                    move |v| Message::SetEqNodeFreq(id, sel_idx, v.exp()),
+                    move |v| {
+                        if eq_on {
+                            Message::SetEqNodeFreq(id, sel_idx, v.exp())
+                        } else {
+                            Message::Noop
+                        }
+                    },
                 )
+                .style(m3_slider_style(accent, high_bg, text_muted, eq_on))
                 .step(0.01),
             ]
             .spacing(6)
@@ -203,10 +280,15 @@ impl RustMixM3 {
             column![
                 text(format!("Gain · {:+.1} dB", sel_node.gain_db))
                     .size(12.5)
-                    .color(text_muted),
+                    .color(eq_label_color),
                 slider(-12.0..=12.0, sel_node.gain_db, move |v| {
-                    Message::SetEqNodeGain(id, sel_idx, v)
+                    if eq_on {
+                        Message::SetEqNodeGain(id, sel_idx, v)
+                    } else {
+                        Message::Noop
+                    }
                 })
+                .style(m3_slider_style(accent, high_bg, text_muted, eq_on))
                 .step(0.5),
             ]
             .spacing(6)
@@ -282,10 +364,15 @@ impl RustMixM3 {
                     column![
                         text(format!("Q · {:.2}", sel_node.q))
                             .size(12)
-                            .color(text_muted),
+                            .color(eq_label_color),
                         slider(0.1_f64.ln()..=18.0_f64.ln(), sel_node.q.ln(), move |v| {
-                            Message::SetEqNodeQ(id, sel_idx, v.exp())
+                            if eq_on {
+                                Message::SetEqNodeQ(id, sel_idx, v.exp())
+                            } else {
+                                Message::Noop
+                            }
                         })
+                        .style(m3_slider_style(accent, high_bg, text_muted, eq_on))
                         .step(0.02),
                     ]
                     .spacing(6)
@@ -293,10 +380,15 @@ impl RustMixM3 {
                     column![
                         text(format!("Preamp · {:+.1} dB", eq.preamp_db))
                             .size(12)
-                            .color(text_muted),
+                            .color(eq_label_color),
                         slider(-12.0..=12.0, eq.preamp_db, move |v| {
-                            Message::SetEqPreamp(id, v)
+                            if eq_on {
+                                Message::SetEqPreamp(id, v)
+                            } else {
+                                Message::Noop
+                            }
                         })
+                        .style(m3_slider_style(accent, high_bg, text_muted, eq_on))
                         .step(0.5),
                     ]
                     .spacing(6)
@@ -378,24 +470,35 @@ impl RustMixM3 {
 
         let mode_btn = |label: &'static str, mode: SpatialMode| -> Element<'_, Message> {
             let active = sp.mode == mode;
-            let fg = if active {
+            let spatial_on = sp.enabled;
+            let fg = if !spatial_on {
+                Color {
+                    a: 0.38,
+                    ..text_muted
+                }
+            } else if active {
                 on_sec_container
             } else {
                 text_primary
             };
-            button(text(label).size(12.5).color(fg))
+            let btn = button(text(label).size(12.5).color(fg))
                 .padding(Padding::from([8, 16]))
                 .style(move |_, _| button::Style {
-                    background: Some(Background::Color(if active {
+                    background: Some(Background::Color(if !spatial_on {
+                        Color::from_rgba8(255, 255, 255, if active { 0.08 } else { 0.04 })
+                    } else if active {
                         sec_container
                     } else {
                         pill_bg
                     })),
                     border: iced::border::rounded(if active { 14.0 } else { 999.0 }),
                     ..Default::default()
-                })
-                .on_press(Message::SetSpatialMode(id, mode))
-                .into()
+                });
+            if spatial_on {
+                btn.on_press(Message::SetSpatialMode(id, mode)).into()
+            } else {
+                btn.into()
+            }
         };
 
         let fx_more_btn = button(
@@ -423,15 +526,48 @@ impl RustMixM3 {
         })
         .on_press(Message::ToggleFxAdvanced);
 
+        let spatial_on = sp.enabled;
+        let boost_on = vb.enabled;
+        let smart_on = sv.enabled;
+        let sp_lbl_col = if spatial_on {
+            text_muted
+        } else {
+            Color {
+                a: 0.38,
+                ..text_muted
+            }
+        };
+        let vb_lbl_col = if boost_on {
+            text_muted
+        } else {
+            Color {
+                a: 0.38,
+                ..text_muted
+            }
+        };
+        let smart_lbl_col = if smart_on {
+            text_muted
+        } else {
+            Color {
+                a: 0.38,
+                ..text_muted
+            }
+        };
+
         let advanced_fx_block: Element<'_, Message> = if self.show_fx_advanced {
             column![
                 column![
                     text(format!("Distance · {:.0}%", sp.distance * 100.0))
                         .size(12.5)
-                        .color(text_muted),
+                        .color(sp_lbl_col),
                     slider(0.0..=1.0, sp.distance, move |v| {
-                        Message::SetSpatialDistance(id, v)
+                        if spatial_on {
+                            Message::SetSpatialDistance(id, v)
+                        } else {
+                            Message::Noop
+                        }
                     })
+                    .style(m3_slider_style(accent, high_bg, text_muted, spatial_on))
                     .step(0.02),
                 ]
                 .spacing(6),
@@ -447,10 +583,15 @@ impl RustMixM3 {
                         .align_y(Vertical::Center),
                         text(format!("+{:.1} dB", vb.gain_db))
                             .size(12)
-                            .color(text_muted),
+                            .color(vb_lbl_col),
                         slider(0.0..=12.0, vb.gain_db, move |v| {
-                            Message::SetVolumeBoostDb(id, v)
+                            if boost_on {
+                                Message::SetVolumeBoostDb(id, v)
+                            } else {
+                                Message::Noop
+                            }
                         })
+                        .style(m3_slider_style(accent, high_bg, text_muted, boost_on))
                         .step(0.5),
                     ]
                     .spacing(6)
@@ -470,14 +611,24 @@ impl RustMixM3 {
                             sv.normalize_db
                         ))
                         .size(12)
-                        .color(text_muted),
+                        .color(smart_lbl_col),
                         slider(0.0..=1.0, sv.amount, move |v| {
-                            Message::SetSmartVolumeAmount(id, v)
+                            if smart_on {
+                                Message::SetSmartVolumeAmount(id, v)
+                            } else {
+                                Message::Noop
+                            }
                         })
+                        .style(m3_slider_style(accent, high_bg, text_muted, smart_on))
                         .step(0.05),
                         slider(-24.0..=0.0, sv.normalize_db, move |v| {
-                            Message::SetSmartVolumeTarget(id, v)
+                            if smart_on {
+                                Message::SetSmartVolumeTarget(id, v)
+                            } else {
+                                Message::Noop
+                            }
                         })
+                        .style(m3_slider_style(accent, high_bg, text_muted, smart_on))
                         .step(1.0),
                     ]
                     .spacing(6)
@@ -518,10 +669,15 @@ impl RustMixM3 {
                         sp.tuning * 100.0
                     ))
                     .size(12.5)
-                    .color(text_muted),
+                    .color(sp_lbl_col),
                     slider(-1.0..=1.0, sp.tuning, move |v| {
-                        Message::SetSpatialTuning(id, v)
+                        if spatial_on {
+                            Message::SetSpatialTuning(id, v)
+                        } else {
+                            Message::Noop
+                        }
                     })
+                    .style(m3_slider_style(accent, high_bg, text_muted, spatial_on))
                     .step(0.05),
                 ]
                 .spacing(6),
@@ -705,6 +861,17 @@ impl RustMixM3 {
         })
         .on_press(Message::ToggleMicAdvanced);
 
+        let nc_on = mic.noise_cancellation.enabled;
+        let bg_on = mic.background_reduction.enabled;
+        let imp_on = mic.impact_reduction.enabled;
+        let comp_on = mic.compressor.enabled;
+        let gate_on = mic.noise_gate.enabled;
+        let gate_manual = gate_on && !mic.noise_gate.auto_threshold;
+        let dim = Color {
+            a: 0.38,
+            ..text_muted
+        };
+
         let advanced_mic_block: Element<'_, Message> = if self.show_mic_advanced {
             column![
                 row![
@@ -714,12 +881,8 @@ impl RustMixM3 {
                                 .size(15)
                                 .color(text_primary),
                             Space::with_width(Length::Fill),
-                            toggler(mic.impact_reduction.enabled)
-                                .label(if mic.impact_reduction.enabled {
-                                    "On"
-                                } else {
-                                    "Off"
-                                })
+                            toggler(imp_on)
+                                .label(if imp_on { "On" } else { "Off" })
                                 .on_toggle(Message::ToggleMicImpactReduction),
                         ]
                         .align_y(Vertical::Center),
@@ -729,18 +892,24 @@ impl RustMixM3 {
                             mic.impact_reduction.sensitivity * 100.0
                         ))
                         .size(12)
-                        .color(text_muted),
-                        slider(
-                            0.0..=1.0,
-                            mic.impact_reduction.amount,
-                            Message::SetMicImpactReductionAmount,
-                        )
+                        .color(if imp_on { text_muted } else { dim }),
+                        slider(0.0..=1.0, mic.impact_reduction.amount, move |v| {
+                            if imp_on {
+                                Message::SetMicImpactReductionAmount(v)
+                            } else {
+                                Message::Noop
+                            }
+                        },)
+                        .style(m3_slider_style(accent, high_bg, text_muted, imp_on))
                         .step(0.02),
-                        slider(
-                            0.0..=1.0,
-                            mic.impact_reduction.sensitivity,
-                            Message::SetMicImpactSensitivity,
-                        )
+                        slider(0.0..=1.0, mic.impact_reduction.sensitivity, move |v| {
+                            if imp_on {
+                                Message::SetMicImpactSensitivity(v)
+                            } else {
+                                Message::Noop
+                            }
+                        },)
+                        .style(m3_slider_style(accent, high_bg, text_muted, imp_on))
                         .step(0.02),
                     ]
                     .spacing(6)
@@ -749,8 +918,8 @@ impl RustMixM3 {
                         row![
                             text("Voice Compressor").size(15).color(text_primary),
                             Space::with_width(Length::Fill),
-                            toggler(mic.compressor.enabled)
-                                .label(if mic.compressor.enabled { "On" } else { "Off" })
+                            toggler(comp_on)
+                                .label(if comp_on { "On" } else { "Off" })
                                 .on_toggle(Message::ToggleMicCompressor),
                         ]
                         .align_y(Vertical::Center),
@@ -761,20 +930,33 @@ impl RustMixM3 {
                             mic.compressor.makeup_gain_db
                         ))
                         .size(12)
-                        .color(text_muted),
-                        slider(
-                            -60.0..=0.0,
-                            mic.compressor.threshold_db,
-                            Message::SetMicCompThreshold,
-                        )
+                        .color(if comp_on { text_muted } else { dim }),
+                        slider(-60.0..=0.0, mic.compressor.threshold_db, move |v| {
+                            if comp_on {
+                                Message::SetMicCompThreshold(v)
+                            } else {
+                                Message::Noop
+                            }
+                        })
+                        .style(m3_slider_style(accent, high_bg, text_muted, comp_on))
                         .step(1.0),
-                        slider(1.0..=20.0, mic.compressor.ratio, Message::SetMicCompRatio)
-                            .step(0.5),
-                        slider(
-                            -12.0..=24.0,
-                            mic.compressor.makeup_gain_db,
-                            Message::SetMicCompMakeup,
-                        )
+                        slider(1.0..=20.0, mic.compressor.ratio, move |v| {
+                            if comp_on {
+                                Message::SetMicCompRatio(v)
+                            } else {
+                                Message::Noop
+                            }
+                        })
+                        .style(m3_slider_style(accent, high_bg, text_muted, comp_on))
+                        .step(0.5),
+                        slider(-12.0..=24.0, mic.compressor.makeup_gain_db, move |v| {
+                            if comp_on {
+                                Message::SetMicCompMakeup(v)
+                            } else {
+                                Message::Noop
+                            }
+                        })
+                        .style(m3_slider_style(accent, high_bg, text_muted, comp_on))
                         .step(0.5),
                     ]
                     .spacing(6)
@@ -784,28 +966,40 @@ impl RustMixM3 {
                 row![
                     toggler(mic.noise_gate.auto_threshold)
                         .label("Auto Gate Threshold")
-                        .on_toggle(Message::ToggleMicGateAuto),
+                        .on_toggle(move |on| {
+                            if gate_on {
+                                Message::ToggleMicGateAuto(on)
+                            } else {
+                                Message::Noop
+                            }
+                        }),
                     Space::with_width(Length::Fill),
                     text(format!(
                         "Gate {:.0} dBFS  ·  Range {:.0} dB",
                         mic.noise_gate.threshold_db, mic.noise_gate.range_db
                     ))
                     .size(12)
-                    .color(text_muted),
+                    .color(if gate_on { text_muted } else { dim }),
                 ]
                 .align_y(Vertical::Center),
                 row![
-                    slider(
-                        -80.0..=0.0,
-                        mic.noise_gate.threshold_db,
-                        Message::SetMicGateThreshold,
-                    )
+                    slider(-80.0..=0.0, mic.noise_gate.threshold_db, move |v| {
+                        if gate_manual {
+                            Message::SetMicGateThreshold(v)
+                        } else {
+                            Message::Noop
+                        }
+                    })
+                    .style(m3_slider_style(accent, high_bg, text_muted, gate_manual))
                     .step(1.0),
-                    slider(
-                        -96.0..=0.0,
-                        mic.noise_gate.range_db,
-                        Message::SetMicGateRange
-                    )
+                    slider(-96.0..=0.0, mic.noise_gate.range_db, move |v| {
+                        if gate_on {
+                            Message::SetMicGateRange(v)
+                        } else {
+                            Message::Noop
+                        }
+                    })
+                    .style(m3_slider_style(accent, high_bg, text_muted, gate_on))
                     .step(1.0),
                 ]
                 .spacing(24),
@@ -821,7 +1015,7 @@ impl RustMixM3 {
                 row![
                     text("Noise Control").size(18).color(text_primary),
                     Space::with_width(Length::Fill),
-                    toggler(mic.noise_gate.enabled)
+                    toggler(gate_on)
                         .label("Noise Gate")
                         .on_toggle(Message::ToggleMicGate),
                     adv_btn,
@@ -833,12 +1027,8 @@ impl RustMixM3 {
                         row![
                             text("Noise Cancellation").size(15).color(text_primary),
                             Space::with_width(Length::Fill),
-                            toggler(mic.noise_cancellation.enabled)
-                                .label(if mic.noise_cancellation.enabled {
-                                    "On"
-                                } else {
-                                    "Off"
-                                })
+                            toggler(nc_on)
+                                .label(if nc_on { "On" } else { "Off" })
                                 .on_toggle(Message::ToggleMicNoiseCancel),
                         ]
                         .align_y(Vertical::Center),
@@ -847,12 +1037,15 @@ impl RustMixM3 {
                             mic.noise_cancellation.intensity * 100.0
                         ))
                         .size(12)
-                        .color(text_muted),
-                        slider(
-                            0.0..=1.0,
-                            mic.noise_cancellation.intensity,
-                            Message::SetMicNoiseCancelIntensity,
-                        )
+                        .color(if nc_on { text_muted } else { dim }),
+                        slider(0.0..=1.0, mic.noise_cancellation.intensity, move |v| {
+                            if nc_on {
+                                Message::SetMicNoiseCancelIntensity(v)
+                            } else {
+                                Message::Noop
+                            }
+                        },)
+                        .style(m3_slider_style(accent, high_bg, text_muted, nc_on))
                         .step(0.02),
                     ]
                     .spacing(6)
@@ -861,12 +1054,8 @@ impl RustMixM3 {
                         row![
                             text("Background Reduction").size(15).color(text_primary),
                             Space::with_width(Length::Fill),
-                            toggler(mic.background_reduction.enabled)
-                                .label(if mic.background_reduction.enabled {
-                                    "On"
-                                } else {
-                                    "Off"
-                                })
+                            toggler(bg_on)
+                                .label(if bg_on { "On" } else { "Off" })
                                 .on_toggle(Message::ToggleMicBgReduction),
                         ]
                         .align_y(Vertical::Center),
@@ -875,12 +1064,15 @@ impl RustMixM3 {
                             mic.background_reduction.amount * 100.0
                         ))
                         .size(12)
-                        .color(text_muted),
-                        slider(
-                            0.0..=1.0,
-                            mic.background_reduction.amount,
-                            Message::SetMicBgReductionAmount,
-                        )
+                        .color(if bg_on { text_muted } else { dim }),
+                        slider(0.0..=1.0, mic.background_reduction.amount, move |v| {
+                            if bg_on {
+                                Message::SetMicBgReductionAmount(v)
+                            } else {
+                                Message::Noop
+                            }
+                        },)
+                        .style(m3_slider_style(accent, high_bg, text_muted, bg_on))
                         .step(0.02),
                     ]
                     .spacing(6)
@@ -891,7 +1083,9 @@ impl RustMixM3 {
                     text(format!("Input Gain · {:+.1} dB", mic.input_gain_db))
                         .size(12.5)
                         .color(text_muted),
-                    slider(-24.0..=24.0, mic.input_gain_db, Message::SetMicInputGain).step(0.5),
+                    slider(-24.0..=24.0, mic.input_gain_db, Message::SetMicInputGain)
+                        .style(m3_slider_style(accent, high_bg, text_muted, true))
+                        .step(0.5),
                 ]
                 .spacing(6),
                 advanced_mic_block,

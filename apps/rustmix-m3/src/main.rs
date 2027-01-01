@@ -324,6 +324,7 @@ impl M3Config {
 
 #[derive(Clone, Debug)]
 enum Message {
+    Noop,
     Navigate(Page),
     RefreshAudio,
     Tick,
@@ -757,6 +758,7 @@ impl RustMixM3 {
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::Noop => {}
             Message::Navigate(page) => {
                 self.page = page;
                 self.open_device_menu = None;
@@ -815,6 +817,29 @@ impl RustMixM3 {
                 }
 
                 let raw_peaks: [f32; 6] = self.output_meter.read_peaks();
+
+                // Bidirectional sync: external Windows volume changes (keyboard / tray) move Master.
+                if let Some((win_vol, win_muted)) = self.output_meter.read_windows_master() {
+                    let cur_vol = self.channel_volume(ChannelId::Master);
+                    if (cur_vol - win_vol).abs() > 0.006 {
+                        self.config
+                            .channel_volumes
+                            .insert(ChannelId::Master, win_vol);
+                        self.fader_cache[0].clear();
+                    }
+                    let cur_muted = self.channel_muted(ChannelId::Master);
+                    if cur_muted != win_muted {
+                        self.config
+                            .channel_mutes
+                            .insert(ChannelId::Master, win_muted);
+                        let target = if win_muted { 1.0 } else { 0.0 };
+                        self.mute_morph[0].set_target(target);
+                        self.mute_color[0].set_target(target);
+                        self.fader_cache[0].clear();
+                        self.meter_cache[0].clear();
+                    }
+                }
+
                 let master_muted = self.channel_muted(ChannelId::Master);
                 let master_vol = self.channel_volume(ChannelId::Master).min(1.0);
 
@@ -862,14 +887,25 @@ impl RustMixM3 {
                 let _ = changed;
             }
             Message::SetVolume(id, vol) => {
-                let clamped = vol.clamp(0.0, 1.5);
+                // While muted, slider value cannot be modified.
+                if self.channel_muted(id) {
+                    return Task::none();
+                }
+                let max_vol = if id == ChannelId::Master { 1.0 } else { 1.5 };
+                let clamped = vol.clamp(0.0, max_vol);
                 self.config.channel_volumes.insert(id, clamped);
+                if id == ChannelId::Master {
+                    self.output_meter.set_windows_master_volume(clamped);
+                }
                 self.fader_cache[channel_index(id)].clear();
                 self.config.save();
             }
             Message::ToggleMute(id) => {
                 let next = !self.channel_muted(id);
                 self.config.channel_mutes.insert(id, next);
+                if id == ChannelId::Master {
+                    self.output_meter.set_windows_master_muted(next);
+                }
                 let idx = channel_index(id);
                 let target = if next { 1.0 } else { 0.0 };
                 self.mute_morph[idx].set_target(target);
@@ -1954,7 +1990,12 @@ impl RustMixM3 {
             let pct_label = text(format!("{:.0}%", vol * 100.0))
                 .size(22)
                 .wrapping(text::Wrapping::None)
-                .color(if vol > 1.005 && !muted {
+                .color(if muted {
+                    Color {
+                        a: 0.42,
+                        ..text_muted
+                    }
+                } else if vol > 1.005 {
                     accent
                 } else {
                     text_primary
@@ -2478,12 +2519,22 @@ impl canvas::Program<Message> for FaderProgram<'_> {
         bounds: Rectangle,
         cursor: Cursor,
     ) -> (canvas::event::Status, Option<Message>) {
+        // M3 disabled rule: muted channel fader blocks all hover/drag interaction.
+        if self.muted {
+            *dragging = false;
+            return (canvas::event::Status::Ignored, None);
+        }
+        let max_vol = if self.id == ChannelId::Master {
+            1.0
+        } else {
+            1.5
+        };
         let h = bounds.height.max(1.0);
         let pad = 16.0;
         let usable = (h - pad * 2.0).max(1.0);
         let y_to_vol = |y: f32| -> f32 {
             let norm = (1.0 - (y - pad) / usable).clamp(0.0, 1.0);
-            norm * 1.5
+            norm * max_vol
         };
 
         match event {
@@ -2534,18 +2585,29 @@ impl canvas::Program<Message> for FaderProgram<'_> {
                 let pad = 16.0;
                 let usable = (h - pad * 2.0).max(1.0);
                 let cx = w * 0.5;
-                let norm = (self.volume / 1.5).clamp(0.0, 1.0);
+                let max_vol = if self.id == ChannelId::Master {
+                    1.0
+                } else {
+                    1.5
+                };
+                let norm = (self.volume / max_vol).clamp(0.0, 1.0);
                 let handle_y = pad + (1.0 - norm) * usable;
                 let gap = 7.0;
+                // Authentic M3 dark/light disabled palette when muted (recessed, never bright)
                 let active_color = if self.muted {
-                    self.text_muted
+                    Color::from_rgba8(255, 255, 255, 0.20)
                 } else {
                     self.accent
+                };
+                let inactive_color = if self.muted {
+                    Color::from_rgba8(255, 255, 255, 0.07)
+                } else {
+                    self.track_bg
                 };
 
                 // Inactive track (top segment above handle gap)
                 let top_h = (handle_y - gap - pad).max(0.0);
-                if top_h > 4.0 {
+                if top_h > 3.0 {
                     let top_track = Path::rounded_rectangle(
                         Point::new(cx - rail_w * 0.5, pad),
                         Size::new(rail_w, top_h),
@@ -2556,21 +2618,21 @@ impl canvas::Program<Message> for FaderProgram<'_> {
                             bottom_left: 4.0,
                         },
                     );
-                    frame.fill(&top_track, self.track_bg);
+                    frame.fill(&top_track, inactive_color);
                     // Signature M3 Expressive stop indicator dot at max end
                     frame.fill(
                         &Path::circle(Point::new(cx, pad + rail_w * 0.5), 2.1),
                         Color {
-                            a: 0.72,
+                            a: if self.muted { 0.28 } else { 0.78 },
                             ..active_color
                         },
                     );
                 }
 
-                // Active track (bottom segment below handle gap)
+                // Active track (bottom segment below handle gap — tracks thumb exactly from 0% to max)
                 let bot_y = handle_y + gap;
                 let bot_h = (pad + usable - bot_y).max(0.0);
-                if bot_h > 4.0 {
+                if bot_h > 3.0 {
                     let bot_track = Path::rounded_rectangle(
                         Point::new(cx - rail_w * 0.5, bot_y),
                         Size::new(rail_w, bot_h),
@@ -2584,21 +2646,23 @@ impl canvas::Program<Message> for FaderProgram<'_> {
                     frame.fill(&bot_track, active_color);
                 }
 
-                // 100% subtle unity notch beside the track
-                let tick_y = pad + (1.0 - 1.0 / 1.5) * usable;
-                let tick = Path::line(
-                    Point::new(cx - rail_w * 0.5 - 6.0, tick_y),
-                    Point::new(cx - rail_w * 0.5 - 2.0, tick_y),
-                );
-                frame.stroke(
-                    &tick,
-                    Stroke::default()
-                        .with_color(Color {
-                            a: 0.45,
-                            ..self.text_muted
-                        })
-                        .with_width(1.5),
-                );
+                // 100% subtle unity notch beside the track for boost-capable channels (0..150%)
+                if self.id != ChannelId::Master {
+                    let tick_y = pad + (1.0 - 1.0 / 1.5) * usable;
+                    let tick = Path::line(
+                        Point::new(cx - rail_w * 0.5 - 6.0, tick_y),
+                        Point::new(cx - rail_w * 0.5 - 2.0, tick_y),
+                    );
+                    frame.stroke(
+                        &tick,
+                        Stroke::default()
+                            .with_color(Color {
+                                a: if self.muted { 0.18 } else { 0.50 },
+                                ..self.text_muted
+                            })
+                            .with_width(1.5),
+                    );
+                }
 
                 // Signature M3 Expressive horizontal capsule handle (morphs wider while dragging)
                 let handle_w = if *dragging { 38.0 } else { 34.0 };
@@ -2708,6 +2772,11 @@ impl canvas::Program<Message> for EqCurveProgram<'_> {
         bounds: Rectangle,
         cursor: Cursor,
     ) -> (canvas::event::Status, Option<Message>) {
+        // M3 disabled rule: when EQ is switched off, curve cannot be dragged.
+        if !self.eq.enabled {
+            *dragging = None;
+            return (canvas::event::Status::Ignored, None);
+        }
         let w = bounds.width.max(1.0);
         let h = bounds.height.max(1.0);
         let pad_x = 18.0_f32;
