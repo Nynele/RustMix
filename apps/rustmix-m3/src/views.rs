@@ -15,6 +15,7 @@ use iced::{Background, Color, Element, Length, Padding, Point, Rectangle, Size, 
 use rustmix_core::{ChannelId, FilterKind, SpatialMode};
 use rustmix_dsp::MicPreset;
 
+use super::i18n::AppLanguage;
 use super::mic_reactor::MicReactorSnapshot;
 use super::{
     APP_CHANNELS, BrandMarkProgram, EqCurveProgram, Message, NavGlyph, NavIconProgram, RustMixM3,
@@ -938,6 +939,7 @@ impl RustMixM3 {
     }
 
     pub(super) fn view_settings(&self) -> Element<'_, Message> {
+        let lang = self.config.language;
         let t = &self.tokens;
         let text_primary = ic(t.text_primary);
         let text_muted = ic(t.text_muted);
@@ -951,20 +953,24 @@ impl RustMixM3 {
 
         let back_bar = |title: &'static str| -> Element<'_, Message> {
             row![
-                button(text("← Back").size(13).color(text_primary))
-                    .padding(Padding::from([8, 16]))
-                    .style(move |_, status| button::Style {
-                        background: Some(Background::Color(
-                            if matches!(status, button::Status::Hovered) {
-                                high_bg
-                            } else {
-                                pill_bg
-                            },
-                        )),
-                        border: iced::border::rounded(999.0),
-                        ..Default::default()
-                    })
-                    .on_press(Message::OpenSettingsCategory(SettingsCategory::Home)),
+                button(
+                    text(lang.tr("← Back", "← Volver"))
+                        .size(13)
+                        .color(text_primary)
+                )
+                .padding(Padding::from([8, 16]))
+                .style(move |_, status| button::Style {
+                    background: Some(Background::Color(
+                        if matches!(status, button::Status::Hovered) {
+                            high_bg
+                        } else {
+                            pill_bg
+                        },
+                    )),
+                    border: iced::border::rounded(999.0),
+                    ..Default::default()
+                })
+                .on_press(Message::OpenSettingsCategory(SettingsCategory::Home)),
                 text(title).size(26).color(text_primary),
             ]
             .spacing(16)
@@ -1027,29 +1033,43 @@ impl RustMixM3 {
                 };
 
                 column![
-                    text("Settings").size(28).color(text_primary),
+                    text(lang.tr("Settings", "Ajustes"))
+                        .size(28)
+                        .color(text_primary),
                     Space::with_height(18),
                     cat_tile(
-                        "Appearance & Themes",
-                        "Dark/light mode, Material 3 Expressive, custom CSS token editor",
+                        lang.tr("Appearance & Themes", "Apariencia y temas"),
+                        lang.tr(
+                            "Dark/light mode, language, accent color, custom CSS editor",
+                            "Modo oscuro/claro, idioma, color de acento, editor CSS",
+                        ),
                         NavGlyph::Settings,
                         SettingsCategory::Appearance,
                     ),
                     cat_tile(
-                        "Audio & Devices",
-                        "Playback & capture endpoints, per-channel assignments",
+                        lang.tr("Device Manager", "Gestor de dispositivos"),
+                        lang.tr(
+                            "Per-channel device priority and exclusions",
+                            "Prioridad de dispositivos y exclusiones por canal",
+                        ),
                         NavGlyph::Mixer,
                         SettingsCategory::Audio,
                     ),
                     cat_tile(
-                        "System & Startup",
-                        "Startup behavior, system tray, update channel",
+                        lang.tr("System & Startup", "Sistema e inicio"),
+                        lang.tr(
+                            "Autostart, system tray, updates, what's new",
+                            "Inicio automático, bandeja, actualizaciones, novedades",
+                        ),
                         NavGlyph::Aux,
                         SettingsCategory::System,
                     ),
                     cat_tile(
-                        "About RustMix",
-                        "Version, pure Rust Iced + Material 3 Expressive stack",
+                        lang.tr("About RustMix", "Acerca de RustMix"),
+                        lang.tr(
+                            "Branch, version, GPL-3.0 license, themes folder",
+                            "Rama, versión, licencia GPL-3.0, carpeta de temas",
+                        ),
                         NavGlyph::Chat,
                         SettingsCategory::About,
                     ),
@@ -1237,10 +1257,94 @@ impl RustMixM3 {
                     ..Default::default()
                 });
 
+                let mut lang_row = Row::new().spacing(8);
+                for option in AppLanguage::ALL {
+                    let active = self.config.language == option;
+                    let fg = if active {
+                        on_sec_container
+                    } else {
+                        text_primary
+                    };
+                    lang_row = lang_row.push(
+                        button(text(option.label()).size(12.5).color(fg))
+                            .padding(Padding::from([8, 16]))
+                            .style(move |_, _| button::Style {
+                                background: Some(Background::Color(if active {
+                                    sec_container
+                                } else {
+                                    pill_bg
+                                })),
+                                border: iced::border::rounded(if active { 14.0 } else { 999.0 }),
+                                ..Default::default()
+                            })
+                            .on_press(Message::SetLanguage(option)),
+                    );
+                }
+
+                let accent_presets: [[u8; 3]; 6] = [
+                    [255, 122, 26],  // Orange (default)
+                    [96, 165, 250],  // Blue
+                    [74, 222, 128],  // Green
+                    [192, 132, 252], // Purple
+                    [244, 114, 182], // Pink
+                    [45, 212, 191],  // Teal
+                ];
+                let mut accent_row = Row::new().spacing(10).align_y(Vertical::Center);
+                for rgb in accent_presets {
+                    let is_sel = self.config.accent_rgb == rgb;
+                    let col = Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
+                    accent_row = accent_row.push(
+                        button(Space::with_width(24).height(24))
+                            .width(34)
+                            .height(34)
+                            .style(move |_, _| button::Style {
+                                background: Some(Background::Color(col)),
+                                border: iced::Border {
+                                    radius: 999.0.into(),
+                                    width: if is_sel { 3.0 } else { 0.0 },
+                                    color: text_primary,
+                                },
+                                ..Default::default()
+                            })
+                            .on_press(Message::SetAccent(rgb)),
+                    );
+                }
+
+                let prefs_card = container(
+                    column![
+                        row![
+                            text(lang.tr("Language", "Idioma"))
+                                .size(15)
+                                .color(text_primary),
+                            Space::with_width(Length::Fill),
+                            lang_row,
+                        ]
+                        .align_y(Vertical::Center),
+                        row![
+                            text(lang.tr("Accent color", "Color de acento"))
+                                .size(15)
+                                .color(text_primary),
+                            Space::with_width(Length::Fill),
+                            accent_row,
+                        ]
+                        .align_y(Vertical::Center),
+                    ]
+                    .spacing(16),
+                )
+                .width(Length::Fill)
+                .padding(22)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(card_bg)),
+                    border: iced::border::rounded(card_radius),
+                    ..Default::default()
+                });
+
                 column![
-                    back_bar("Appearance & Themes"),
+                    back_bar(lang.tr("Appearance & Themes", "Apariencia y temas")),
                     Space::with_height(16),
-                    card
+                    prefs_card,
+                    Space::with_height(14),
+                    card,
                 ]
                 .into()
             }
@@ -1461,8 +1565,13 @@ impl RustMixM3 {
                     } else {
                         text_primary
                     };
+                    let ch_label = match ch {
+                        UpdateChannel::Stable => lang.tr("Stable", "Estable"),
+                        UpdateChannel::Beta => "Beta",
+                        UpdateChannel::Development => lang.tr("Development", "Desarrollo"),
+                    };
                     ch_row = ch_row.push(
-                        button(text(ch.label()).size(12.5).color(fg))
+                        button(text(ch_label).size(12.5).color(fg))
                             .padding(Padding::from([9, 18]))
                             .style(move |_, _| button::Style {
                                 background: Some(Background::Color(if active {
@@ -1477,14 +1586,69 @@ impl RustMixM3 {
                     );
                 }
 
+                let update_status_el: Element<'_, Message> =
+                    self.update_status.as_ref().map_or_else(
+                        || Space::with_height(0).into(),
+                        |s| text(s.clone()).size(12.5).color(accent).into(),
+                    );
+
+                let whats_new_block: Element<'_, Message> = if self.show_whats_new {
+                    container(
+                        column![
+                            text(format!(
+                                "{} · {} v{}-dev",
+                                lang.tr("What's new", "Novedades"),
+                                env!("RUSTMIX_GIT_BRANCH"),
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .size(15)
+                            .color(text_primary),
+                            text(lang.tr(
+                                "• Pure Rust Iced frontend with Google Material 3 Expressive theme.",
+                                "• Frontend puro en Rust con Iced y diseño Google Material 3 Expressive.",
+                            ))
+                            .size(12.5)
+                            .color(text_muted),
+                            text(lang.tr(
+                                "• Spring animations, custom rounded window, live WASAPI meters & Mic Reactor.",
+                                "• Animaciones con muelles, ventana redondeada personalizada, medidores WASAPI y reactor de micro en vivo.",
+                            ))
+                            .size(12.5)
+                            .color(text_muted),
+                            text(lang.tr(
+                                "• Per-channel Device Manager (priority + exclusions) & CSS custom themes.",
+                                "• Gestor de dispositivos por canal (prioridad + exclusiones) y temas CSS.",
+                            ))
+                            .size(12.5)
+                            .color(text_muted),
+                        ]
+                        .spacing(8),
+                    )
+                    .width(Length::Fill)
+                    .padding(18)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(pill_bg)),
+                        border: iced::border::rounded(16.0),
+                        ..Default::default()
+                    })
+                    .into()
+                } else {
+                    Space::with_height(0).into()
+                };
+
                 let card = container(
                     column![
                         row![
                             column![
-                                text("Launch at startup").size(15).color(text_primary),
-                                text("Start RustMix automatically when signing in")
-                                    .size(12.5)
-                                    .color(text_muted),
+                                text(lang.tr("Launch at startup", "Iniciar con Windows"))
+                                    .size(15)
+                                    .color(text_primary),
+                                text(lang.tr(
+                                    "Start RustMix automatically when signing in",
+                                    "Abre RustMix automáticamente al iniciar sesión",
+                                ))
+                                .size(12.5)
+                                .color(text_muted),
                             ]
                             .spacing(2),
                             Space::with_width(Length::Fill),
@@ -1494,10 +1658,15 @@ impl RustMixM3 {
                         .align_y(Vertical::Center),
                         row![
                             column![
-                                text("Minimize to tray").size(15).color(text_primary),
-                                text("Keep running in the background when closing the window")
-                                    .size(12.5)
-                                    .color(text_muted),
+                                text(lang.tr("Minimize to tray", "Minimizar a la bandeja"))
+                                    .size(15)
+                                    .color(text_primary),
+                                text(lang.tr(
+                                    "Keep running in the background when closing the window",
+                                    "Sigue ejecutándose en segundo plano al cerrar la ventana",
+                                ))
+                                .size(12.5)
+                                .color(text_muted),
                             ]
                             .spacing(2),
                             Space::with_width(Length::Fill),
@@ -1506,8 +1675,39 @@ impl RustMixM3 {
                         ]
                         .align_y(Vertical::Center),
                         Space::with_height(4),
-                        text("Update channel").size(15).color(text_primary),
+                        text(lang.tr("Update channel", "Canal de actualizaciones"))
+                            .size(15)
+                            .color(text_primary),
                         ch_row,
+                        row![
+                            button(
+                                text(lang.tr("Check for updates", "Buscar actualizaciones"))
+                                    .size(12.5)
+                                    .color(on_sec_container),
+                            )
+                            .padding(Padding::from([9, 18]))
+                            .style(move |_, _| button::Style {
+                                background: Some(Background::Color(sec_container)),
+                                border: iced::border::rounded(999.0),
+                                ..Default::default()
+                            })
+                            .on_press(Message::CheckForUpdates),
+                            button(
+                                text(lang.tr("What's new", "Novedades"))
+                                    .size(12.5)
+                                    .color(text_primary),
+                            )
+                            .padding(Padding::from([9, 18]))
+                            .style(move |_, _| button::Style {
+                                background: Some(Background::Color(pill_bg)),
+                                border: iced::border::rounded(999.0),
+                                ..Default::default()
+                            })
+                            .on_press(Message::ToggleWhatsNew),
+                        ]
+                        .spacing(10),
+                        update_status_el,
+                        whats_new_block,
                     ]
                     .spacing(18),
                 )
@@ -1519,7 +1719,12 @@ impl RustMixM3 {
                     ..Default::default()
                 });
 
-                column![back_bar("System & Startup"), Space::with_height(16), card].into()
+                column![
+                    back_bar(lang.tr("System & Startup", "Sistema e inicio")),
+                    Space::with_height(16),
+                    card,
+                ]
+                .into()
             }
             SettingsCategory::About => {
                 let card = container(
@@ -1530,24 +1735,32 @@ impl RustMixM3 {
                                 .height(64),
                             column![
                                 text("RustMix").size(24).color(text_primary),
-                                text(format!("Version v{}", env!("CARGO_PKG_VERSION")))
-                                    .size(13)
-                                    .color(accent),
+                                text(format!(
+                                    "{} · v{}-dev",
+                                    env!("RUSTMIX_GIT_BRANCH"),
+                                    env!("CARGO_PKG_VERSION")
+                                ))
+                                .size(13)
+                                .color(accent),
                             ]
                             .spacing(4),
                         ]
                         .spacing(16)
                         .align_y(Vertical::Center),
-                        text("Pure Rust desktop audio mixer built on Iced with Google Material 3 Expressive design tokens.")
-                            .size(13)
-                            .color(text_muted),
+                        text(lang.tr(
+                            "Pure Rust desktop audio mixer built on Iced with Google Material 3 Expressive design tokens.",
+                            "Mezclador de audio en Rust puro sobre Iced con tokens de diseño Google Material 3 Expressive.",
+                        ))
+                        .size(13)
+                        .color(text_muted),
                         text(format!(
-                            "Themes folder: {}",
+                            "{}: {}",
+                            lang.tr("Themes folder", "Carpeta de temas"),
                             theme::themes_dir().display()
                         ))
                         .size(12)
                         .color(text_muted),
-                        text("Copyright © Nynele · MIT License")
+                        text("Copyright © Nynele · GPL-3.0-only")
                             .size(12)
                             .color(text_muted),
                     ]
@@ -1561,7 +1774,12 @@ impl RustMixM3 {
                     ..Default::default()
                 });
 
-                column![back_bar("About RustMix"), Space::with_height(16), card].into()
+                column![
+                    back_bar(lang.tr("About RustMix", "Acerca de RustMix")),
+                    Space::with_height(16),
+                    card,
+                ]
+                .into()
             }
         };
 

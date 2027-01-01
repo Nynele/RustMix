@@ -2839,6 +2839,7 @@ dependencies = [
  "rustmix-audio",
  "rustmix-core",
  "rustmix-dsp",
+ "rustmix-updater",
  "serde",
  "serde_json",
  "windows 0.61.3",

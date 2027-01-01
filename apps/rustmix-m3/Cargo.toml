@@ -10,15 +10,19 @@ description = "Pure Rust Material 3 Expressive frontend for RustMix powered by I
 rustmix-core.workspace = true
 rustmix-audio.workspace = true
 rustmix-dsp.workspace = true
+rustmix-updater = { path = "../../crates/rustmix-updater" }
 iced = { version = "0.13.1", default-features = false, features = ["wgpu", "tiny-skia", "fira-sans", "canvas", "tokio"] }
 serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
+  "Win32_Foundation",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
   "Win32_System_Com",
+  "Win32_Security",
+  "Win32_System_Threading",
 ] }
 
 [lints]

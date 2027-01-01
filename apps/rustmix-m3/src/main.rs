@@ -22,9 +22,11 @@
     clippy::unused_self
 )]
 
+mod i18n;
 mod mic_reactor;
 mod motion;
 mod output_meter;
+mod system;
 #[allow(dead_code, clippy::many_single_char_names, clippy::doc_markdown)]
 #[path = "../../rustmix-winui/src/theme.rs"]
 mod theme;
@@ -35,6 +37,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use i18n::AppLanguage;
 use iced::alignment::{Horizontal, Vertical};
 use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
@@ -136,14 +139,6 @@ enum UpdateChannel {
 
 impl UpdateChannel {
     const ALL: [Self; 3] = [Self::Stable, Self::Beta, Self::Development];
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Stable => "Stable",
-            Self::Beta => "Beta",
-            Self::Development => "Development",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +235,8 @@ struct M3Config {
     #[serde(default)]
     update_channel: UpdateChannel,
     #[serde(default)]
+    language: AppLanguage,
+    #[serde(default)]
     playback_priority: Vec<String>,
     #[serde(default)]
     capture_priority: Vec<String>,
@@ -282,6 +279,7 @@ impl Default for M3Config {
             launch_at_startup: false,
             minimize_to_tray: true,
             update_channel: UpdateChannel::Beta,
+            language: AppLanguage::System,
             playback_priority: Vec::new(),
             capture_priority: Vec::new(),
             excluded_playback_devices: Vec::new(),
@@ -389,6 +387,12 @@ enum Message {
     ToggleLaunchAtStartup(bool),
     ToggleMinimizeToTray(bool),
     SetUpdateChannel(UpdateChannel),
+    SetLanguage(AppLanguage),
+    SetAccent([u8; 3]),
+    SetRustMixDefaults,
+    DismissToast,
+    CheckForUpdates,
+    ToggleWhatsNew,
     // Device Manager (per-channel priority + exclusions)
     SelectDeviceManagerChannel(ChannelId),
     MoveDevicePriority(ChannelId, String, i32),
@@ -405,6 +409,7 @@ enum Message {
     OpenThemesFolder,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct RustMixM3 {
     config: M3Config,
     tokens: theme::ThemeTokens,
@@ -421,6 +426,10 @@ struct RustMixM3 {
     show_eq_advanced: bool,
     show_fx_advanced: bool,
     show_mic_advanced: bool,
+    show_whats_new: bool,
+    defaults_status: Option<String>,
+    update_status: Option<String>,
+    toast: Option<(String, Instant)>,
     open_device_menu: Option<ChannelId>,
     mic_reactor: Option<MicReactorHandle>,
     mic_snapshot: MicReactorSnapshot,
@@ -498,6 +507,10 @@ impl Default for RustMixM3 {
             show_eq_advanced: false,
             show_fx_advanced: false,
             show_mic_advanced: false,
+            show_whats_new: false,
+            defaults_status: None,
+            update_status: None,
+            toast: None,
             open_device_menu: None,
             mic_reactor: None,
             mic_snapshot: MicReactorSnapshot::default(),
@@ -658,6 +671,36 @@ impl RustMixM3 {
             .unwrap_or_default()
     }
 
+    fn reconcile_backup_devices(&mut self) {
+        let lang = self.config.language;
+        for &ch in &APP_CHANNELS {
+            let ordered = self.ordered_devices_for(ch);
+            let available: Vec<&AudioDevice> = ordered
+                .into_iter()
+                .filter(|d| !self.is_device_excluded_for(ch, &d.id))
+                .collect();
+            let Some(best) = available.first() else {
+                continue;
+            };
+            let current_id = self.config.selected_devices.get(&ch).cloned();
+            let current_ok = current_id
+                .as_deref()
+                .is_some_and(|cid| available.iter().any(|d| d.id == cid));
+            if !current_ok {
+                let best_id = best.id.clone();
+                let best_name = compact_device_name(&best.name);
+                self.config.selected_devices.insert(ch, best_id);
+                self.config.save();
+                let msg = format!(
+                    "{} {} {best_name}",
+                    channel_label(ch),
+                    lang.tr("switched to backup:", "cambió a respaldo:")
+                );
+                self.toast = Some((msg, Instant::now() + Duration::from_secs(5)));
+            }
+        }
+    }
+
     fn sync_mic_dsp(&self) {
         if let Some(handle) = &self.mic_reactor {
             handle.update_config(self.config.mic_dsp.clone());
@@ -750,6 +793,7 @@ impl RustMixM3 {
                             })
                             .collect();
                     }
+                    self.reconcile_backup_devices();
                 }
             }
             Message::Tick => {
@@ -771,15 +815,30 @@ impl RustMixM3 {
                 }
 
                 let raw_peaks: [f32; 6] = self.output_meter.read_peaks();
+                let master_muted = self.channel_muted(ChannelId::Master);
+                let master_vol = self.channel_volume(ChannelId::Master).min(1.0);
+
+                // Clear expired toast notification automatically.
+                if let Some((_, until)) = &self.toast
+                    && now >= *until
+                {
+                    self.toast = None;
+                }
 
                 let mut changed = false;
                 for i in 0..6 {
-                    let muted = self.channel_muted(APP_CHANNELS[i]);
-                    let vol = self.channel_volume(APP_CHANNELS[i]).min(1.0);
+                    let ch = APP_CHANNELS[i];
+                    let muted = self.channel_muted(ch) || (ch != ChannelId::Mic && master_muted);
+                    let vol = self.channel_volume(ch).min(1.0);
+                    let master_scale = if ch == ChannelId::Master || ch == ChannelId::Mic {
+                        1.0
+                    } else {
+                        master_vol
+                    };
                     let target = if muted {
                         0.0
                     } else {
-                        (raw_peaks[i] * vol).clamp(0.0, 1.0)
+                        (raw_peaks[i] * vol * master_scale).clamp(0.0, 1.0)
                     };
                     let prev = self.display_peaks[i];
                     let next = if target > prev {
@@ -1130,6 +1189,9 @@ impl RustMixM3 {
             }
             Message::ToggleLaunchAtStartup(on) => {
                 self.config.launch_at_startup = on;
+                if let Err(err) = system::set_autostart_enabled(on) {
+                    self.toast = Some((err, Instant::now() + Duration::from_secs(4)));
+                }
                 self.config.save();
             }
             Message::ToggleMinimizeToTray(on) => {
@@ -1139,6 +1201,70 @@ impl RustMixM3 {
             Message::SetUpdateChannel(ch) => {
                 self.config.update_channel = ch;
                 self.config.save();
+            }
+            Message::SetLanguage(lang) => {
+                self.config.language = lang;
+                self.config.save();
+            }
+            Message::SetAccent(rgb) => {
+                self.config.accent_rgb = rgb;
+                self.refresh_tokens();
+                self.css_editor = text_editor::Content::with_text(&self.tokens.to_css());
+                self.config.save();
+            }
+            Message::SetRustMixDefaults => {
+                let lang = self.config.language;
+                let (game_id, mic_id) =
+                    system::find_rustmix_default_targets(&self.devices, &self.capture_devices);
+                if game_id.is_some() || mic_id.is_some() {
+                    let msg = lang.tr(
+                        "RustMix virtual endpoints detected. Open Windows Sound settings to confirm default roles if needed.",
+                        "Endpoints virtuales de RustMix detectados. Confirma los roles predeterminados en Sonido de Windows si hace falta.",
+                    );
+                    self.defaults_status = Some(msg.to_string());
+                    self.toast = Some((msg.to_string(), Instant::now() + Duration::from_secs(5)));
+                } else {
+                    let msg = lang.tr(
+                        "No RustMix virtual driver endpoints found yet (Phase 2 virtual bridge).",
+                        "Aún no se detectan endpoints virtuales de RustMix (puente virtual Fase 2).",
+                    );
+                    self.defaults_status = Some(msg.to_string());
+                    self.toast = Some((msg.to_string(), Instant::now() + Duration::from_secs(5)));
+                }
+            }
+            Message::DismissToast => {
+                self.toast = None;
+            }
+            Message::CheckForUpdates => {
+                let lang = self.config.language;
+                let current = env!("CARGO_PKG_VERSION");
+                let ch = match self.config.update_channel {
+                    UpdateChannel::Stable => rustmix_updater::UpdateChannel::Stable,
+                    UpdateChannel::Beta => rustmix_updater::UpdateChannel::Beta,
+                    UpdateChannel::Development => rustmix_updater::UpdateChannel::Development,
+                };
+                let msg = match rustmix_updater::check_for_update(current, ch) {
+                    Ok(Some(info)) => format!(
+                        "{}: {}",
+                        lang.tr("Update available", "Actualización disponible"),
+                        info.version
+                    ),
+                    Ok(None) => lang
+                        .tr(
+                            "You are on the latest version.",
+                            "Ya tienes la última versión.",
+                        )
+                        .to_string(),
+                    Err(err) => format!(
+                        "{}: {err}",
+                        lang.tr("Update check failed", "Error al buscar actualizaciones")
+                    ),
+                };
+                self.update_status = Some(msg.clone());
+                self.toast = Some((msg, Instant::now() + Duration::from_secs(5)));
+            }
+            Message::ToggleWhatsNew => {
+                self.show_whats_new = !self.show_whats_new;
             }
             Message::SelectDeviceManagerChannel(ch) => {
                 self.device_manager_channel = ch;
@@ -1291,7 +1417,6 @@ impl RustMixM3 {
 
     fn view_titlebar(&self) -> Element<'_, Message> {
         let t = &self.tokens;
-        let accent = ic(t.accent);
         let text_primary = ic(t.text_primary);
         let text_muted = ic(t.text_muted);
         let danger = ic(t.danger);
@@ -1329,16 +1454,18 @@ impl RustMixM3 {
             .into()
         };
 
+        let build_info = format!(
+            "{} · v{}-dev",
+            env!("RUSTMIX_GIT_BRANCH"),
+            env!("CARGO_PKG_VERSION")
+        );
         let drag_area = mouse_area(
             row![
-                Canvas::new(BrandMarkProgram { accent })
-                    .width(18)
-                    .height(18),
-                text("RustMix").size(12.5).color(text_muted),
+                text(build_info).size(11.5).color(text_muted),
                 Space::with_width(Length::Fill),
             ]
             .spacing(8)
-            .padding(Padding::from([0, 14]))
+            .padding(Padding::from([0, 16]))
             .height(Length::Fill)
             .align_y(Vertical::Center),
         )
@@ -1370,7 +1497,12 @@ impl RustMixM3 {
         };
 
         let bg_surface = ic(self.tokens.bg_surface);
-        container(
+        let win_radius = (self.tokens.radius_card as f32).clamp(0.0, 32.0);
+        let outline_edge = Color {
+            a: 0.16,
+            ..ic(self.tokens.text_muted)
+        };
+        let app_shell: Element<'_, Message> = container(
             column![
                 titlebar,
                 row![sidebar, body].spacing(0).height(Length::Fill)
@@ -1382,9 +1514,60 @@ impl RustMixM3 {
         .height(Length::Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(bg_surface)),
+            border: iced::Border {
+                radius: win_radius.into(),
+                width: 1.0,
+                color: outline_edge,
+            },
             ..Default::default()
         })
-        .into()
+        .into();
+
+        if let Some((msg, _)) = &self.toast {
+            let snack_bg = if self.config.dark_mode {
+                Color::from_rgb8(0x36, 0x2B, 0x24)
+            } else {
+                Color::from_rgb8(0x2F, 0x24, 0x1E)
+            };
+            let snack_text = Color::from_rgb8(0xFF, 0xE8, 0xDA);
+            let snack = container(
+                row![
+                    text(msg.clone()).size(12.5).color(snack_text),
+                    button(text("OK").size(12).color(ic(self.tokens.accent)))
+                        .padding(Padding::from([4, 10]))
+                        .style(|_, _| button::Style {
+                            background: None,
+                            ..Default::default()
+                        })
+                        .on_press(Message::DismissToast),
+                ]
+                .spacing(12)
+                .align_y(Vertical::Center),
+            )
+            .padding(Padding::from([10, 18]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(snack_bg)),
+                border: iced::border::rounded(999.0),
+                shadow: iced::Shadow {
+                    color: Color::from_rgba8(0, 0, 0, 0.35),
+                    offset: iced::Vector::new(0.0, 6.0),
+                    blur_radius: 16.0,
+                },
+                ..Default::default()
+            });
+            let overlay = container(snack)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Right)
+                .align_y(Vertical::Bottom)
+                .padding(24);
+            stack![app_shell, overlay]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            app_shell
+        }
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
@@ -1462,13 +1645,26 @@ impl RustMixM3 {
         .spacing(12)
         .align_y(Vertical::Center);
 
+        let lang = self.config.language;
         let nav_items = column![
-            nav_btn("Mixer", Page::Mixer, NavGlyph::Mixer),
-            nav_btn("Game", Page::Channel(ChannelId::Game), NavGlyph::Game),
+            nav_btn(lang.tr("Mixer", "Mezclador"), Page::Mixer, NavGlyph::Mixer),
+            nav_btn(
+                lang.tr("Game", "Juego"),
+                Page::Channel(ChannelId::Game),
+                NavGlyph::Game
+            ),
             nav_btn("Chat", Page::Channel(ChannelId::Chat), NavGlyph::Chat),
-            nav_btn("Media", Page::Channel(ChannelId::Media), NavGlyph::Media),
+            nav_btn(
+                lang.tr("Media", "Multimedia"),
+                Page::Channel(ChannelId::Media),
+                NavGlyph::Media
+            ),
             nav_btn("Aux", Page::Channel(ChannelId::Aux), NavGlyph::Aux),
-            nav_btn("Mic", Page::Channel(ChannelId::Mic), NavGlyph::Mic),
+            nav_btn(
+                lang.tr("Mic", "Micrófono"),
+                Page::Channel(ChannelId::Mic),
+                NavGlyph::Mic
+            ),
         ]
         .spacing(nav_gap);
 
@@ -1491,7 +1687,12 @@ impl RustMixM3 {
         ]
         .spacing(4);
 
-        let bottom = column![nav_btn("Settings", Page::Settings, NavGlyph::Settings)].spacing(4);
+        let bottom = column![nav_btn(
+            lang.tr("Settings", "Ajustes"),
+            Page::Settings,
+            NavGlyph::Settings
+        )]
+        .spacing(4);
 
         // MD3 Expanded Navigation Rail sits directly on `surface` (elevation 0, zero box)
         container(
@@ -1520,25 +1721,84 @@ impl RustMixM3 {
         let danger = ic(t.danger);
         let card_radius = t.radius_card as f32;
 
-        let refresh_btn = button(text("Refresh").size(12.5).color(text_primary))
-            .padding(Padding::from([9, 18]))
-            .style(move |_, status| button::Style {
-                background: Some(Background::Color(match status {
-                    button::Status::Hovered => high_bg,
-                    _ => pill_bg,
-                })),
-                text_color: text_primary,
-                border: iced::border::rounded(999.0),
-                ..Default::default()
-            })
-            .on_press(Message::RefreshAudio);
+        let lang = self.config.language;
+        let refresh_btn = button(
+            text(lang.tr("Refresh", "Actualizar"))
+                .size(12.5)
+                .color(text_primary),
+        )
+        .padding(Padding::from([9, 18]))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(match status {
+                button::Status::Hovered => high_bg,
+                _ => pill_bg,
+            })),
+            text_color: text_primary,
+            border: iced::border::rounded(999.0),
+            ..Default::default()
+        })
+        .on_press(Message::RefreshAudio);
 
         let header = row![
-            text("Mixer").size(28).color(text_primary),
+            text(lang.tr("Mixer", "Mezclador"))
+                .size(28)
+                .color(text_primary),
             Space::with_width(Length::Fill),
             refresh_btn,
         ]
         .align_y(Vertical::Center);
+
+        let defaults_banner: Element<'_, Message> =
+            if system::has_rustmix_default_endpoint(&self.devices, &self.capture_devices) {
+                Space::with_height(0).into()
+            } else {
+                let banner_bg = if self.config.dark_mode {
+                    Color::from_rgb8(0x2B, 0x22, 0x1B)
+                } else {
+                    Color::from_rgb8(0xF8, 0xEC, 0xE2)
+                };
+                container(
+                    row![
+                    text(lang.tr(
+                        "RustMix is not set as your Windows default audio device.",
+                        "RustMix no está establecido como dispositivo predeterminado de Windows.",
+                    ))
+                    .size(12.5)
+                    .color(text_primary),
+                    Space::with_width(Length::Fill),
+                    button(
+                        text(lang.tr("Set defaults", "Establecer predeterminados"))
+                            .size(12)
+                            .color(if self.config.dark_mode {
+                                Color::from_rgb8(0xFF, 0xDF, 0xCC)
+                            } else {
+                                Color::from_rgb8(0x2F, 0x15, 0x00)
+                            }),
+                    )
+                    .padding(Padding::from([7, 14]))
+                    .style(move |_, _| button::Style {
+                        background: Some(Background::Color(if self.config.dark_mode {
+                            Color::from_rgb8(0x52, 0x3A, 0x2A)
+                        } else {
+                            Color::from_rgb8(0xFF, 0xDC, 0xC6)
+                        })),
+                        border: iced::border::rounded(999.0),
+                        ..Default::default()
+                    })
+                    .on_press(Message::SetRustMixDefaults),
+                ]
+                    .spacing(12)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([10, 16]))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(banner_bg)),
+                    border: iced::border::rounded(16.0),
+                    ..Default::default()
+                })
+                .into()
+            };
 
         let mut cols = Row::new().spacing(16).height(Length::Fill);
 
@@ -1706,12 +1966,16 @@ impl RustMixM3 {
             let mute_bg = lerp_color(pill_bg, danger, color_t);
             let mute_text = lerp_color(text_primary, Color::WHITE, color_t);
             let mute_btn = button(
-                text(if muted { "Muted" } else { "Mute" })
-                    .size(13.0)
-                    .wrapping(text::Wrapping::None)
-                    .align_x(Horizontal::Center)
-                    .width(Length::Fill)
-                    .color(mute_text),
+                text(if muted {
+                    lang.tr("Muted", "Silenciado")
+                } else {
+                    lang.tr("Mute", "Silenciar")
+                })
+                .size(13.0)
+                .wrapping(text::Wrapping::None)
+                .align_x(Horizontal::Center)
+                .width(Length::Fill)
+                .color(mute_text),
             )
             .width(Length::Fill)
             .padding(Padding::from([11, 14]))
@@ -1739,18 +2003,27 @@ impl RustMixM3 {
             .width(Length::Fill);
 
             // Open Assigned apps section — NO enclosing box, NO divider line!
-            let apps_label = text("Assigned apps")
+            let apps_label = text(lang.tr("Assigned apps", "Apps asignadas"))
                 .size(11.5)
                 .wrapping(text::Wrapping::None)
                 .color(text_muted);
             let apps_hint: Element<'_, Message> = if ch_id == ChannelId::Master {
-                text("Master output bus").size(12).color(text_muted).into()
+                text(lang.tr("Master output bus", "Bus de salida principal"))
+                    .size(12)
+                    .color(text_muted)
+                    .into()
             } else if ch_id == ChannelId::Mic {
-                text("Capture input").size(12).color(text_muted).into()
+                text(lang.tr("Capture input", "Entrada de captura"))
+                    .size(12)
+                    .color(text_muted)
+                    .into()
             } else {
                 let matching: Vec<_> = self.sessions.iter().take(2).collect();
                 if matching.is_empty() {
-                    text("No active apps").size(12).color(text_muted).into()
+                    text(lang.tr("No active apps", "Sin apps activas"))
+                        .size(12)
+                        .color(text_muted)
+                        .into()
                 } else {
                     let mut col = Column::new().spacing(4);
                     for sess in matching {
@@ -1791,10 +2064,21 @@ impl RustMixM3 {
             cols = cols.push(card);
         }
 
-        let base = column![header, Space::with_height(20), cols]
-            .padding(24)
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let base = column![
+            header,
+            Space::with_height(10),
+            defaults_banner,
+            Space::with_height(12),
+            cols,
+        ]
+        .padding(Padding {
+            top: 12.0,
+            right: 24.0,
+            bottom: 24.0,
+            left: 24.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
 
         if let Some(open_ch) = self.open_device_menu {
             let ordered = self.ordered_devices_for(open_ch);
@@ -1886,7 +2170,9 @@ impl RustMixM3 {
                 button(
                     row![
                         gear,
-                        text(CONFIGURE_DEVICES_LABEL).size(12.5).color(text_primary),
+                        text(lang.tr("Configure devices…", "Configurar dispositivos…"))
+                            .size(12.5)
+                            .color(text_primary),
                     ]
                     .spacing(10)
                     .align_y(Vertical::Center),
@@ -2756,6 +3042,9 @@ fn build_m3_window_icon() -> Option<iced::window::Icon> {
 }
 
 fn main() -> iced::Result {
+    let Some(_single_instance) = system::acquire_single_instance() else {
+        return Ok(());
+    };
     iced::application(
         "RustMix — Material 3 Expressive",
         RustMixM3::update,
@@ -2767,6 +3056,7 @@ fn main() -> iced::Result {
     .window(iced::window::Settings {
         min_size: Some(Size::new(1080.0, 640.0)),
         decorations: false,
+        transparent: true,
         icon: build_m3_window_icon(),
         ..Default::default()
     })
