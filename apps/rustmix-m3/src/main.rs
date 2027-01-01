@@ -22,6 +22,7 @@
     clippy::unused_self
 )]
 
+mod mic_reactor;
 mod motion;
 #[allow(dead_code, clippy::many_single_char_names, clippy::doc_markdown)]
 #[path = "../../rustmix-winui/src/theme.rs"]
@@ -43,6 +44,7 @@ use iced::{
     Background, Color, Element, Length, Padding, Point, Rectangle, Size, Subscription, Task, Theme,
     time,
 };
+use mic_reactor::{MicReactorHandle, MicReactorSnapshot};
 use motion::{Spring, lerp, lerp_color};
 use rustmix_audio::{
     AudioBackend, AudioDevice, AudioSession, WasapiThread, clean_display_name, is_system_session,
@@ -331,6 +333,10 @@ enum Message {
     SetMicCompThreshold(f32),
     SetMicCompRatio(f32),
     SetMicCompMakeup(f32),
+    // Progressive disclosure toggles
+    ToggleEqAdvanced,
+    ToggleFxAdvanced,
+    ToggleMicAdvanced,
     // Settings categories & system
     OpenSettingsCategory(SettingsCategory),
     ToggleLaunchAtStartup(bool),
@@ -360,6 +366,11 @@ struct RustMixM3 {
     nav_pill_slot: Spring,
     mute_morph: [Spring; 6],
     mute_color: [Spring; 6],
+    show_eq_advanced: bool,
+    show_fx_advanced: bool,
+    show_mic_advanced: bool,
+    mic_reactor: Option<MicReactorHandle>,
+    mic_snapshot: MicReactorSnapshot,
     audio: Option<WasapiThread>,
     devices: Vec<AudioDevice>,
     capture_devices: Vec<AudioDevice>,
@@ -429,6 +440,11 @@ impl Default for RustMixM3 {
             nav_pill_slot: Spring::spatial(0.0),
             mute_morph,
             mute_color,
+            show_eq_advanced: false,
+            show_fx_advanced: false,
+            show_mic_advanced: false,
+            mic_reactor: None,
+            mic_snapshot: MicReactorSnapshot::default(),
             audio,
             devices,
             capture_devices,
@@ -540,6 +556,13 @@ impl RustMixM3 {
             .unwrap_or_default()
     }
 
+    fn sync_mic_dsp(&self) {
+        if let Some(handle) = &self.mic_reactor {
+            handle.update_config(self.config.mic_dsp.clone());
+        }
+        self.config.save();
+    }
+
     fn refresh_tokens(&mut self) {
         let (tokens, errors) = resolve_tokens(&self.config);
         self.tokens = tokens;
@@ -576,8 +599,11 @@ impl RustMixM3 {
         let springs_active = self.nav_pill_slot.is_active()
             || self.mute_morph.iter().any(Spring::is_active)
             || self.mute_color.iter().any(Spring::is_active);
-        if meters_active || springs_active {
+        let mic_active = self.page == Page::Channel(ChannelId::Mic);
+        if springs_active {
             time::every(Duration::from_millis(16)).map(|_| Message::Tick)
+        } else if meters_active || mic_active {
+            time::every(Duration::from_millis(33)).map(|_| Message::Tick)
         } else {
             Subscription::none()
         }
@@ -591,6 +617,16 @@ impl RustMixM3 {
                 self.last_meter_tick = Instant::now();
                 if page == Page::Settings {
                     self.settings_category = SettingsCategory::Home;
+                }
+                if page == Page::Channel(ChannelId::Mic) {
+                    if self.mic_reactor.is_none() {
+                        let dev_id = self.config.selected_devices.get(&ChannelId::Mic).cloned();
+                        self.mic_reactor =
+                            Some(MicReactorHandle::spawn(dev_id, self.config.mic_dsp.clone()));
+                    }
+                } else {
+                    // Stop background mic capture immediately when leaving the Mic page.
+                    self.mic_reactor = None;
                 }
                 self.eq_cache.clear();
             }
@@ -623,6 +659,11 @@ impl RustMixM3 {
                 for i in 0..6 {
                     self.mute_morph[i].step(dt);
                     self.mute_color[i].step(dt);
+                }
+
+                // Refresh live Mic Audio Reactor telemetry while viewing Mic
+                if let Some(handle) = &self.mic_reactor {
+                    self.mic_snapshot = handle.snapshot();
                 }
 
                 let raw_peaks: [f32; 6] = [0.0; 6];
@@ -873,72 +914,81 @@ impl RustMixM3 {
                     .find(|p| p.id == preset_id)
                 {
                     self.config.mic_dsp = p.config;
-                    self.config.save();
+                    self.sync_mic_dsp();
                 }
             }
             Message::SetMicInputGain(db) => {
                 self.config.mic_dsp.input_gain_db = db.clamp(-24.0, 24.0);
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::ToggleMicNoiseCancel(on) => {
                 self.config.mic_dsp.noise_cancellation.enabled = on;
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::SetMicNoiseCancelIntensity(v) => {
                 self.config.mic_dsp.noise_cancellation.intensity = v.clamp(0.0, 1.0);
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::ToggleMicBgReduction(on) => {
                 self.config.mic_dsp.background_reduction.enabled = on;
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::SetMicBgReductionAmount(v) => {
                 self.config.mic_dsp.background_reduction.amount = v.clamp(0.0, 1.0);
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::ToggleMicImpactReduction(on) => {
                 self.config.mic_dsp.impact_reduction.enabled = on;
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::SetMicImpactReductionAmount(v) => {
                 self.config.mic_dsp.impact_reduction.amount = v.clamp(0.0, 1.0);
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::SetMicImpactSensitivity(v) => {
                 self.config.mic_dsp.impact_reduction.sensitivity = v.clamp(0.0, 1.0);
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::ToggleMicGate(on) => {
                 self.config.mic_dsp.noise_gate.enabled = on;
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::ToggleMicGateAuto(on) => {
                 self.config.mic_dsp.noise_gate.auto_threshold = on;
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::SetMicGateThreshold(db) => {
                 self.config.mic_dsp.noise_gate.threshold_db = db.clamp(-80.0, 0.0);
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::SetMicGateRange(db) => {
                 self.config.mic_dsp.noise_gate.range_db = db.clamp(-96.0, 0.0);
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::ToggleMicCompressor(on) => {
                 self.config.mic_dsp.compressor.enabled = on;
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::SetMicCompThreshold(db) => {
                 self.config.mic_dsp.compressor.threshold_db = db.clamp(-60.0, 0.0);
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::SetMicCompRatio(r) => {
                 self.config.mic_dsp.compressor.ratio = r.clamp(1.0, 20.0);
-                self.config.save();
+                self.sync_mic_dsp();
             }
             Message::SetMicCompMakeup(db) => {
                 self.config.mic_dsp.compressor.makeup_gain_db = db.clamp(-12.0, 24.0);
-                self.config.save();
+                self.sync_mic_dsp();
+            }
+            Message::ToggleEqAdvanced => {
+                self.show_eq_advanced = !self.show_eq_advanced;
+            }
+            Message::ToggleFxAdvanced => {
+                self.show_fx_advanced = !self.show_fx_advanced;
+            }
+            Message::ToggleMicAdvanced => {
+                self.show_mic_advanced = !self.show_mic_advanced;
             }
             // Settings Categories & System
             Message::OpenSettingsCategory(cat) => {

@@ -1,18 +1,21 @@
-//! Reworked Material 3 Expressive views for channel pages (EQ + Spatial Audio + Effects),
-//! dedicated Mic Voice & Noise Control (NO equalizer on Mic), and Settings categories.
+//! Reworked Material 3 Expressive views for channel pages (clean EQ + Spatial Audio with
+//! progressive disclosure), live Mic Audio Reactor + Voice/Noise Control (NO equalizer on Mic),
+//! and categorized Settings.
 
 #![allow(float_literal_f32_fallback)]
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::canvas::Canvas;
+use iced::mouse::Cursor;
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path};
 use iced::widget::{
     Column, Row, Space, button, column, container, row, scrollable, slider, text, text_editor,
     text_input, toggler,
 };
-use iced::{Background, Color, Element, Length, Padding};
+use iced::{Background, Color, Element, Length, Padding, Point, Rectangle, Size, Theme};
 use rustmix_core::{ChannelId, FilterKind, SpatialMode};
 use rustmix_dsp::MicPreset;
 
+use super::mic_reactor::MicReactorSnapshot;
 use super::{
     APP_CHANNELS, EqCurveProgram, Message, NavGlyph, NavIconProgram, RustMixM3, SettingsCategory,
     UpdateChannel, channel_glyph, channel_label, compact_device_name, filter_short_label, ic,
@@ -26,6 +29,66 @@ const FILTER_KINDS: [(FilterKind, &str); 5] = [
     (FilterKind::HighPass, "High Pass"),
     (FilterKind::LowPass, "Low Pass"),
 ];
+
+/// Live expressive M3 rounded-bar waveform reactor driven by real `MicDspChain` samples.
+struct MicReactorProgram {
+    snapshot: MicReactorSnapshot,
+    active_color: Color,
+    idle_color: Color,
+    clip_color: Color,
+    track_color: Color,
+}
+
+impl canvas::Program<Message> for MicReactorProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width.max(1.0);
+        let h = bounds.height.max(1.0);
+        let count = self.snapshot.bars.len().max(1);
+        let gap = 4.0_f32;
+        let bar_w = ((w - gap * (count as f32 - 1.0)) / count as f32).max(2.5);
+        let mid_y = h * 0.5;
+        let max_h = (h - 14.0).max(8.0);
+
+        for (i, &amp) in self.snapshot.bars.iter().enumerate() {
+            let x = i as f32 * (bar_w + gap);
+            let bg_bar = Path::rounded_rectangle(
+                Point::new(x, mid_y - 3.0),
+                Size::new(bar_w, 6.0),
+                (bar_w * 0.5).into(),
+            );
+            frame.fill(&bg_bar, self.track_color);
+
+            let bh = (amp.clamp(0.0, 1.0) * max_h).max(6.0);
+            if amp > 0.015 {
+                let col = if amp > 0.94 {
+                    self.clip_color
+                } else if self.snapshot.gate_open {
+                    self.active_color
+                } else {
+                    self.idle_color
+                };
+                let bar = Path::rounded_rectangle(
+                    Point::new(x, mid_y - bh * 0.5),
+                    Size::new(bar_w, bh),
+                    (bar_w * 0.5).into(),
+                );
+                frame.fill(&bar, col);
+            }
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
 
 impl RustMixM3 {
     fn pill_colors(&self) -> (Color, Color) {
@@ -121,58 +184,11 @@ impl RustMixM3 {
             );
         }
 
-        let mut kind_row = Row::new().spacing(6);
-        for (kind, label) in FILTER_KINDS {
-            let active = sel_node.kind == kind;
-            let fg = if active { on_sec_container } else { text_muted };
-            kind_row = kind_row.push(
-                button(text(label).size(11.5).color(fg))
-                    .padding(Padding::from([6, 12]))
-                    .style(move |_, _| button::Style {
-                        background: Some(Background::Color(if active {
-                            sec_container
-                        } else {
-                            pill_bg
-                        })),
-                        border: iced::border::rounded(999.0),
-                        ..Default::default()
-                    })
-                    .on_press(Message::SetEqNodeKind(id, sel_idx, kind)),
-            );
-        }
-
-        let delete_btn: Element<'_, Message> = if can_delete {
-            button(text("Delete node").size(12).color(danger))
-                .padding(Padding::from([7, 14]))
-                .style(move |_, _| button::Style {
-                    background: Some(Background::Color(Color { a: 0.14, ..danger })),
-                    border: iced::border::rounded(999.0),
-                    ..Default::default()
-                })
-                .on_press(Message::DeleteEqNode(id, sel_idx))
-                .into()
-        } else {
-            Space::with_width(0).into()
-        };
-
-        let inspector_top = row![
-            text(format!("Node {} · {:.0} Hz", sel_idx + 1, sel_node.freq_hz))
-                .size(13.5)
-                .color(accent),
-            toggler(sel_node.enabled)
-                .label("Enabled")
-                .on_toggle(move |on| Message::ToggleEqNodeEnabled(id, sel_idx, on)),
-            Space::with_width(Length::Fill),
-            kind_row,
-            delete_btn,
-        ]
-        .spacing(12)
-        .align_y(Vertical::Center);
-
-        let inspector_sliders = row![
+        // Clean default inspector: Frequency + Gain only.
+        let basic_sliders = row![
             column![
                 text(format!("Frequency · {:.0} Hz", sel_node.freq_hz))
-                    .size(12)
+                    .size(12.5)
                     .color(text_muted),
                 slider(
                     20.0_f64.ln()..=20_000.0_f64.ln(),
@@ -185,7 +201,7 @@ impl RustMixM3 {
             .width(Length::FillPortion(1)),
             column![
                 text(format!("Gain · {:+.1} dB", sel_node.gain_db))
-                    .size(12)
+                    .size(12.5)
                     .color(text_muted),
                 slider(-12.0..=12.0, sel_node.gain_db, move |v| {
                     Message::SetEqNodeGain(id, sel_idx, v)
@@ -194,73 +210,141 @@ impl RustMixM3 {
             ]
             .spacing(6)
             .width(Length::FillPortion(1)),
-            column![
-                text(format!("Q · {:.2}", sel_node.q))
-                    .size(12)
-                    .color(text_muted),
-                slider(0.1_f64.ln()..=18.0_f64.ln(), sel_node.q.ln(), move |v| {
-                    Message::SetEqNodeQ(id, sel_idx, v.exp())
-                })
-                .step(0.02),
-            ]
-            .spacing(6)
-            .width(Length::FillPortion(1)),
-            column![
-                text(format!("Preamp · {:+.1} dB", eq.preamp_db))
-                    .size(12)
-                    .color(text_muted),
-                slider(-12.0..=12.0, eq.preamp_db, move |v| {
-                    Message::SetEqPreamp(id, v)
-                })
-                .step(0.5),
-            ]
-            .spacing(6)
-            .width(Length::FillPortion(1)),
         ]
-        .spacing(16)
-        .align_y(Vertical::Center);
+        .spacing(24);
 
-        let count_badge = container(
-            text(format!("{} / 12", eq.nodes.len()))
-                .size(12)
-                .color(on_sec_container),
-        )
-        .padding(Padding::from([6, 12]))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(sec_container)),
-            border: iced::border::rounded(999.0),
-            ..Default::default()
-        });
+        let advanced_eq_block: Element<'_, Message> = if self.show_eq_advanced {
+            let mut kind_row = Row::new().spacing(6);
+            for (kind, label) in FILTER_KINDS {
+                let active = sel_node.kind == kind;
+                let fg = if active { on_sec_container } else { text_muted };
+                kind_row = kind_row.push(
+                    button(text(label).size(11.5).color(fg))
+                        .padding(Padding::from([6, 12]))
+                        .style(move |_, _| button::Style {
+                            background: Some(Background::Color(if active {
+                                sec_container
+                            } else {
+                                pill_bg
+                            })),
+                            border: iced::border::rounded(999.0),
+                            ..Default::default()
+                        })
+                        .on_press(Message::SetEqNodeKind(id, sel_idx, kind)),
+                );
+            }
 
-        let add_btn = button(text("+ Add node").size(12.5).color(if can_add {
-            text_primary
+            let add_btn = button(text("+ Add band").size(12).color(if can_add {
+                text_primary
+            } else {
+                text_muted
+            }))
+            .padding(Padding::from([6, 12]))
+            .style(move |_, _| button::Style {
+                background: Some(Background::Color(pill_bg)),
+                border: iced::border::rounded(999.0),
+                ..Default::default()
+            });
+            let add_btn = if can_add {
+                add_btn.on_press(Message::AddEqNode(id))
+            } else {
+                add_btn
+            };
+
+            let delete_btn: Element<'_, Message> = if can_delete {
+                button(text("Delete").size(12).color(danger))
+                    .padding(Padding::from([6, 12]))
+                    .style(move |_, _| button::Style {
+                        background: Some(Background::Color(Color { a: 0.14, ..danger })),
+                        border: iced::border::rounded(999.0),
+                        ..Default::default()
+                    })
+                    .on_press(Message::DeleteEqNode(id, sel_idx))
+                    .into()
+            } else {
+                Space::with_width(0).into()
+            };
+
+            column![
+                row![
+                    toggler(sel_node.enabled)
+                        .label("Band enabled")
+                        .on_toggle(move |on| Message::ToggleEqNodeEnabled(id, sel_idx, on)),
+                    Space::with_width(Length::Fill),
+                    kind_row,
+                    add_btn,
+                    delete_btn,
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+                row![
+                    column![
+                        text(format!("Q · {:.2}", sel_node.q))
+                            .size(12)
+                            .color(text_muted),
+                        slider(0.1_f64.ln()..=18.0_f64.ln(), sel_node.q.ln(), move |v| {
+                            Message::SetEqNodeQ(id, sel_idx, v.exp())
+                        })
+                        .step(0.02),
+                    ]
+                    .spacing(6)
+                    .width(Length::FillPortion(1)),
+                    column![
+                        text(format!("Preamp · {:+.1} dB", eq.preamp_db))
+                            .size(12)
+                            .color(text_muted),
+                        slider(-12.0..=12.0, eq.preamp_db, move |v| {
+                            Message::SetEqPreamp(id, v)
+                        })
+                        .step(0.5),
+                    ]
+                    .spacing(6)
+                    .width(Length::FillPortion(1)),
+                ]
+                .spacing(24),
+            ]
+            .spacing(12)
+            .into()
         } else {
-            text_muted
-        }))
-        .padding(Padding::from([8, 14]))
-        .style(move |_, _| button::Style {
-            background: Some(Background::Color(pill_bg)),
-            border: iced::border::rounded(999.0),
-            ..Default::default()
-        });
-        let add_btn = if can_add {
-            add_btn.on_press(Message::AddEqNode(id))
-        } else {
-            add_btn
+            Space::with_height(0).into()
         };
+
+        let eq_more_btn = button(
+            text(if self.show_eq_advanced {
+                "Fewer options"
+            } else {
+                "More options"
+            })
+            .size(12)
+            .color(if self.show_eq_advanced {
+                on_sec_container
+            } else {
+                text_muted
+            }),
+        )
+        .padding(Padding::from([7, 14]))
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(if self.show_eq_advanced {
+                sec_container
+            } else {
+                pill_bg
+            })),
+            border: iced::border::rounded(999.0),
+            ..Default::default()
+        })
+        .on_press(Message::ToggleEqAdvanced);
 
         let eq_card = container(
             column![
                 row![
-                    text("Parametric EQ").size(18).color(text_primary),
-                    count_badge,
+                    text("Equalizer").size(18).color(text_primary),
                     Space::with_width(Length::Fill),
-                    add_btn,
+                    eq_more_btn,
                     toggler(eq.enabled)
                         .label(if eq.enabled { "On" } else { "Off" })
                         .on_toggle(move |on| Message::ToggleEqEnabled(id, on)),
                     button(text("Reset").size(12.5).color(text_primary))
-                        .padding(Padding::from([8, 16]))
+                        .padding(Padding::from([7, 14]))
                         .style(move |_, _| button::Style {
                             background: Some(Background::Color(pill_bg)),
                             border: iced::border::rounded(999.0),
@@ -272,8 +356,8 @@ impl RustMixM3 {
                 .align_y(Vertical::Center),
                 eq_canvas,
                 pills,
-                inspector_top,
-                inspector_sliders,
+                basic_sliders,
+                advanced_eq_block,
             ]
             .spacing(16),
         )
@@ -285,7 +369,7 @@ impl RustMixM3 {
             ..Default::default()
         });
 
-        // Spatial Audio & Playback Effects (restored from rustmix_core::effects)
+        // Spatial Audio & Effects (clean essential view + progressive disclosure)
         let fx = self.effects_state(id);
         let sp = fx.spatial;
         let vb = fx.volume_boost;
@@ -313,6 +397,99 @@ impl RustMixM3 {
                 .into()
         };
 
+        let fx_more_btn = button(
+            text(if self.show_fx_advanced {
+                "Fewer effects"
+            } else {
+                "More effects"
+            })
+            .size(12)
+            .color(if self.show_fx_advanced {
+                on_sec_container
+            } else {
+                text_muted
+            }),
+        )
+        .padding(Padding::from([7, 14]))
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(if self.show_fx_advanced {
+                sec_container
+            } else {
+                pill_bg
+            })),
+            border: iced::border::rounded(999.0),
+            ..Default::default()
+        })
+        .on_press(Message::ToggleFxAdvanced);
+
+        let advanced_fx_block: Element<'_, Message> = if self.show_fx_advanced {
+            column![
+                column![
+                    text(format!("Distance · {:.0}%", sp.distance * 100.0))
+                        .size(12.5)
+                        .color(text_muted),
+                    slider(0.0..=1.0, sp.distance, move |v| {
+                        Message::SetSpatialDistance(id, v)
+                    })
+                    .step(0.02),
+                ]
+                .spacing(6),
+                row![
+                    column![
+                        row![
+                            text("Volume Boost").size(15).color(text_primary),
+                            Space::with_width(Length::Fill),
+                            toggler(vb.enabled)
+                                .label(if vb.enabled { "On" } else { "Off" })
+                                .on_toggle(move |on| Message::ToggleVolumeBoost(id, on)),
+                        ]
+                        .align_y(Vertical::Center),
+                        text(format!("+{:.1} dB", vb.gain_db))
+                            .size(12)
+                            .color(text_muted),
+                        slider(0.0..=12.0, vb.gain_db, move |v| {
+                            Message::SetVolumeBoostDb(id, v)
+                        })
+                        .step(0.5),
+                    ]
+                    .spacing(6)
+                    .width(Length::FillPortion(1)),
+                    column![
+                        row![
+                            text("Smart Volume").size(15).color(text_primary),
+                            Space::with_width(Length::Fill),
+                            toggler(sv.enabled)
+                                .label(if sv.enabled { "On" } else { "Off" })
+                                .on_toggle(move |on| Message::ToggleSmartVolume(id, on)),
+                        ]
+                        .align_y(Vertical::Center),
+                        text(format!(
+                            "Amount {:.0}%  ·  Target {:.0} dBFS",
+                            sv.amount * 100.0,
+                            sv.normalize_db
+                        ))
+                        .size(12)
+                        .color(text_muted),
+                        slider(0.0..=1.0, sv.amount, move |v| {
+                            Message::SetSmartVolumeAmount(id, v)
+                        })
+                        .step(0.05),
+                        slider(-24.0..=0.0, sv.normalize_db, move |v| {
+                            Message::SetSmartVolumeTarget(id, v)
+                        })
+                        .step(1.0),
+                    ]
+                    .spacing(6)
+                    .width(Length::FillPortion(1)),
+                ]
+                .spacing(24),
+            ]
+            .spacing(16)
+            .into()
+        } else {
+            Space::with_height(0).into()
+        };
+
         let spatial_card = container(
             column![
                 row![
@@ -320,47 +497,34 @@ impl RustMixM3 {
                     Space::with_width(Length::Fill),
                     mode_btn("Headphone", SpatialMode::Headphone),
                     mode_btn("Speaker", SpatialMode::Speaker),
+                    fx_more_btn,
                     toggler(sp.enabled)
                         .label(if sp.enabled { "On" } else { "Off" })
                         .on_toggle(move |on| Message::ToggleSpatialEnabled(id, on)),
                 ]
                 .spacing(10)
                 .align_y(Vertical::Center),
-                row![
-                    column![
-                        text(format!(
-                            "Tuning · {} ({:+.0}%)",
-                            if sp.tuning < -0.1 {
-                                "Performance"
-                            } else if sp.tuning > 0.1 {
-                                "Immersion"
-                            } else {
-                                "Balanced"
-                            },
-                            sp.tuning * 100.0
-                        ))
-                        .size(12.5)
-                        .color(text_muted),
-                        slider(-1.0..=1.0, sp.tuning, move |v| {
-                            Message::SetSpatialTuning(id, v)
-                        })
-                        .step(0.05),
-                    ]
-                    .spacing(6)
-                    .width(Length::FillPortion(1)),
-                    column![
-                        text(format!("Distance · {:.0}%", sp.distance * 100.0))
-                            .size(12.5)
-                            .color(text_muted),
-                        slider(0.0..=1.0, sp.distance, move |v| {
-                            Message::SetSpatialDistance(id, v)
-                        })
-                        .step(0.02),
-                    ]
-                    .spacing(6)
-                    .width(Length::FillPortion(1)),
+                column![
+                    text(format!(
+                        "Tuning · {} ({:+.0}%)",
+                        if sp.tuning < -0.1 {
+                            "Performance"
+                        } else if sp.tuning > 0.1 {
+                            "Immersion"
+                        } else {
+                            "Balanced"
+                        },
+                        sp.tuning * 100.0
+                    ))
+                    .size(12.5)
+                    .color(text_muted),
+                    slider(-1.0..=1.0, sp.tuning, move |v| {
+                        Message::SetSpatialTuning(id, v)
+                    })
+                    .step(0.05),
                 ]
-                .spacing(24),
+                .spacing(6),
+                advanced_fx_block,
             ]
             .spacing(16),
         )
@@ -369,88 +533,6 @@ impl RustMixM3 {
         .style(move |_| container::Style {
             background: Some(Background::Color(card_bg)),
             border: iced::border::rounded(card_radius),
-            ..Default::default()
-        });
-
-        let dynamics_card = container(
-            row![
-                column![
-                    row![
-                        text("Volume Boost").size(16).color(text_primary),
-                        Space::with_width(Length::Fill),
-                        toggler(vb.enabled)
-                            .label(if vb.enabled { "On" } else { "Off" })
-                            .on_toggle(move |on| Message::ToggleVolumeBoost(id, on)),
-                    ]
-                    .align_y(Vertical::Center),
-                    text(format!("Makeup gain · +{:.1} dB", vb.gain_db))
-                        .size(12.5)
-                        .color(text_muted),
-                    slider(0.0..=12.0, vb.gain_db, move |v| {
-                        Message::SetVolumeBoostDb(id, v)
-                    })
-                    .step(0.5),
-                ]
-                .spacing(10)
-                .width(Length::FillPortion(1)),
-                column![
-                    row![
-                        text("Smart Volume").size(16).color(text_primary),
-                        Space::with_width(Length::Fill),
-                        toggler(sv.enabled)
-                            .label(if sv.enabled { "On" } else { "Off" })
-                            .on_toggle(move |on| Message::ToggleSmartVolume(id, on)),
-                    ]
-                    .align_y(Vertical::Center),
-                    row![
-                        column![
-                            text(format!("Amount · {:.0}%", sv.amount * 100.0))
-                                .size(12)
-                                .color(text_muted),
-                            slider(0.0..=1.0, sv.amount, move |v| {
-                                Message::SetSmartVolumeAmount(id, v)
-                            })
-                            .step(0.05),
-                        ]
-                        .spacing(6)
-                        .width(Length::FillPortion(1)),
-                        column![
-                            text(format!("Target · {:.0} dBFS", sv.normalize_db))
-                                .size(12)
-                                .color(text_muted),
-                            slider(-24.0..=0.0, sv.normalize_db, move |v| {
-                                Message::SetSmartVolumeTarget(id, v)
-                            })
-                            .step(1.0),
-                        ]
-                        .spacing(6)
-                        .width(Length::FillPortion(1)),
-                    ]
-                    .spacing(16),
-                ]
-                .spacing(10)
-                .width(Length::FillPortion(1)),
-            ]
-            .spacing(28),
-        )
-        .width(Length::Fill)
-        .padding(22)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(card_bg)),
-            border: iced::border::rounded(card_radius),
-            ..Default::default()
-        });
-
-        let dsp_note = container(
-            text("Settings are saved per channel and ready for real-time virtual audio routing (Phase 2).")
-                .size(12)
-                .color(text_muted),
-        )
-        .padding(Padding::from([10, 16]))
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pill_bg)),
-            border: iced::border::rounded(999.0),
             ..Default::default()
         });
 
@@ -472,13 +554,9 @@ impl RustMixM3 {
             column![
                 header,
                 Space::with_height(16),
-                spatial_card,
-                Space::with_height(16),
                 eq_card,
                 Space::with_height(16),
-                dynamics_card,
-                Space::with_height(12),
-                dsp_note,
+                spatial_card,
             ]
             .padding(24)
             .width(Length::Fill),
@@ -488,17 +566,93 @@ impl RustMixM3 {
         .into()
     }
 
-    /// Dedicated Microphone Voice & Noise Control screen — NO equalizer!
+    /// Dedicated Microphone screen with **LIVE Audio Reactor** and clean noise controls (NO EQ).
     fn view_mic(&self) -> Element<'_, Message> {
         let t = &self.tokens;
         let text_primary = ic(t.text_primary);
         let text_muted = ic(t.text_muted);
         let card_bg = ic(t.bg_card);
         let pill_bg = ic(t.bg_subtle);
+        let high_bg = ic(t.bg_surface_high);
+        let accent = ic(t.accent);
+        let danger = ic(t.danger);
         let card_radius = t.radius_card as f32;
         let (sec_container, on_sec_container) = self.pill_colors();
         let mic = &self.config.mic_dsp;
         let ch_color = channel_glyph(ChannelId::Mic);
+        let snap = &self.mic_snapshot;
+
+        // Live Audio Reactor card
+        let gate_pill_bg = if snap.gate_open {
+            sec_container
+        } else {
+            pill_bg
+        };
+        let gate_pill_text = if snap.gate_open {
+            on_sec_container
+        } else {
+            text_muted
+        };
+        let reactor_canvas = Canvas::new(MicReactorProgram {
+            snapshot: snap.clone(),
+            active_color: accent,
+            idle_color: Color {
+                a: 0.45,
+                ..text_muted
+            },
+            clip_color: danger,
+            track_color: high_bg,
+        })
+        .width(Length::Fill)
+        .height(104);
+
+        let status_text = if let Some(err) = &snap.error {
+            format!("Capture unavailable: {err}")
+        } else if snap.active {
+            format!(
+                "In {:+.0} dB  ·  Out {:+.0} dB  ·  Floor {:.0} dB",
+                snap.input_db.max(-60.0),
+                snap.output_db.max(-60.0),
+                snap.noise_floor_db.max(-60.0)
+            )
+        } else {
+            "Starting live microphone reactor…".to_string()
+        };
+
+        let reactor_card = container(
+            column![
+                row![
+                    text("Live Mic Reactor").size(16).color(text_primary),
+                    Space::with_width(Length::Fill),
+                    container(
+                        text(if snap.gate_open {
+                            "GATE OPEN"
+                        } else {
+                            "GATE CLOSED"
+                        })
+                        .size(11)
+                        .color(gate_pill_text),
+                    )
+                    .padding(Padding::from([5, 12]))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(gate_pill_bg)),
+                        border: iced::border::rounded(999.0),
+                        ..Default::default()
+                    }),
+                ]
+                .align_y(Vertical::Center),
+                reactor_canvas,
+                text(status_text).size(12).color(text_muted),
+            ]
+            .spacing(12),
+        )
+        .width(Length::Fill)
+        .padding(20)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(card_bg)),
+            border: iced::border::rounded(card_radius),
+            ..Default::default()
+        });
 
         let mut presets_row = Row::new().spacing(8);
         for p in MicPreset::builtins() {
@@ -511,7 +665,7 @@ impl RustMixM3 {
             };
             presets_row = presets_row.push(
                 button(text(p.name).size(12.5).color(fg))
-                    .padding(Padding::from([9, 16]))
+                    .padding(Padding::from([8, 16]))
                     .style(move |_, _| button::Style {
                         background: Some(Background::Color(if active {
                             sec_container
@@ -525,9 +679,154 @@ impl RustMixM3 {
             );
         }
 
-        let noise_card = container(
+        let adv_btn = button(
+            text(if self.show_mic_advanced {
+                "Hide advanced"
+            } else {
+                "Advanced"
+            })
+            .size(12)
+            .color(if self.show_mic_advanced {
+                on_sec_container
+            } else {
+                text_muted
+            }),
+        )
+        .padding(Padding::from([7, 14]))
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(if self.show_mic_advanced {
+                sec_container
+            } else {
+                pill_bg
+            })),
+            border: iced::border::rounded(999.0),
+            ..Default::default()
+        })
+        .on_press(Message::ToggleMicAdvanced);
+
+        let advanced_mic_block: Element<'_, Message> = if self.show_mic_advanced {
             column![
-                text("Noise Control").size(18).color(text_primary),
+                row![
+                    column![
+                        row![
+                            text("Impact & Click Reduction")
+                                .size(15)
+                                .color(text_primary),
+                            Space::with_width(Length::Fill),
+                            toggler(mic.impact_reduction.enabled)
+                                .label(if mic.impact_reduction.enabled {
+                                    "On"
+                                } else {
+                                    "Off"
+                                })
+                                .on_toggle(Message::ToggleMicImpactReduction),
+                        ]
+                        .align_y(Vertical::Center),
+                        text(format!(
+                            "Amount {:.0}%  ·  Sensitivity {:.0}%",
+                            mic.impact_reduction.amount * 100.0,
+                            mic.impact_reduction.sensitivity * 100.0
+                        ))
+                        .size(12)
+                        .color(text_muted),
+                        slider(
+                            0.0..=1.0,
+                            mic.impact_reduction.amount,
+                            Message::SetMicImpactReductionAmount,
+                        )
+                        .step(0.02),
+                        slider(
+                            0.0..=1.0,
+                            mic.impact_reduction.sensitivity,
+                            Message::SetMicImpactSensitivity,
+                        )
+                        .step(0.02),
+                    ]
+                    .spacing(6)
+                    .width(Length::FillPortion(1)),
+                    column![
+                        row![
+                            text("Voice Compressor").size(15).color(text_primary),
+                            Space::with_width(Length::Fill),
+                            toggler(mic.compressor.enabled)
+                                .label(if mic.compressor.enabled { "On" } else { "Off" })
+                                .on_toggle(Message::ToggleMicCompressor),
+                        ]
+                        .align_y(Vertical::Center),
+                        text(format!(
+                            "Threshold {:.0} dB · Ratio {:.1}:1 · Makeup {:+.1} dB",
+                            mic.compressor.threshold_db,
+                            mic.compressor.ratio,
+                            mic.compressor.makeup_gain_db
+                        ))
+                        .size(12)
+                        .color(text_muted),
+                        slider(
+                            -60.0..=0.0,
+                            mic.compressor.threshold_db,
+                            Message::SetMicCompThreshold,
+                        )
+                        .step(1.0),
+                        slider(1.0..=20.0, mic.compressor.ratio, Message::SetMicCompRatio)
+                            .step(0.5),
+                        slider(
+                            -12.0..=24.0,
+                            mic.compressor.makeup_gain_db,
+                            Message::SetMicCompMakeup,
+                        )
+                        .step(0.5),
+                    ]
+                    .spacing(6)
+                    .width(Length::FillPortion(1)),
+                ]
+                .spacing(24),
+                row![
+                    toggler(mic.noise_gate.auto_threshold)
+                        .label("Auto Gate Threshold")
+                        .on_toggle(Message::ToggleMicGateAuto),
+                    Space::with_width(Length::Fill),
+                    text(format!(
+                        "Gate {:.0} dBFS  ·  Range {:.0} dB",
+                        mic.noise_gate.threshold_db, mic.noise_gate.range_db
+                    ))
+                    .size(12)
+                    .color(text_muted),
+                ]
+                .align_y(Vertical::Center),
+                row![
+                    slider(
+                        -80.0..=0.0,
+                        mic.noise_gate.threshold_db,
+                        Message::SetMicGateThreshold,
+                    )
+                    .step(1.0),
+                    slider(
+                        -96.0..=0.0,
+                        mic.noise_gate.range_db,
+                        Message::SetMicGateRange
+                    )
+                    .step(1.0),
+                ]
+                .spacing(24),
+            ]
+            .spacing(16)
+            .into()
+        } else {
+            Space::with_height(0).into()
+        };
+
+        let controls_card = container(
+            column![
+                row![
+                    text("Noise Control").size(18).color(text_primary),
+                    Space::with_width(Length::Fill),
+                    toggler(mic.noise_gate.enabled)
+                        .label("Noise Gate")
+                        .on_toggle(Message::ToggleMicGate),
+                    adv_btn,
+                ]
+                .spacing(14)
+                .align_y(Vertical::Center),
                 row![
                     column![
                         row![
@@ -546,7 +845,7 @@ impl RustMixM3 {
                             "Intensity · {:.0}%",
                             mic.noise_cancellation.intensity * 100.0
                         ))
-                        .size(12.5)
+                        .size(12)
                         .color(text_muted),
                         slider(
                             0.0..=1.0,
@@ -555,7 +854,7 @@ impl RustMixM3 {
                         )
                         .step(0.02),
                     ]
-                    .spacing(8)
+                    .spacing(6)
                     .width(Length::FillPortion(1)),
                     column![
                         row![
@@ -574,7 +873,7 @@ impl RustMixM3 {
                             "Amount · {:.0}%",
                             mic.background_reduction.amount * 100.0
                         ))
-                        .size(12.5)
+                        .size(12)
                         .color(text_muted),
                         slider(
                             0.0..=1.0,
@@ -583,161 +882,18 @@ impl RustMixM3 {
                         )
                         .step(0.02),
                     ]
-                    .spacing(8)
+                    .spacing(6)
                     .width(Length::FillPortion(1)),
                 ]
                 .spacing(24),
                 column![
-                    row![
-                        text("Impact & Click Reduction")
-                            .size(15)
-                            .color(text_primary),
-                        Space::with_width(Length::Fill),
-                        toggler(mic.impact_reduction.enabled)
-                            .label(if mic.impact_reduction.enabled {
-                                "On"
-                            } else {
-                                "Off"
-                            })
-                            .on_toggle(Message::ToggleMicImpactReduction),
-                    ]
-                    .align_y(Vertical::Center),
-                    row![
-                        column![
-                            text(format!(
-                                "Amount · {:.0}%",
-                                mic.impact_reduction.amount * 100.0
-                            ))
-                            .size(12.5)
-                            .color(text_muted),
-                            slider(
-                                0.0..=1.0,
-                                mic.impact_reduction.amount,
-                                Message::SetMicImpactReductionAmount,
-                            )
-                            .step(0.02),
-                        ]
-                        .spacing(6)
-                        .width(Length::FillPortion(1)),
-                        column![
-                            text(format!(
-                                "Sensitivity · {:.0}%",
-                                mic.impact_reduction.sensitivity * 100.0
-                            ))
-                            .size(12.5)
-                            .color(text_muted),
-                            slider(
-                                0.0..=1.0,
-                                mic.impact_reduction.sensitivity,
-                                Message::SetMicImpactSensitivity,
-                            )
-                            .step(0.02),
-                        ]
-                        .spacing(6)
-                        .width(Length::FillPortion(1)),
-                    ]
-                    .spacing(24),
-                ]
-                .spacing(8),
-            ]
-            .spacing(20),
-        )
-        .width(Length::Fill)
-        .padding(22)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(card_bg)),
-            border: iced::border::rounded(card_radius),
-            ..Default::default()
-        });
-
-        let dynamics_card = container(
-            column![
-                text("Voice Dynamics").size(18).color(text_primary),
-                column![
                     text(format!("Input Gain · {:+.1} dB", mic.input_gain_db))
-                        .size(13)
+                        .size(12.5)
                         .color(text_muted),
                     slider(-24.0..=24.0, mic.input_gain_db, Message::SetMicInputGain).step(0.5),
                 ]
                 .spacing(6),
-                row![
-                    column![
-                        row![
-                            text("Noise Gate").size(15).color(text_primary),
-                            Space::with_width(Length::Fill),
-                            toggler(mic.noise_gate.auto_threshold)
-                                .label("Auto")
-                                .on_toggle(Message::ToggleMicGateAuto),
-                            toggler(mic.noise_gate.enabled)
-                                .label(if mic.noise_gate.enabled { "On" } else { "Off" })
-                                .on_toggle(Message::ToggleMicGate),
-                        ]
-                        .spacing(12)
-                        .align_y(Vertical::Center),
-                        text(format!(
-                            "Threshold · {:.0} dBFS",
-                            mic.noise_gate.threshold_db
-                        ))
-                        .size(12.5)
-                        .color(text_muted),
-                        slider(
-                            -80.0..=0.0,
-                            mic.noise_gate.threshold_db,
-                            Message::SetMicGateThreshold,
-                        )
-                        .step(1.0),
-                        text(format!("Range · {:.0} dB", mic.noise_gate.range_db))
-                            .size(12.5)
-                            .color(text_muted),
-                        slider(
-                            -96.0..=0.0,
-                            mic.noise_gate.range_db,
-                            Message::SetMicGateRange
-                        )
-                        .step(1.0),
-                    ]
-                    .spacing(8)
-                    .width(Length::FillPortion(1)),
-                    column![
-                        row![
-                            text("Voice Compressor").size(15).color(text_primary),
-                            Space::with_width(Length::Fill),
-                            toggler(mic.compressor.enabled)
-                                .label(if mic.compressor.enabled { "On" } else { "Off" })
-                                .on_toggle(Message::ToggleMicCompressor),
-                        ]
-                        .align_y(Vertical::Center),
-                        text(format!(
-                            "Threshold · {:.0} dBFS  ·  Ratio {:.1}:1",
-                            mic.compressor.threshold_db, mic.compressor.ratio
-                        ))
-                        .size(12.5)
-                        .color(text_muted),
-                        slider(
-                            -60.0..=0.0,
-                            mic.compressor.threshold_db,
-                            Message::SetMicCompThreshold,
-                        )
-                        .step(1.0),
-                        slider(1.0..=20.0, mic.compressor.ratio, Message::SetMicCompRatio)
-                            .step(0.5),
-                        text(format!(
-                            "Makeup Gain · {:+.1} dB",
-                            mic.compressor.makeup_gain_db
-                        ))
-                        .size(12.5)
-                        .color(text_muted),
-                        slider(
-                            -12.0..=24.0,
-                            mic.compressor.makeup_gain_db,
-                            Message::SetMicCompMakeup,
-                        )
-                        .step(0.5),
-                    ]
-                    .spacing(8)
-                    .width(Length::FillPortion(1)),
-                ]
-                .spacing(24),
+                advanced_mic_block,
             ]
             .spacing(18),
         )
@@ -758,7 +914,7 @@ impl RustMixM3 {
                     border: iced::border::rounded(5.0),
                     ..Default::default()
                 }),
-            text("Mic · Voice Processing").size(28).color(text_primary),
+            text("Mic").size(28).color(text_primary),
         ]
         .spacing(12)
         .align_y(Vertical::Center);
@@ -766,16 +922,12 @@ impl RustMixM3 {
         scrollable(
             column![
                 header,
-                Space::with_height(10),
-                text("Noise cancellation, background suppression, transient reduction, gate & compressor — no EQ on Mic.")
-                    .size(13)
-                    .color(text_muted),
-                Space::with_height(16),
+                Space::with_height(14),
+                reactor_card,
+                Space::with_height(14),
                 presets_row,
-                Space::with_height(16),
-                noise_card,
-                Space::with_height(16),
-                dynamics_card,
+                Space::with_height(14),
+                controls_card,
             ]
             .padding(24)
             .width(Length::Fill),
