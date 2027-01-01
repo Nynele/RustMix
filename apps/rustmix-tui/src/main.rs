@@ -279,6 +279,8 @@ enum ToggleAction {
 
 struct App {
     config: TuiConfig,
+    config_dirty: bool,
+    needs_redraw: bool,
     page: Page,
     selected_col: usize,
     open_device_menu: Option<ChannelId>,
@@ -398,6 +400,8 @@ impl App {
 
         Self {
             config,
+            config_dirty: false,
+            needs_redraw: true,
             page: Page::Mixer,
             selected_col: 0,
             open_device_menu: None,
@@ -436,7 +440,16 @@ impl App {
         let max = if ch == ChannelId::Master { 1.0 } else { 1.5 };
         self.config.channel_volumes.insert(ch, v.clamp(0.0, max));
         self.sync_bridge();
-        self.config.save();
+        // Flush to disk on drag release / idle instead of every mouse-move pixel.
+        self.config_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    fn flush_config_if_dirty(&mut self) {
+        if self.config_dirty {
+            self.config.save();
+            self.config_dirty = false;
+        }
     }
 
     fn toggle_mute(&mut self, ch: ChannelId) {
@@ -630,22 +643,29 @@ impl App {
                 } else {
                     (raw[i] * self.vol(*ch).min(1.0) * scale).clamp(0.0, 1.0)
                 };
-                self.peaks[i] = if target > self.peaks[i] {
+                let next = if target > self.peaks[i] {
                     target
                 } else {
                     (self.peaks[i] - 0.08).max(target)
                 };
+                if (next - self.peaks[i]).abs() > 0.008 {
+                    self.peaks[i] = next;
+                    self.needs_redraw = true;
+                }
             }
         }
-        if self.dragging_fader.is_none()
-            && self.last_refresh.elapsed() >= Duration::from_millis(1500)
-        {
-            self.refresh_audio();
+        if self.dragging_fader.is_none() {
+            self.flush_config_if_dirty();
+            if self.last_refresh.elapsed() >= Duration::from_millis(2500) {
+                self.refresh_audio();
+                self.needs_redraw = true;
+            }
         }
         if let Some((_, until)) = &self.status
             && Instant::now() >= *until
         {
             self.status = None;
+            self.needs_redraw = true;
         }
     }
 
@@ -788,6 +808,8 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.dragging_fader = None;
+                self.flush_config_if_dirty();
+                self.needs_redraw = true;
             }
             MouseEventKind::ScrollUp => {
                 if self.page == Page::Mixer {
@@ -943,14 +965,14 @@ fn render_navbar(f: &mut Frame<'_>, app: &mut App, area: Rect) {
         } else {
             Style::default().fg(MUTED)
         };
-        let label = format!(" {} {}  ", item.icon(), item.label(es));
+        let label = format!(" {} {} ", item.icon(), item.label(es));
         f.render_widget(Paragraph::new(label).style(style), r);
         app.hits.nav_rects.push((r, *item));
         let _ = idx;
     }
 
     let hint = Paragraph::new(Line::from(Span::styled(
-        "  q quit · mouse ok",
+        "  q quit · mouse",
         Style::default().fg(Color::Rgb(110, 96, 86)),
     )));
     f.render_widget(
@@ -1525,6 +1547,11 @@ fn render_device_popup(frame: &mut Frame<'_>, app: &mut App, area: Rect, ch: Cha
 }
 
 fn main() -> io::Result<()> {
+    // Prevent virtual_bridge eprintln! diagnostics from painting over the alternate screen.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("RUSTMIX_QUIET_STDERR", "1");
+    }
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -1535,19 +1562,35 @@ fn main() -> io::Result<()> {
 
     while !app.should_quit {
         app.tick();
-        terminal.draw(|f| render(f, &mut app))?;
+        if app.needs_redraw {
+            terminal.draw(|f| render(f, &mut app))?;
+            app.needs_redraw = false;
+        }
 
-        if event::poll(Duration::from_millis(33))? {
-            match event::read()? {
-                Event::Key(k) if k.kind == KeyEventKind::Press => {
-                    app.handle_key(k.code, k.modifiers);
+        if event::poll(Duration::from_millis(16))? {
+            loop {
+                match event::read()? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => {
+                        app.handle_key(k.code, k.modifiers);
+                        app.needs_redraw = true;
+                    }
+                    Event::Mouse(m) => {
+                        app.handle_mouse(m);
+                        app.needs_redraw = true;
+                    }
+                    Event::Resize(_, _) => {
+                        app.needs_redraw = true;
+                    }
+                    _ => {}
                 }
-                Event::Mouse(m) => app.handle_mouse(m),
-                _ => {}
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
             }
         }
     }
 
+    app.flush_config_if_dirty();
     app.shutdown();
     disable_raw_mode()?;
     execute!(

@@ -57,7 +57,9 @@ pub enum MicTestCmd {
 /// Append diagnostic lines to `%LOCALAPPDATA%\RustMix\logs\rustmix-winui.log`
 /// so bridge open/fail/recovery events are visible even in `windows_subsystem = "windows"` builds.
 fn bridge_log(msg: &str) {
-    eprintln!("{msg}");
+    if std::env::var_os("RUSTMIX_QUIET_STDERR").is_none() {
+        eprintln!("{msg}");
+    }
     let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"));
     let Some(base) = base else {
         return;
