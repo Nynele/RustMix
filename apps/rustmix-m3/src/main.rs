@@ -245,6 +245,10 @@ struct M3Config {
     excluded_playback_devices: Vec<String>,
     #[serde(default)]
     excluded_capture_devices: Vec<String>,
+    #[serde(default)]
+    channel_device_priority: HashMap<ChannelId, Vec<String>>,
+    #[serde(default)]
+    channel_excluded_devices: HashMap<ChannelId, Vec<String>>,
     #[serde(flatten)]
     extra: HashMap<String, serde_json::Value>,
 }
@@ -280,6 +284,8 @@ impl Default for M3Config {
             capture_priority: Vec::new(),
             excluded_playback_devices: Vec::new(),
             excluded_capture_devices: Vec::new(),
+            channel_device_priority: HashMap::new(),
+            channel_excluded_devices: HashMap::new(),
             extra: HashMap::new(),
         }
     }
@@ -326,6 +332,11 @@ enum Message {
     SelectDevice(ChannelId, String),
     ToggleDeviceMenu(ChannelId),
     CloseDeviceMenu,
+    // Custom M3 titlebar window actions
+    DragWindow,
+    MinimizeWindow,
+    ToggleMaximizeWindow,
+    CloseWindow,
     // EQ
     SelectEqNode(ChannelId, usize),
     ToggleEqEnabled(ChannelId, bool),
@@ -376,9 +387,10 @@ enum Message {
     ToggleLaunchAtStartup(bool),
     ToggleMinimizeToTray(bool),
     SetUpdateChannel(UpdateChannel),
-    // Device Manager (priority + exclusions)
-    MoveDevicePriority(bool, String, i32),
-    ToggleDeviceExcluded(bool, String),
+    // Device Manager (per-channel priority + exclusions)
+    SelectDeviceManagerChannel(ChannelId),
+    MoveDevicePriority(ChannelId, String, i32),
+    ToggleDeviceExcluded(ChannelId, String),
     // Themes / CSS editor
     SelectTheme(String),
     ToggleDarkMode(bool),
@@ -400,6 +412,7 @@ struct RustMixM3 {
     css_editor: text_editor::Content,
     page: Page,
     settings_category: SettingsCategory,
+    device_manager_channel: ChannelId,
     nav_pill_slot: Spring,
     mute_morph: [Spring; 6],
     mute_color: [Spring; 6],
@@ -475,6 +488,7 @@ impl Default for RustMixM3 {
             css_editor: text_editor::Content::with_text(&initial_css),
             page: Page::Mixer,
             settings_category: SettingsCategory::Home,
+            device_manager_channel: ChannelId::Game,
             nav_pill_slot: Spring::spatial(0.0),
             mute_morph,
             mute_color,
@@ -587,17 +601,23 @@ impl RustMixM3 {
         self.config.m3_eq.get(&id).cloned().unwrap_or_default()
     }
 
-    fn ordered_devices(&self, is_capture: bool) -> Vec<&AudioDevice> {
+    fn ordered_devices_for(&self, ch: ChannelId) -> Vec<&AudioDevice> {
+        let is_capture = ch == ChannelId::Mic;
         let source = if is_capture {
             &self.capture_devices
         } else {
             &self.devices
         };
-        let priority = if is_capture {
-            &self.config.capture_priority
-        } else {
-            &self.config.playback_priority
-        };
+        let priority = self.config.channel_device_priority.get(&ch).map_or_else(
+            || {
+                if is_capture {
+                    &self.config.capture_priority
+                } else {
+                    &self.config.playback_priority
+                }
+            },
+            Vec::as_slice,
+        );
         let mut list: Vec<&AudioDevice> = source
             .iter()
             .filter(|d| !is_rustmix_virtual_device(&d.name))
@@ -611,12 +631,18 @@ impl RustMixM3 {
         list
     }
 
-    fn is_device_excluded(&self, is_capture: bool, id: &str) -> bool {
-        let excluded = if is_capture {
-            &self.config.excluded_capture_devices
-        } else {
-            &self.config.excluded_playback_devices
-        };
+    fn is_device_excluded_for(&self, ch: ChannelId, id: &str) -> bool {
+        let is_capture = ch == ChannelId::Mic;
+        let excluded = self.config.channel_excluded_devices.get(&ch).map_or_else(
+            || {
+                if is_capture {
+                    &self.config.excluded_capture_devices
+                } else {
+                    &self.config.excluded_playback_devices
+                }
+            },
+            Vec::as_slice,
+        );
         excluded.iter().any(|x| x == id)
     }
 
@@ -794,14 +820,14 @@ impl RustMixM3 {
                 if name == CONFIGURE_DEVICES_LABEL {
                     self.page = Page::Settings;
                     self.settings_category = SettingsCategory::Audio;
+                    self.device_manager_channel = id;
                     self.nav_pill_slot
                         .set_target(nav_slot_index(Page::Settings) as f32);
                     self.last_meter_tick = Instant::now();
                     self.mic_reactor = None;
                     return Task::none();
                 }
-                let is_capture = id == ChannelId::Mic;
-                let list = self.ordered_devices(is_capture);
+                let list = self.ordered_devices_for(id);
                 if let Some(dev) = list
                     .into_iter()
                     .find(|d| d.name == name || compact_device_name(&d.name) == name)
@@ -820,6 +846,18 @@ impl RustMixM3 {
             }
             Message::CloseDeviceMenu => {
                 self.open_device_menu = None;
+            }
+            Message::DragWindow => {
+                return iced::window::get_latest().and_then(iced::window::drag);
+            }
+            Message::MinimizeWindow => {
+                return iced::window::get_latest().and_then(|id| iced::window::minimize(id, true));
+            }
+            Message::ToggleMaximizeWindow => {
+                return iced::window::get_latest().and_then(iced::window::toggle_maximize);
+            }
+            Message::CloseWindow => {
+                return iced::window::get_latest().and_then(iced::window::close);
             }
             Message::SelectEqNode(id, idx) => {
                 self.selected_eq_node.insert(id, idx);
@@ -1097,9 +1135,12 @@ impl RustMixM3 {
                 self.config.update_channel = ch;
                 self.config.save();
             }
-            Message::MoveDevicePriority(is_capture, dev_id, delta) => {
+            Message::SelectDeviceManagerChannel(ch) => {
+                self.device_manager_channel = ch;
+            }
+            Message::MoveDevicePriority(ch, dev_id, delta) => {
                 let mut ids: Vec<String> = self
-                    .ordered_devices(is_capture)
+                    .ordered_devices_for(ch)
                     .into_iter()
                     .map(|d| d.id.clone())
                     .collect();
@@ -1109,30 +1150,31 @@ impl RustMixM3 {
                         .min(ids.len().saturating_sub(1));
                     if target != pos {
                         ids.swap(pos, target);
-                        if is_capture {
-                            self.config.capture_priority = ids;
-                        } else {
-                            self.config.playback_priority = ids;
-                        }
+                        self.config.channel_device_priority.insert(ch, ids);
                         self.config.save();
                     }
                 }
             }
-            Message::ToggleDeviceExcluded(is_capture, dev_id) => {
-                let list = if is_capture {
-                    &mut self.config.excluded_capture_devices
-                } else {
-                    &mut self.config.excluded_playback_devices
-                };
-                if let Some(pos) = list.iter().position(|x| x == &dev_id) {
-                    list.remove(pos);
-                } else {
-                    list.push(dev_id.clone());
-                    // Clear selection on channels currently bound to this newly excluded device
-                    self.config.selected_devices.retain(|ch, sel| {
-                        let same_flow = (*ch == ChannelId::Mic) == is_capture;
-                        !(same_flow && sel == &dev_id)
+            Message::ToggleDeviceExcluded(ch, dev_id) => {
+                let is_capture = ch == ChannelId::Mic;
+                let entry = self
+                    .config
+                    .channel_excluded_devices
+                    .entry(ch)
+                    .or_insert_with(|| {
+                        if is_capture {
+                            self.config.excluded_capture_devices.clone()
+                        } else {
+                            self.config.excluded_playback_devices.clone()
+                        }
                     });
+                if let Some(pos) = entry.iter().position(|x| x == &dev_id) {
+                    entry.remove(pos);
+                } else {
+                    entry.push(dev_id.clone());
+                    if self.config.selected_devices.get(&ch) == Some(&dev_id) {
+                        self.config.selected_devices.remove(&ch);
+                    }
                 }
                 self.config.save();
             }
@@ -1242,7 +1284,79 @@ impl RustMixM3 {
         Task::none()
     }
 
+    fn view_titlebar(&self) -> Element<'_, Message> {
+        let t = &self.tokens;
+        let accent = ic(t.accent);
+        let text_primary = ic(t.text_primary);
+        let text_muted = ic(t.text_muted);
+        let danger = ic(t.danger);
+        let hover_bg = Color {
+            a: 0.10,
+            ..text_primary
+        };
+
+        let win_btn = |glyph: NavGlyph, is_close: bool, msg: Message| -> Element<'_, Message> {
+            let icon = Canvas::new(NavIconProgram {
+                glyph,
+                color: text_muted,
+            })
+            .width(12)
+            .height(12);
+            button(
+                container(icon)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(42)
+            .height(30)
+            .style(move |_, status| button::Style {
+                background: if matches!(status, button::Status::Hovered) {
+                    Some(Background::Color(if is_close { danger } else { hover_bg }))
+                } else {
+                    None
+                },
+                border: iced::border::rounded(999.0),
+                ..Default::default()
+            })
+            .on_press(msg)
+            .into()
+        };
+
+        let drag_area = mouse_area(
+            row![
+                Canvas::new(BrandMarkProgram { accent })
+                    .width(18)
+                    .height(18),
+                text("RustMix").size(12.5).color(text_muted),
+                Space::with_width(Length::Fill),
+            ]
+            .spacing(8)
+            .padding(Padding::from([0, 14]))
+            .height(Length::Fill)
+            .align_y(Vertical::Center),
+        )
+        .on_press(Message::DragWindow);
+
+        container(
+            row![
+                drag_area,
+                win_btn(NavGlyph::WinMin, false, Message::MinimizeWindow),
+                win_btn(NavGlyph::WinMax, false, Message::ToggleMaximizeWindow),
+                win_btn(NavGlyph::WinClose, true, Message::CloseWindow),
+            ]
+            .spacing(4)
+            .padding(Padding::from([4, 8]))
+            .align_y(Vertical::Center),
+        )
+        .width(Length::Fill)
+        .height(38)
+        .into()
+    }
+
     fn view(&self) -> Element<'_, Message> {
+        let titlebar = self.view_titlebar();
         let sidebar = self.view_sidebar();
         let body = match self.page {
             Page::Mixer => self.view_mixer(),
@@ -1251,14 +1365,21 @@ impl RustMixM3 {
         };
 
         let bg_surface = ic(self.tokens.bg_surface);
-        container(row![sidebar, body].spacing(0).height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(bg_surface)),
-                ..Default::default()
-            })
-            .into()
+        container(
+            column![
+                titlebar,
+                row![sidebar, body].spacing(0).height(Length::Fill)
+            ]
+            .spacing(0)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg_surface)),
+            ..Default::default()
+        })
+        .into()
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
@@ -1452,11 +1573,10 @@ impl RustMixM3 {
                 Page::Channel(ch_id)
             }));
 
-            let is_capture = ch_id == ChannelId::Mic;
-            let ordered = self.ordered_devices(is_capture);
+            let ordered = self.ordered_devices_for(ch_id);
             let visible: Vec<&AudioDevice> = ordered
                 .into_iter()
-                .filter(|d| !self.is_device_excluded(is_capture, &d.id))
+                .filter(|d| !self.is_device_excluded_for(ch_id, &d.id))
                 .collect();
             let selected_name = self
                 .config
@@ -1672,11 +1792,10 @@ impl RustMixM3 {
             .height(Length::Fill);
 
         if let Some(open_ch) = self.open_device_menu {
-            let is_capture = open_ch == ChannelId::Mic;
-            let ordered = self.ordered_devices(is_capture);
+            let ordered = self.ordered_devices_for(open_ch);
             let visible: Vec<&AudioDevice> = ordered
                 .into_iter()
-                .filter(|d| !self.is_device_excluded(is_capture, &d.id))
+                .filter(|d| !self.is_device_excluded_for(open_ch, &d.id))
                 .collect();
             let active_id = self
                 .config
@@ -1856,6 +1975,9 @@ enum NavGlyph {
     ChevronDown,
     ChevronUp,
     Check,
+    WinMin,
+    WinMax,
+    WinClose,
 }
 
 struct NavPillBackdrop {
@@ -1965,14 +2087,54 @@ impl canvas::Program<Message> for NavIconProgram {
                 );
             }
             NavGlyph::Settings => {
-                frame.stroke(&Path::circle(Point::new(9.0, 9.0), 4.6), st);
-                frame.stroke(&Path::circle(Point::new(9.0, 9.0), 1.8), st);
-                for (dx, dy) in [(0.0_f32, -7.0_f32), (0.0, 7.0), (-7.0, 0.0), (7.0, 0.0)] {
-                    frame.fill(
-                        &Path::circle(Point::new(9.0 + dx, 9.0 + dy), 1.3),
-                        self.color,
-                    );
-                }
+                // Real 8-tooth Material gear/cog wheel outline + inner bore
+                let cx = 9.0_f32;
+                let cy = 9.0_f32;
+                let r_outer = 7.4_f32;
+                let r_inner = 5.4_f32;
+                let teeth = 8usize;
+                let gear = Path::new(|b| {
+                    for i in 0..teeth {
+                        let base = (i as f32 / teeth as f32) * std::f32::consts::TAU;
+                        let step = std::f32::consts::TAU / (teeth as f32 * 4.0);
+                        let p0 = base - step * 1.1;
+                        let p1 = base - step * 0.55;
+                        let p2 = base + step * 0.55;
+                        let p3 = base + step * 1.1;
+                        let pt = |ang: f32, rad: f32| {
+                            Point::new(cx + ang.cos() * rad, cy + ang.sin() * rad)
+                        };
+                        if i == 0 {
+                            b.move_to(pt(p0, r_inner));
+                        } else {
+                            b.line_to(pt(p0, r_inner));
+                        }
+                        b.line_to(pt(p1, r_outer));
+                        b.line_to(pt(p2, r_outer));
+                        b.line_to(pt(p3, r_inner));
+                    }
+                    b.close();
+                });
+                frame.stroke(&gear, st);
+                frame.stroke(&Path::circle(Point::new(cx, cy), 2.3), st);
+            }
+            NavGlyph::WinMin => {
+                frame.stroke(&Path::line(Point::new(1.5, 6.0), Point::new(10.5, 6.0)), st);
+            }
+            NavGlyph::WinMax => {
+                let box_p =
+                    Path::rounded_rectangle(Point::new(1.5, 1.5), Size::new(9.0, 9.0), 1.5.into());
+                frame.stroke(&box_p, st);
+            }
+            NavGlyph::WinClose => {
+                frame.stroke(
+                    &Path::line(Point::new(2.0, 2.0), Point::new(10.0, 10.0)),
+                    st,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(10.0, 2.0), Point::new(2.0, 10.0)),
+                    st,
+                );
             }
             NavGlyph::ChevronDown => {
                 let p = Path::new(|b| {
@@ -2599,6 +2761,7 @@ fn main() -> iced::Result {
     .window_size(Size::new(1440.0, 800.0))
     .window(iced::window::Settings {
         min_size: Some(Size::new(1080.0, 640.0)),
+        decorations: false,
         icon: build_m3_window_icon(),
         ..Default::default()
     })
