@@ -62,6 +62,12 @@ const APP_CHANNELS: [ChannelId; 6] = [
     ChannelId::Mic,
 ];
 
+const CONFIGURE_DEVICES_LABEL: &str = "Configure devices…";
+
+fn is_rustmix_virtual_device(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("rustmix")
+}
+
 fn compact_device_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(start) = trimmed.find('(')
@@ -217,6 +223,14 @@ struct M3Config {
     minimize_to_tray: bool,
     #[serde(default)]
     update_channel: UpdateChannel,
+    #[serde(default)]
+    playback_priority: Vec<String>,
+    #[serde(default)]
+    capture_priority: Vec<String>,
+    #[serde(default)]
+    excluded_playback_devices: Vec<String>,
+    #[serde(default)]
+    excluded_capture_devices: Vec<String>,
     #[serde(flatten)]
     extra: HashMap<String, serde_json::Value>,
 }
@@ -248,6 +262,10 @@ impl Default for M3Config {
             launch_at_startup: false,
             minimize_to_tray: true,
             update_channel: UpdateChannel::Beta,
+            playback_priority: Vec::new(),
+            capture_priority: Vec::new(),
+            excluded_playback_devices: Vec::new(),
+            excluded_capture_devices: Vec::new(),
             extra: HashMap::new(),
         }
     }
@@ -342,6 +360,9 @@ enum Message {
     ToggleLaunchAtStartup(bool),
     ToggleMinimizeToTray(bool),
     SetUpdateChannel(UpdateChannel),
+    // Device Manager (priority + exclusions)
+    MoveDevicePriority(bool, String, i32),
+    ToggleDeviceExcluded(bool, String),
     // Themes / CSS editor
     SelectTheme(String),
     ToggleDarkMode(bool),
@@ -548,6 +569,39 @@ impl RustMixM3 {
         self.config.m3_eq.get(&id).cloned().unwrap_or_default()
     }
 
+    fn ordered_devices(&self, is_capture: bool) -> Vec<&AudioDevice> {
+        let source = if is_capture {
+            &self.capture_devices
+        } else {
+            &self.devices
+        };
+        let priority = if is_capture {
+            &self.config.capture_priority
+        } else {
+            &self.config.playback_priority
+        };
+        let mut list: Vec<&AudioDevice> = source
+            .iter()
+            .filter(|d| !is_rustmix_virtual_device(&d.name))
+            .collect();
+        list.sort_by_key(|d| {
+            priority
+                .iter()
+                .position(|id| id == &d.id)
+                .unwrap_or(usize::MAX)
+        });
+        list
+    }
+
+    fn is_device_excluded(&self, is_capture: bool, id: &str) -> bool {
+        let excluded = if is_capture {
+            &self.config.excluded_capture_devices
+        } else {
+            &self.config.excluded_playback_devices
+        };
+        excluded.iter().any(|x| x == id)
+    }
+
     fn effects_state(&self, id: ChannelId) -> ChannelEffects {
         self.config
             .channel_effects
@@ -717,16 +771,23 @@ impl RustMixM3 {
                 self.config.save();
             }
             Message::SelectDevice(id, name) => {
-                let list = if id == ChannelId::Mic {
-                    &self.capture_devices
-                } else {
-                    &self.devices
-                };
+                if name == CONFIGURE_DEVICES_LABEL {
+                    self.page = Page::Settings;
+                    self.settings_category = SettingsCategory::Audio;
+                    self.nav_pill_slot
+                        .set_target(nav_slot_index(Page::Settings) as f32);
+                    self.last_meter_tick = Instant::now();
+                    self.mic_reactor = None;
+                    return Task::none();
+                }
+                let is_capture = id == ChannelId::Mic;
+                let list = self.ordered_devices(is_capture);
                 if let Some(dev) = list
-                    .iter()
+                    .into_iter()
                     .find(|d| d.name == name || compact_device_name(&d.name) == name)
                 {
-                    self.config.selected_devices.insert(id, dev.id.clone());
+                    let dev_id = dev.id.clone();
+                    self.config.selected_devices.insert(id, dev_id);
                     self.config.save();
                 }
             }
@@ -1004,6 +1065,45 @@ impl RustMixM3 {
             }
             Message::SetUpdateChannel(ch) => {
                 self.config.update_channel = ch;
+                self.config.save();
+            }
+            Message::MoveDevicePriority(is_capture, dev_id, delta) => {
+                let mut ids: Vec<String> = self
+                    .ordered_devices(is_capture)
+                    .into_iter()
+                    .map(|d| d.id.clone())
+                    .collect();
+                if let Some(pos) = ids.iter().position(|x| x == &dev_id) {
+                    let target = pos
+                        .saturating_add_signed(delta as isize)
+                        .min(ids.len().saturating_sub(1));
+                    if target != pos {
+                        ids.swap(pos, target);
+                        if is_capture {
+                            self.config.capture_priority = ids;
+                        } else {
+                            self.config.playback_priority = ids;
+                        }
+                        self.config.save();
+                    }
+                }
+            }
+            Message::ToggleDeviceExcluded(is_capture, dev_id) => {
+                let list = if is_capture {
+                    &mut self.config.excluded_capture_devices
+                } else {
+                    &mut self.config.excluded_playback_devices
+                };
+                if let Some(pos) = list.iter().position(|x| x == &dev_id) {
+                    list.remove(pos);
+                } else {
+                    list.push(dev_id.clone());
+                    // Clear selection on channels currently bound to this newly excluded device
+                    self.config.selected_devices.retain(|ch, sel| {
+                        let same_flow = (*ch == ChannelId::Mic) == is_capture;
+                        !(same_flow && sel == &dev_id)
+                    });
+                }
                 self.config.save();
             }
             Message::SelectTheme(id) => {
@@ -1322,22 +1422,36 @@ impl RustMixM3 {
                 Page::Channel(ch_id)
             }));
 
-            let dev_list = if ch_id == ChannelId::Mic {
-                &self.capture_devices
-            } else {
-                &self.devices
-            };
-            let options: Vec<String> = dev_list
+            let is_capture = ch_id == ChannelId::Mic;
+            let ordered = self.ordered_devices(is_capture);
+            let visible: Vec<&AudioDevice> = ordered
+                .into_iter()
+                .filter(|d| !self.is_device_excluded(is_capture, &d.id))
+                .collect();
+            let mut options: Vec<String> = visible
                 .iter()
                 .map(|d| compact_device_name(&d.name))
                 .collect();
+            options.push(CONFIGURE_DEVICES_LABEL.to_string());
+
             let selected_name = self
                 .config
                 .selected_devices
                 .get(&ch_id)
-                .and_then(|saved_id| dev_list.iter().find(|d| &d.id == saved_id))
+                .and_then(|saved_id| visible.iter().find(|d| &d.id == saved_id))
                 .map(|d| compact_device_name(&d.name))
-                .or_else(|| options.first().cloned());
+                .or_else(|| visible.first().map(|d| compact_device_name(&d.name)));
+
+            let sec_container = if self.config.dark_mode {
+                Color::from_rgb8(0x52, 0x3A, 0x2A)
+            } else {
+                Color::from_rgb8(0xFF, 0xDC, 0xC6)
+            };
+            let on_sec_container = if self.config.dark_mode {
+                Color::from_rgb8(0xFF, 0xDF, 0xCC)
+            } else {
+                Color::from_rgb8(0x2F, 0x15, 0x00)
+            };
 
             let picker = pick_list(options, selected_name, move |name| {
                 Message::SelectDevice(ch_id, name)
@@ -1357,6 +1471,13 @@ impl RustMixM3 {
                 handle_color: text_muted,
                 background: Background::Color(pill_bg),
                 border: iced::border::rounded(999.0),
+            })
+            .menu_style(move |_| iced::widget::overlay::menu::Style {
+                text_color: text_primary,
+                background: Background::Color(high_bg),
+                border: iced::border::rounded(16.0),
+                selected_text_color: on_sec_container,
+                selected_background: Background::Color(sec_container),
             });
 
             let fader = Canvas::new(FaderProgram {

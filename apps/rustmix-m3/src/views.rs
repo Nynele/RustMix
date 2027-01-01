@@ -17,7 +17,7 @@ use rustmix_dsp::MicPreset;
 
 use super::mic_reactor::MicReactorSnapshot;
 use super::{
-    APP_CHANNELS, BrandMarkProgram, EqCurveProgram, Message, NavGlyph, NavIconProgram, RustMixM3,
+    BrandMarkProgram, EqCurveProgram, Message, NavGlyph, NavIconProgram, RustMixM3,
     SettingsCategory, UpdateChannel, channel_glyph, channel_label, compact_device_name,
     filter_short_label, ic, theme,
 };
@@ -1245,67 +1245,150 @@ impl RustMixM3 {
                 .into()
             }
             SettingsCategory::Audio => {
-                let mut assignments = Column::new().spacing(10);
-                for &ch in &APP_CHANNELS {
-                    let list = if ch == ChannelId::Mic {
-                        &self.capture_devices
-                    } else {
-                        &self.devices
-                    };
-                    let name = self
-                        .config
-                        .selected_devices
-                        .get(&ch)
-                        .and_then(|sid| list.iter().find(|d| &d.id == sid))
-                        .map_or_else(
-                            || "System default".to_string(),
-                            |d| compact_device_name(&d.name),
+                let build_section = |title: &'static str,
+                                     is_capture: bool|
+                 -> Element<'_, Message> {
+                    let ordered = self.ordered_devices(is_capture);
+                    let count = ordered.len();
+                    let mut rows = Column::new().spacing(10);
+                    if ordered.is_empty() {
+                        rows = rows.push(
+                            text("No hardware devices detected.")
+                                .size(13)
+                                .color(text_muted),
                         );
-                    assignments = assignments.push(
-                        row![
-                            text(channel_label(ch)).size(14).color(text_primary),
-                            Space::with_width(Length::Fill),
-                            text(name).size(13).color(text_muted),
-                        ]
-                        .align_y(Vertical::Center),
-                    );
-                }
+                    }
+                    for (idx, dev) in ordered.into_iter().enumerate() {
+                        let excluded = self.is_device_excluded(is_capture, &dev.id);
+                        let id_up = dev.id.clone();
+                        let id_down = dev.id.clone();
+                        let id_toggle = dev.id.clone();
+                        let priority_badge = container(
+                            text(format!("#{}", idx + 1)).size(11.5).color(if excluded {
+                                text_muted
+                            } else {
+                                on_sec_container
+                            }),
+                        )
+                        .padding(Padding::from([5, 10]))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(if excluded {
+                                pill_bg
+                            } else {
+                                sec_container
+                            })),
+                            border: iced::border::rounded(999.0),
+                            ..Default::default()
+                        });
 
-                let card = container(
-                    column![
-                        row![
-                            text(format!(
-                                "{} playback · {} capture endpoints detected",
-                                self.devices.len(),
-                                self.capture_devices.len()
-                            ))
-                            .size(14)
-                            .color(text_primary),
-                            Space::with_width(Length::Fill),
-                            button(text("Refresh devices").size(12.5).color(text_primary))
-                                .padding(Padding::from([9, 16]))
-                                .style(move |_, _| button::Style {
-                                    background: Some(Background::Color(pill_bg)),
-                                    border: iced::border::rounded(999.0),
-                                    ..Default::default()
-                                })
-                                .on_press(Message::RefreshAudio),
+                        let up_btn = button(text("↑").size(12.5).color(if idx == 0 {
+                            text_muted
+                        } else {
+                            text_primary
+                        }))
+                        .padding(Padding::from([6, 10]))
+                        .style(move |_, _| button::Style {
+                            background: Some(Background::Color(pill_bg)),
+                            border: iced::border::rounded(999.0),
+                            ..Default::default()
+                        });
+                        let up_btn = if idx > 0 {
+                            up_btn.on_press(Message::MoveDevicePriority(is_capture, id_up, -1))
+                        } else {
+                            up_btn
+                        };
+
+                        let down_btn = button(text("↓").size(12.5).color(if idx + 1 >= count {
+                            text_muted
+                        } else {
+                            text_primary
+                        }))
+                        .padding(Padding::from([6, 10]))
+                        .style(move |_, _| button::Style {
+                            background: Some(Background::Color(pill_bg)),
+                            border: iced::border::rounded(999.0),
+                            ..Default::default()
+                        });
+                        let down_btn = if idx + 1 < count {
+                            down_btn.on_press(Message::MoveDevicePriority(is_capture, id_down, 1))
+                        } else {
+                            down_btn
+                        };
+
+                        let excl_btn = button(
+                            text(if excluded { "Include" } else { "Exclude" })
+                                .size(12)
+                                .color(if excluded { on_sec_container } else { danger }),
+                        )
+                        .padding(Padding::from([6, 14]))
+                        .style(move |_, _| button::Style {
+                            background: Some(Background::Color(if excluded {
+                                sec_container
+                            } else {
+                                Color { a: 0.14, ..danger }
+                            })),
+                            border: iced::border::rounded(999.0),
+                            ..Default::default()
+                        })
+                        .on_press(Message::ToggleDeviceExcluded(is_capture, id_toggle));
+
+                        let label_col = column![
+                            text(compact_device_name(&dev.name))
+                                .size(14)
+                                .color(if excluded { text_muted } else { text_primary }),
+                            text(if excluded {
+                                "Excluded from mixer dropdowns"
+                            } else {
+                                dev.name.as_str()
+                            })
+                            .size(11.5)
+                            .color(text_muted),
                         ]
-                        .align_y(Vertical::Center),
-                        Space::with_height(6),
-                        assignments,
+                        .spacing(2)
+                        .width(Length::Fill);
+
+                        rows = rows.push(
+                            row![priority_badge, label_col, up_btn, down_btn, excl_btn]
+                                .spacing(10)
+                                .align_y(Vertical::Center),
+                        );
+                    }
+
+                    container(column![text(title).size(16).color(text_primary), rows,].spacing(14))
+                        .width(Length::Fill)
+                        .padding(22)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(card_bg)),
+                            border: iced::border::rounded(card_radius),
+                            ..Default::default()
+                        })
+                        .into()
+                };
+
+                column![
+                    row![
+                        back_bar("Device Manager"),
+                        Space::with_width(Length::Fill),
+                        button(text("Refresh devices").size(12.5).color(text_primary))
+                            .padding(Padding::from([9, 16]))
+                            .style(move |_, _| button::Style {
+                                background: Some(Background::Color(pill_bg)),
+                                border: iced::border::rounded(999.0),
+                                ..Default::default()
+                            })
+                            .on_press(Message::RefreshAudio),
                     ]
-                    .spacing(12),
-                )
-                .width(Length::Fill)
-                .padding(22)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(card_bg)),
-                    border: iced::border::rounded(card_radius),
-                    ..Default::default()
-                });
-
-                column![back_bar("Audio & Devices"), Space::with_height(16), card].into()
+                    .align_y(Vertical::Center),
+                    Space::with_height(8),
+                    text("Reorder connection priority (#1 first) or exclude devices from mixer dropdowns. RustMix virtual endpoints are hidden automatically.")
+                        .size(12.5)
+                        .color(text_muted),
+                    Space::with_height(16),
+                    build_section("Playback devices", false),
+                    Space::with_height(14),
+                    build_section("Microphone / capture devices", true),
+                ]
+                .into()
             }
             SettingsCategory::System => {
                 let mut ch_row = Row::new().spacing(8);
