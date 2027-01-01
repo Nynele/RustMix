@@ -24,6 +24,7 @@
 
 mod mic_reactor;
 mod motion;
+mod output_meter;
 #[allow(dead_code, clippy::many_single_char_names, clippy::doc_markdown)]
 #[path = "../../rustmix-winui/src/theme.rs"]
 mod theme;
@@ -47,6 +48,7 @@ use iced::{
 };
 use mic_reactor::{MicReactorHandle, MicReactorSnapshot};
 use motion::{Spring, lerp, lerp_color};
+use output_meter::OutputMeterHandle;
 use rustmix_audio::{
     AudioBackend, AudioDevice, AudioSession, WasapiThread, clean_display_name, is_system_session,
 };
@@ -422,6 +424,7 @@ struct RustMixM3 {
     open_device_menu: Option<ChannelId>,
     mic_reactor: Option<MicReactorHandle>,
     mic_snapshot: MicReactorSnapshot,
+    output_meter: OutputMeterHandle,
     audio: Option<WasapiThread>,
     devices: Vec<AudioDevice>,
     capture_devices: Vec<AudioDevice>,
@@ -498,6 +501,7 @@ impl Default for RustMixM3 {
             open_device_menu: None,
             mic_reactor: None,
             mic_snapshot: MicReactorSnapshot::default(),
+            output_meter: OutputMeterHandle::spawn(),
             audio,
             devices,
             capture_devices,
@@ -698,9 +702,10 @@ impl RustMixM3 {
             || self.mute_morph.iter().any(Spring::is_active)
             || self.mute_color.iter().any(Spring::is_active);
         let mic_active = self.page == Page::Channel(ChannelId::Mic);
+        let mixer_active = self.page == Page::Mixer;
         if springs_active {
             time::every(Duration::from_millis(16)).map(|_| Message::Tick)
-        } else if meters_active || mic_active {
+        } else if meters_active || mic_active || mixer_active {
             time::every(Duration::from_millis(33)).map(|_| Message::Tick)
         } else {
             Subscription::none()
@@ -765,7 +770,7 @@ impl RustMixM3 {
                     self.mic_snapshot = handle.snapshot();
                 }
 
-                let raw_peaks: [f32; 6] = [0.0; 6];
+                let raw_peaks: [f32; 6] = self.output_meter.read_peaks();
 
                 let mut changed = false;
                 for i in 0..6 {
