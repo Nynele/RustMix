@@ -2185,10 +2185,11 @@ impl RustMixWinUi {
     }
 
     fn settings_card(&self, content: View) -> Border {
+        let is_m3 = self.active_tokens.meter_style == theme::MeterStyle::Expressive;
         Border::new()
             .background(self.card_bg())
             .border_brush(self.card_border())
-            .border_thickness(1.0)
+            .border_thickness(if is_m3 { 0.0 } else { 1.0 })
             .corner_radius(self.active_tokens.radius_card)
             .padding(self.active_tokens.card_padding)
             .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -2368,8 +2369,20 @@ impl RustMixWinUi {
             .margin(windows_reactor::Thickness::new(0.0, 0.0, 0.0, bottom_gap))
             .background(bar_bg)
             .border_brush(badge)
-            .border_thickness(border_w)
-            .corner_radius(6.0)
+            .border_thickness(
+                if self.active_tokens.meter_style == theme::MeterStyle::Expressive {
+                    0.0
+                } else {
+                    border_w
+                },
+            )
+            .corner_radius(
+                if self.active_tokens.meter_style == theme::MeterStyle::Expressive {
+                    18.0
+                } else {
+                    6.0
+                },
+            )
             .padding(windows_reactor::Thickness::new(12.0, 0.0, 12.0, 0.0))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
@@ -2693,25 +2706,69 @@ impl RustMixWinUi {
                 let fader_w = MIXER_FADER_HIT_WIDTH;
                 let thumb_y = fader_y_from_pct_with_height(f64::from(vol_f32) * 100.0, meter_h);
                 // Follow the single user-selected accent color everywhere (logo, faders, EQ, tray).
+                let is_m3 = self.active_tokens.meter_style == theme::MeterStyle::Expressive;
                 let blue_fill = accent;
-                // Render the fader rail as a direct bare sibling Canvas matching meter_bar exactly
-                // so wrapping inside the Border hit-target never clips its top/bottom rounded caps.
-                let mut fader_rail_children = build_mixer_rail_base(0.0, meter_h, tick_y);
-                if let Some(seg) =
-                    compute_fader_fill_geometry(f64::from(vol_f32) * 100.0, meter_h, tick_y)
-                {
-                    fader_rail_children.push(render_capsule_segment(seg, blue_fill));
-                }
+                let rail_w = if is_m3 {
+                    self.active_tokens.meter_width
+                } else {
+                    MIXER_RAIL_WIDTH
+                };
+                let fader_rail_children = if is_m3 {
+                    let mut v = vec![
+                        Rectangle::new()
+                            .width(rail_w)
+                            .height(meter_h)
+                            .radius_x(rail_w * 0.5)
+                            .radius_y(rail_w * 0.5)
+                            .fill(to_winui_color(self.active_tokens.bg_surface_high))
+                            .canvas_left(0.0)
+                            .canvas_top(0.0)
+                            .into(),
+                    ];
+                    let fill_h = (meter_h - thumb_y).clamp(0.0, meter_h);
+                    if fill_h > 2.0 {
+                        let r = (rail_w * 0.5).min(fill_h * 0.5);
+                        v.push(
+                            Rectangle::new()
+                                .width(rail_w)
+                                .height(fill_h)
+                                .radius_x(r)
+                                .radius_y(r)
+                                .fill(if state.muted {
+                                    to_winui_color(self.active_tokens.meter_inactive)
+                                } else {
+                                    blue_fill
+                                })
+                                .canvas_left(0.0)
+                                .canvas_top(meter_h - fill_h)
+                                .into(),
+                        );
+                    }
+                    v
+                } else {
+                    // Render the Fluent fader rail as a direct bare sibling Canvas matching meter_bar.
+                    let mut v = build_mixer_rail_base(0.0, meter_h, tick_y);
+                    if let Some(seg) =
+                        compute_fader_fill_geometry(f64::from(vol_f32) * 100.0, meter_h, tick_y)
+                    {
+                        v.push(render_capsule_segment(seg, blue_fill));
+                    }
+                    v
+                };
                 let fader_rail = Canvas::new()
-                    .width(MIXER_RAIL_WIDTH)
+                    .width(rail_w)
                     .height(meter_h)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
                     .is_hit_test_visible(false)
                     .grid_column(0)
                     .children(fader_rail_children);
-                // Crisp rounded tick mark at 100% and draggable thumb knob (Ellipse for smooth AA circle).
-                let thumb_size = MIXER_FADER_THUMB_SIZE;
+                // Crisp rounded tick mark at 100% and tactile draggable thumb knob.
+                let thumb_size = if is_m3 {
+                    self.active_tokens.slider_thumb_size
+                } else {
+                    MIXER_FADER_THUMB_SIZE
+                };
                 let thumb_stroke = if f64::from(vol_f32) > 1.005 {
                     Color {
                         a: 255,
@@ -2719,8 +2776,24 @@ impl RustMixWinUi {
                         g: 192,
                         b: 205,
                     }
+                } else if is_m3 {
+                    to_winui_color(self.active_tokens.bg_surface)
                 } else {
                     blue_fill
+                };
+                let thumb_fill = if is_m3 {
+                    if state.muted {
+                        to_winui_color(self.active_tokens.text_muted)
+                    } else {
+                        blue_fill
+                    }
+                } else {
+                    Color {
+                        a: 255,
+                        r: 245,
+                        g: 247,
+                        b: 250,
+                    }
                 };
                 let fader_overlay_children: Vec<View> = vec![
                     build_mixer_rail_tick(
@@ -2731,14 +2804,9 @@ impl RustMixWinUi {
                     Ellipse::new()
                         .width(thumb_size)
                         .height(thumb_size)
-                        .fill(Color {
-                            a: 255,
-                            r: 245,
-                            g: 247,
-                            b: 250,
-                        })
+                        .fill(thumb_fill)
                         .stroke(thumb_stroke)
-                        .stroke_thickness(2.5)
+                        .stroke_thickness(if is_m3 { 3.0 } else { 2.5 })
                         .canvas_left((fader_w - thumb_size) * 0.5)
                         .canvas_top((thumb_y - thumb_size * 0.5).clamp(0.0, meter_h - thumb_size))
                         .into(),
@@ -2891,9 +2959,21 @@ impl RustMixWinUi {
                     } else {
                         self.card_border()
                     })
-                    .border_thickness(if is_drop_target { 2.0 } else { 1.0 })
+                    .border_thickness(if is_drop_target {
+                        2.0
+                    } else if self.active_tokens.meter_style == theme::MeterStyle::Expressive {
+                        0.0
+                    } else {
+                        1.0
+                    })
                     .corner_radius(self.active_tokens.radius_card)
-                    .padding(self.active_tokens.card_padding.min(18.0))
+                    .padding(
+                        if self.active_tokens.meter_style == theme::MeterStyle::Expressive {
+                            14.0
+                        } else {
+                            10.0
+                        },
+                    )
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .vertical_alignment(VerticalAlignment::Stretch)
                     .grid_column(i32::try_from(idx).unwrap_or(0))
@@ -3096,18 +3176,87 @@ impl RustMixWinUi {
                                                 .grid_column(0)
                                                 .into()
                                         },
-                                        Button::new()
-                                            .content(if state.muted {
-                                                self.config.language.tr("Muted", "Silenciado")
+                                        if self.active_tokens.meter_style
+                                            == theme::MeterStyle::Expressive
+                                        {
+                                            let danger = to_winui_color(self.active_tokens.danger);
+                                            let pill_bg = if state.muted {
+                                                danger
                                             } else {
-                                                self.config.language.tr("Mute", "Silenciar")
-                                            })
-                                            .vertical_alignment(VerticalAlignment::Center)
-                                            .on_click(ctx.message(Msg::ToggleMute(ch_id)))
-                                            .grid_column(2),
+                                                to_winui_color(self.active_tokens.bg_surface_high)
+                                            };
+                                            let pill_fg = if state.muted {
+                                                Color {
+                                                    a: 255,
+                                                    r: 255,
+                                                    g: 255,
+                                                    b: 255,
+                                                }
+                                            } else {
+                                                to_winui_color(self.active_tokens.text_primary)
+                                            };
+                                            View::from(
+                                                Border::new()
+                                                    .corner_radius(16.0)
+                                                    .padding(windows_reactor::Thickness::new(
+                                                        14.0, 6.0, 14.0, 6.0,
+                                                    ))
+                                                    .background(pill_bg)
+                                                    .vertical_alignment(VerticalAlignment::Center)
+                                                    .pointer_cursor(InputSystemCursorShape::Arrow)
+                                                    .on_pointer_pressed(ctx.callback(
+                                                        move |_: PointerEventInfo| {
+                                                            Msg::ToggleMute(ch_id)
+                                                        },
+                                                    ))
+                                                    .content(
+                                                        TextBlock::new()
+                                                            .text(if state.muted {
+                                                                self.config
+                                                                    .language
+                                                                    .tr("Muted", "Silenciado")
+                                                            } else {
+                                                                self.config
+                                                                    .language
+                                                                    .tr("Mute", "Silenciar")
+                                                            })
+                                                            .font_size(12.0)
+                                                            .foreground(pill_fg)
+                                                            .horizontal_alignment(
+                                                                HorizontalAlignment::Center,
+                                                            )
+                                                            .vertical_alignment(
+                                                                VerticalAlignment::Center,
+                                                            ),
+                                                    )
+                                                    .grid_column(2),
+                                            )
+                                        } else {
+                                            View::from(
+                                                Button::new()
+                                                    .content(if state.muted {
+                                                        self.config
+                                                            .language
+                                                            .tr("Muted", "Silenciado")
+                                                    } else {
+                                                        self.config.language.tr("Mute", "Silenciar")
+                                                    })
+                                                    .vertical_alignment(VerticalAlignment::Center)
+                                                    .on_click(ctx.message(Msg::ToggleMute(ch_id)))
+                                                    .grid_column(2),
+                                            )
+                                        },
                                     )),
                                 Rectangle::new()
-                                    .height(1.0)
+                                    .height(
+                                        if self.active_tokens.meter_style
+                                            == theme::MeterStyle::Expressive
+                                        {
+                                            0.0
+                                        } else {
+                                            1.0
+                                        },
+                                    )
                                     .fill(self.card_border())
                                     .horizontal_alignment(HorizontalAlignment::Stretch)
                                     .grid_row(4),
@@ -3119,9 +3268,30 @@ impl RustMixWinUi {
                                     .foreground(self.muted_text())
                                     .grid_row(5),
                                 Border::new()
-                                    .background(self.subtle_surface())
+                                    .background(
+                                        if self.active_tokens.meter_style
+                                            == theme::MeterStyle::Expressive
+                                        {
+                                            Color {
+                                                a: 0,
+                                                r: 0,
+                                                g: 0,
+                                                b: 0,
+                                            }
+                                        } else {
+                                            self.subtle_surface()
+                                        },
+                                    )
                                     .corner_radius(self.active_tokens.radius_control.min(18.0))
-                                    .padding(6.0)
+                                    .padding(
+                                        if self.active_tokens.meter_style
+                                            == theme::MeterStyle::Expressive
+                                        {
+                                            2.0
+                                        } else {
+                                            6.0
+                                        },
+                                    )
                                     .horizontal_alignment(HorizontalAlignment::Stretch)
                                     .vertical_alignment(VerticalAlignment::Stretch)
                                     .grid_row(6)
@@ -3135,6 +3305,18 @@ impl RustMixWinUi {
         let status_summary = format!("{} · {}", self.status, self.virtual_status);
 
         let mixer_root = Border::new()
+            .background(
+                if self.active_tokens.meter_style == theme::MeterStyle::Expressive {
+                    to_winui_color(self.active_tokens.bg_surface)
+                } else {
+                    Color {
+                        a: 0,
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                    }
+                },
+            )
             .padding(20.0)
             .pointer_cursor(InputSystemCursorShape::Arrow)
             .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -3165,26 +3347,48 @@ impl RustMixWinUi {
                                 Rectangle::new().width(0.0).height(0.0).into()
                             };
                             let refresh_btn = Border::new()
-                                .width(32.0)
-                                .height(32.0)
-                                .corner_radius(6.0)
-                                .background(if self.config.effective_theme() != ThemeMode::Light {
-                                    Color {
-                                        a: 26,
-                                        r: 255,
-                                        g: 255,
-                                        b: 255,
-                                    }
-                                } else {
-                                    Color {
-                                        a: 20,
-                                        r: 0,
-                                        g: 0,
-                                        b: 0,
-                                    }
-                                })
+                                .width(34.0)
+                                .height(34.0)
+                                .corner_radius(
+                                    if self.active_tokens.meter_style
+                                        == theme::MeterStyle::Expressive
+                                    {
+                                        17.0
+                                    } else {
+                                        6.0
+                                    },
+                                )
+                                .background(
+                                    if self.active_tokens.meter_style
+                                        == theme::MeterStyle::Expressive
+                                    {
+                                        to_winui_color(self.active_tokens.bg_subtle)
+                                    } else if self.config.effective_theme() != ThemeMode::Light {
+                                        Color {
+                                            a: 26,
+                                            r: 255,
+                                            g: 255,
+                                            b: 255,
+                                        }
+                                    } else {
+                                        Color {
+                                            a: 20,
+                                            r: 0,
+                                            g: 0,
+                                            b: 0,
+                                        }
+                                    },
+                                )
                                 .border_brush(self.card_border())
-                                .border_thickness(1.0)
+                                .border_thickness(
+                                    if self.active_tokens.meter_style
+                                        == theme::MeterStyle::Expressive
+                                    {
+                                        0.0
+                                    } else {
+                                        1.0
+                                    },
+                                )
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .pointer_cursor(InputSystemCursorShape::Arrow)
                                 .on_pointer_pressed(
@@ -4160,13 +4364,29 @@ impl RustMixWinUi {
                 b: 30,
             }
         };
+        let is_m3 = self.active_tokens.meter_style == theme::MeterStyle::Expressive;
         let trigger = Border::new()
-            .height(32.0)
-            .corner_radius(6.0)
-            .border_thickness(if is_open { 1.5 } else { 1.0 })
+            .height(if is_m3 { 36.0 } else { 32.0 })
+            .corner_radius(if is_m3 { 18.0 } else { 6.0 })
+            .border_thickness(if is_m3 {
+                if is_open { 1.5 } else { 0.0 }
+            } else if is_open {
+                1.5
+            } else {
+                1.0
+            })
             .border_brush(border_col)
-            .background(bg)
-            .padding(windows_reactor::Thickness::new(10.0, 0.0, 9.0, 0.0))
+            .background(if is_m3 {
+                to_winui_color(self.active_tokens.bg_subtle)
+            } else {
+                bg
+            })
+            .padding(windows_reactor::Thickness::new(
+                if is_m3 { 14.0 } else { 10.0 },
+                0.0,
+                if is_m3 { 12.0 } else { 9.0 },
+                0.0,
+            ))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .pointer_cursor(InputSystemCursorShape::Arrow)
             .on_pointer_pressed(ctx.callback(move |_: PointerEventInfo| {
@@ -9912,16 +10132,30 @@ impl Component for RustMixWinUi {
 
         let sidebar_bg_slide = Border::new()
             .width(if self.pane_open { 200.0 } else { 52.0 })
-            .background(Color {
-                a: 255,
-                r: nav_bg.r,
-                g: nav_bg.g,
-                b: nav_bg.b,
-            })
+            .background(
+                if self.active_tokens.meter_style == theme::MeterStyle::Expressive {
+                    to_winui_color(self.active_tokens.bg_surface_container)
+                } else {
+                    Color {
+                        a: 255,
+                        r: nav_bg.r,
+                        g: nav_bg.g,
+                        b: nav_bg.b,
+                    }
+                },
+            )
             .corner_radius(CornerRadius {
                 top_left: 0.0,
-                top_right: 12.0,
-                bottom_right: 0.0,
+                top_right: if self.active_tokens.meter_style == theme::MeterStyle::Expressive {
+                    24.0
+                } else {
+                    12.0
+                },
+                bottom_right: if self.active_tokens.meter_style == theme::MeterStyle::Expressive {
+                    24.0
+                } else {
+                    0.0
+                },
                 bottom_left: 0.0,
             })
             .is_hit_test_visible(false)
@@ -9978,6 +10212,14 @@ impl Component for RustMixWinUi {
                                 }
                             };
                             // True GPU-composited WinUI 3 Composition transitions (60fps, zero rebuild/flash).
+                            let pill_r = if self.active_tokens.meter_style
+                                == theme::MeterStyle::Expressive
+                            {
+                                19.0
+                            } else {
+                                6.0
+                            };
+                            let mot_ms = self.active_tokens.motion_duration_ms;
                             let sliding_pills = Canvas::new()
                                 .is_hit_test_visible(false)
                                 .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -9986,21 +10228,33 @@ impl Component for RustMixWinUi {
                                     Border::new()
                                         .width(if self.pane_open { 184.0 } else { 36.0 })
                                         .height(38.0)
-                                        .corner_radius(6.0)
+                                        .corner_radius(pill_r)
                                         .background(hover_bg)
                                         .is_hit_test_visible(false)
                                         .translation(0.0, hover_y)
-                                        .translation_transition(Duration::from_millis(180))
+                                        .translation_transition(Duration::from_millis(
+                                            if self.active_tokens.reduced_motion {
+                                                0
+                                            } else {
+                                                mot_ms
+                                            },
+                                        ))
                                         .opacity(if hover_idx.is_some() { 1.0 } else { 0.0 })
                                         .opacity_transition(Duration::from_millis(130)),
                                     Border::new()
                                         .width(if self.pane_open { 184.0 } else { 36.0 })
                                         .height(38.0)
-                                        .corner_radius(6.0)
+                                        .corner_radius(pill_r)
                                         .background(nav_selected_bg)
                                         .is_hit_test_visible(false)
                                         .translation(0.0, selected_y)
-                                        .translation_transition(Duration::from_millis(210))
+                                        .translation_transition(Duration::from_millis(
+                                            if self.active_tokens.reduced_motion {
+                                                0
+                                            } else {
+                                                mot_ms + 30
+                                            },
+                                        ))
                                         .opacity(if selected_idx.is_some() { 1.0 } else { 0.0 })
                                         .opacity_transition(Duration::from_millis(150)),
                                 ));
