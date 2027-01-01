@@ -39,8 +39,8 @@ use iced::widget::{
     text_editor, text_input, toggler,
 };
 use iced::{
-    Background, Border, Color, Element, Length, Padding, Point, Rectangle, Size, Subscription,
-    Task, Theme, time,
+    Background, Color, Element, Length, Padding, Point, Rectangle, Size, Subscription, Task, Theme,
+    time,
 };
 use rustmix_audio::{
     AudioBackend, AudioDevice, AudioSession, WasapiThread, clean_display_name, is_system_session,
@@ -57,6 +57,18 @@ const APP_CHANNELS: [ChannelId; 6] = [
     ChannelId::Aux,
     ChannelId::Mic,
 ];
+
+fn compact_device_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(start) = trimmed.find('(')
+        && let Some(end) = trimmed.rfind(')')
+        && end > start + 1
+    {
+        let inner = trimmed[start + 1..end].trim();
+        return inner.chars().take(18).collect();
+    }
+    trimmed.chars().take(18).collect()
+}
 
 fn filter_short_label(kind: FilterKind) -> &'static str {
     match kind {
@@ -521,7 +533,10 @@ impl RustMixM3 {
                 } else {
                     &self.devices
                 };
-                if let Some(dev) = list.iter().find(|d| d.name == name) {
+                if let Some(dev) = list
+                    .iter()
+                    .find(|d| d.name == name || compact_device_name(&d.name) == name)
+                {
                     self.config.selected_devices.insert(id, dev.id.clone());
                     self.config.save();
                 }
@@ -704,42 +719,61 @@ impl RustMixM3 {
 
     fn view_sidebar(&self) -> Element<'_, Message> {
         let t = &self.tokens;
-        let nav_bg = ic(t.bg_surface_container);
+        let is_dark = self.config.dark_mode;
         let accent = ic(t.accent);
         let text_primary = ic(t.text_primary);
         let text_muted = ic(t.text_muted);
-        let active_pill_bg = Color { a: 0.28, ..accent };
-
-        let nav_btn = |label: &'static str, target: Page| -> Element<'_, Message> {
-            let selected = self.page == target;
-            button(
-                text(label)
-                    .size(14)
-                    .color(if selected { accent } else { text_primary }),
-            )
-            .width(Length::Fill)
-            .padding(Padding::from([11, 18]))
-            .style(move |_, status| {
-                let bg = if selected {
-                    Some(Background::Color(active_pill_bg))
-                } else if matches!(status, button::Status::Hovered) {
-                    Some(Background::Color(Color {
-                        a: 0.08,
-                        ..text_primary
-                    }))
-                } else {
-                    None
-                };
-                button::Style {
-                    background: bg,
-                    text_color: text_primary,
-                    border: iced::border::rounded(22.0),
-                    ..Default::default()
-                }
-            })
-            .on_press(Message::Navigate(target))
-            .into()
+        // MD3 spec: active navigation rail item uses secondary-container + on-secondary-container
+        let sec_container = if is_dark {
+            Color::from_rgb8(0x52, 0x3A, 0x2A)
+        } else {
+            Color::from_rgb8(0xFF, 0xDC, 0xC6)
         };
+        let on_sec_container = if is_dark {
+            Color::from_rgb8(0xFF, 0xDF, 0xCC)
+        } else {
+            Color::from_rgb8(0x2F, 0x15, 0x00)
+        };
+
+        let nav_btn =
+            |label: &'static str, target: Page, glyph: NavGlyph| -> Element<'_, Message> {
+                let selected = self.page == target;
+                let fg = if selected {
+                    on_sec_container
+                } else {
+                    text_muted
+                };
+                let icon = Canvas::new(NavIconProgram { glyph, color: fg })
+                    .width(18)
+                    .height(18);
+                button(
+                    row![icon, text(label).size(14).color(fg)]
+                        .spacing(12)
+                        .align_y(Vertical::Center),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([14, 18]))
+                .style(move |_, status| {
+                    let bg = if selected {
+                        Some(Background::Color(sec_container))
+                    } else if matches!(status, button::Status::Hovered) {
+                        Some(Background::Color(Color {
+                            a: 0.08,
+                            ..text_primary
+                        }))
+                    } else {
+                        None
+                    };
+                    button::Style {
+                        background: bg,
+                        text_color: fg,
+                        border: iced::border::rounded(999.0),
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::Navigate(target))
+                .into()
+            };
 
         let brand = row![
             container(Space::with_width(0).height(0))
@@ -750,50 +784,38 @@ impl RustMixM3 {
                     border: iced::border::rounded(6.0),
                     ..Default::default()
                 }),
-            text("RustMix").size(20).color(text_primary),
+            text("RustMix").size(22).color(text_primary),
         ]
-        .spacing(10)
+        .spacing(12)
         .align_y(Vertical::Center);
 
         let top = column![
-            container(brand).padding(Padding::from([8, 12])),
-            Space::with_height(14),
-            nav_btn("Mixer", Page::Mixer),
-            nav_btn("Game", Page::Channel(ChannelId::Game)),
-            nav_btn("Chat", Page::Channel(ChannelId::Chat)),
-            nav_btn("Media", Page::Channel(ChannelId::Media)),
-            nav_btn("Aux", Page::Channel(ChannelId::Aux)),
-            nav_btn("Mic", Page::Channel(ChannelId::Mic)),
+            container(brand).padding(Padding::from([10, 14])),
+            Space::with_height(16),
+            nav_btn("Mixer", Page::Mixer, NavGlyph::Mixer),
+            nav_btn("Game", Page::Channel(ChannelId::Game), NavGlyph::Game),
+            nav_btn("Chat", Page::Channel(ChannelId::Chat), NavGlyph::Chat),
+            nav_btn("Media", Page::Channel(ChannelId::Media), NavGlyph::Media),
+            nav_btn("Aux", Page::Channel(ChannelId::Aux), NavGlyph::Aux),
+            nav_btn("Mic", Page::Channel(ChannelId::Mic), NavGlyph::Mic),
         ]
         .spacing(4);
 
-        let bottom = column![
-            text("Material 3 · Iced").size(11).color(text_muted),
-            Space::with_height(6),
-            nav_btn("Settings", Page::Settings),
-        ]
-        .spacing(4);
+        let bottom = column![nav_btn("Settings", Page::Settings, NavGlyph::Settings)].spacing(4);
 
+        // MD3 Expanded Navigation Rail sits directly on `surface` (elevation 0, zero box)
         container(
             column![top, Space::with_height(Length::Fill), bottom]
                 .height(Length::Fill)
-                .padding(12),
+                .padding(Padding {
+                    top: 18.0,
+                    right: 8.0,
+                    bottom: 20.0,
+                    left: 16.0,
+                }),
         )
-        .width(204)
+        .width(216)
         .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(nav_bg)),
-            border: Border {
-                radius: iced::border::Radius {
-                    top_left: 0.0,
-                    top_right: 26.0,
-                    bottom_right: 26.0,
-                    bottom_left: 0.0,
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        })
         .into()
     }
 
@@ -822,15 +844,13 @@ impl RustMixM3 {
             .on_press(Message::RefreshAudio);
 
         let header = row![
-            text("Mixer")
-                .size(t.font_size_title as f32)
-                .color(text_primary),
+            text("Mixer").size(28).color(text_primary),
             Space::with_width(Length::Fill),
             refresh_btn,
         ]
         .align_y(Vertical::Center);
 
-        let mut cols = Row::new().spacing(14).height(Length::Fill);
+        let mut cols = Row::new().spacing(16).height(Length::Fill);
 
         for &ch_id in &APP_CHANNELS {
             let idx = channel_index(ch_id);
@@ -873,24 +893,27 @@ impl RustMixM3 {
             } else {
                 &self.devices
             };
-            let options: Vec<String> = dev_list.iter().map(|d| d.name.clone()).collect();
+            let options: Vec<String> = dev_list
+                .iter()
+                .map(|d| compact_device_name(&d.name))
+                .collect();
             let selected_name = self
                 .config
                 .selected_devices
                 .get(&ch_id)
                 .and_then(|saved_id| dev_list.iter().find(|d| &d.id == saved_id))
-                .map(|d| d.name.clone())
+                .map(|d| compact_device_name(&d.name))
                 .or_else(|| options.first().cloned());
 
             let picker = pick_list(options, selected_name, move |name| {
                 Message::SelectDevice(ch_id, name)
             })
             .placeholder("Select device")
-            .text_size(12.0)
+            .text_size(11.5)
             .width(Length::Fill)
             .padding(Padding {
                 top: 9.0,
-                right: 26.0,
+                right: 24.0,
                 bottom: 9.0,
                 left: 12.0,
             })
@@ -899,7 +922,7 @@ impl RustMixM3 {
                 placeholder_color: text_muted,
                 handle_color: text_muted,
                 background: Background::Color(pill_bg),
-                border: iced::border::rounded(18.0),
+                border: iced::border::rounded(999.0),
             });
 
             let fader = Canvas::new(FaderProgram {
@@ -911,7 +934,6 @@ impl RustMixM3 {
                 surface_bg: card_bg,
                 text_muted,
                 rail_w: t.meter_width as f32,
-                thumb_d: t.slider_thumb_size as f32,
                 cache: &self.fader_cache[idx],
             })
             .width(42)
@@ -943,7 +965,7 @@ impl RustMixM3 {
             .align_x(Horizontal::Center);
 
             let pct_label = text(format!("{:.0}%", vol * 100.0))
-                .size(14.5)
+                .size(22)
                 .wrapping(text::Wrapping::None)
                 .color(if vol > 1.005 && !muted {
                     accent
@@ -953,14 +975,14 @@ impl RustMixM3 {
 
             let mute_btn = button(
                 text(if muted { "Muted" } else { "Mute" })
-                    .size(12.5)
+                    .size(13.0)
                     .wrapping(text::Wrapping::None)
                     .align_x(Horizontal::Center)
                     .width(Length::Fill)
                     .color(if muted { Color::WHITE } else { text_primary }),
             )
             .width(Length::Fill)
-            .padding(Padding::from([9, 12]))
+            .padding(Padding::from([11, 14]))
             .style(move |_, status| button::Style {
                 background: Some(Background::Color(if muted {
                     danger
@@ -970,7 +992,8 @@ impl RustMixM3 {
                     pill_bg
                 })),
                 text_color: if muted { Color::WHITE } else { text_primary },
-                border: iced::border::rounded(999.0),
+                // M3 Expressive shape morph: full-round at rest, squarer (14px) when toggled muted
+                border: iced::border::rounded(if muted { 14.0 } else { 999.0 }),
                 ..Default::default()
             })
             .on_press(Message::ToggleMute(ch_id));
@@ -1409,6 +1432,103 @@ impl RustMixM3 {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum NavGlyph {
+    Mixer,
+    Game,
+    Chat,
+    Media,
+    Aux,
+    Mic,
+    Settings,
+}
+
+struct NavIconProgram {
+    glyph: NavGlyph,
+    color: Color,
+}
+
+impl canvas::Program<Message> for NavIconProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let st = Stroke::default().with_color(self.color).with_width(1.7);
+        match self.glyph {
+            NavGlyph::Mixer => {
+                for (x, hy) in [(4.0_f32, 6.0_f32), (9.0, 12.0), (14.0, 8.0)] {
+                    frame.stroke(&Path::line(Point::new(x, 2.5), Point::new(x, 15.5)), st);
+                    frame.fill(&Path::circle(Point::new(x, hy), 2.1), self.color);
+                }
+            }
+            NavGlyph::Game => {
+                let body =
+                    Path::rounded_rectangle(Point::new(2.0, 5.0), Size::new(14.0, 9.0), 4.0.into());
+                frame.stroke(&body, st);
+                frame.stroke(&Path::line(Point::new(5.5, 9.5), Point::new(8.5, 9.5)), st);
+                frame.stroke(&Path::line(Point::new(7.0, 8.0), Point::new(7.0, 11.0)), st);
+                frame.fill(&Path::circle(Point::new(12.5, 9.0), 1.3), self.color);
+            }
+            NavGlyph::Chat => {
+                let bubble = Path::rounded_rectangle(
+                    Point::new(2.5, 3.0),
+                    Size::new(13.0, 10.0),
+                    3.5.into(),
+                );
+                frame.stroke(&bubble, st);
+                frame.stroke(
+                    &Path::line(Point::new(5.5, 13.0), Point::new(4.5, 16.0)),
+                    st,
+                );
+            }
+            NavGlyph::Media => {
+                let tri = Path::new(|b| {
+                    b.move_to(Point::new(5.5, 3.5));
+                    b.line_to(Point::new(14.5, 9.0));
+                    b.line_to(Point::new(5.5, 14.5));
+                    b.close();
+                });
+                frame.stroke(&tri, st);
+            }
+            NavGlyph::Aux => {
+                frame.stroke(&Path::circle(Point::new(9.0, 9.0), 6.0), st);
+                frame.fill(&Path::circle(Point::new(9.0, 9.0), 2.2), self.color);
+            }
+            NavGlyph::Mic => {
+                let cap =
+                    Path::rounded_rectangle(Point::new(6.2, 2.0), Size::new(5.6, 9.0), 2.8.into());
+                frame.stroke(&cap, st);
+                frame.stroke(
+                    &Path::line(Point::new(9.0, 13.5), Point::new(9.0, 16.0)),
+                    st,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(6.0, 16.0), Point::new(12.0, 16.0)),
+                    st,
+                );
+            }
+            NavGlyph::Settings => {
+                frame.stroke(&Path::circle(Point::new(9.0, 9.0), 4.6), st);
+                frame.stroke(&Path::circle(Point::new(9.0, 9.0), 1.8), st);
+                for (dx, dy) in [(0.0_f32, -7.0_f32), (0.0, 7.0), (-7.0, 0.0), (7.0, 0.0)] {
+                    frame.fill(
+                        &Path::circle(Point::new(9.0 + dx, 9.0 + dy), 1.3),
+                        self.color,
+                    );
+                }
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
 struct FaderProgram<'a> {
     id: ChannelId,
     volume: f32,
@@ -1418,7 +1538,6 @@ struct FaderProgram<'a> {
     surface_bg: Color,
     text_muted: Color,
     rail_w: f32,
-    thumb_d: f32,
     cache: &'a canvas::Cache,
 }
 
@@ -1433,7 +1552,7 @@ impl canvas::Program<Message> for FaderProgram<'_> {
         cursor: Cursor,
     ) -> (canvas::event::Status, Option<Message>) {
         let h = bounds.height.max(1.0);
-        let pad = self.thumb_d * 0.5;
+        let pad = 16.0;
         let usable = (h - pad * 2.0).max(1.0);
         let y_to_vol = |y: f32| -> f32 {
             let norm = (1.0 - (y - pad) / usable).clamp(0.0, 1.0);
@@ -1471,7 +1590,7 @@ impl canvas::Program<Message> for FaderProgram<'_> {
 
     fn draw(
         &self,
-        _state: &Self::State,
+        dragging: &Self::State,
         renderer: &iced::Renderer,
         _theme: &Theme,
         bounds: Rectangle,
@@ -1482,44 +1601,67 @@ impl canvas::Program<Message> for FaderProgram<'_> {
             .draw(renderer, bounds.size(), |frame: &mut Frame| {
                 let w = bounds.width;
                 let h = bounds.height.max(1.0);
-                let rail_w = self.rail_w.clamp(8.0, 18.0);
-                let pad = self.thumb_d * 0.5;
+                // Authentic Material 3 Expressive vertical slider:
+                // 16px thick rounded tracks + 6px gap + horizontal capsule bar handle + stop dot
+                let rail_w = self.rail_w.clamp(12.0, 18.0);
+                let pad = 16.0;
                 let usable = (h - pad * 2.0).max(1.0);
                 let cx = w * 0.5;
                 let norm = (self.volume / 1.5).clamp(0.0, 1.0);
-                let thumb_y = pad + (1.0 - norm) * usable;
+                let handle_y = pad + (1.0 - norm) * usable;
+                let gap = 7.0;
+                let active_color = if self.muted {
+                    self.text_muted
+                } else {
+                    self.accent
+                };
 
-                // Thick rounded M3 Expressive track
-                let track = Path::rounded_rectangle(
-                    Point::new(cx - rail_w * 0.5, pad),
-                    Size::new(rail_w, usable),
-                    (rail_w * 0.5).into(),
-                );
-                frame.fill(&track, self.track_bg);
-
-                // Active fill from bottom to thumb
-                let fill_h = (pad + usable - thumb_y).max(0.0);
-                if fill_h > 1.0 {
-                    let fill = Path::rounded_rectangle(
-                        Point::new(cx - rail_w * 0.5, thumb_y),
-                        Size::new(rail_w, fill_h),
-                        (rail_w * 0.5).into(),
+                // Inactive track (top segment above handle gap)
+                let top_h = (handle_y - gap - pad).max(0.0);
+                if top_h > 4.0 {
+                    let top_track = Path::rounded_rectangle(
+                        Point::new(cx - rail_w * 0.5, pad),
+                        Size::new(rail_w, top_h),
+                        iced::border::Radius {
+                            top_left: rail_w * 0.5,
+                            top_right: rail_w * 0.5,
+                            bottom_right: 4.0,
+                            bottom_left: 4.0,
+                        },
                     );
+                    frame.fill(&top_track, self.track_bg);
+                    // Signature M3 Expressive stop indicator dot at max end
                     frame.fill(
-                        &fill,
-                        if self.muted {
-                            self.text_muted
-                        } else {
-                            self.accent
+                        &Path::circle(Point::new(cx, pad + rail_w * 0.5), 2.1),
+                        Color {
+                            a: 0.72,
+                            ..active_color
                         },
                     );
                 }
 
-                // 100% subtle tick mark
+                // Active track (bottom segment below handle gap)
+                let bot_y = handle_y + gap;
+                let bot_h = (pad + usable - bot_y).max(0.0);
+                if bot_h > 4.0 {
+                    let bot_track = Path::rounded_rectangle(
+                        Point::new(cx - rail_w * 0.5, bot_y),
+                        Size::new(rail_w, bot_h),
+                        iced::border::Radius {
+                            top_left: 4.0,
+                            top_right: 4.0,
+                            bottom_right: rail_w * 0.5,
+                            bottom_left: rail_w * 0.5,
+                        },
+                    );
+                    frame.fill(&bot_track, active_color);
+                }
+
+                // 100% subtle unity notch beside the track
                 let tick_y = pad + (1.0 - 1.0 / 1.5) * usable;
                 let tick = Path::line(
-                    Point::new(cx - rail_w * 0.85, tick_y),
-                    Point::new(cx + rail_w * 0.85, tick_y),
+                    Point::new(cx - rail_w * 0.5 - 6.0, tick_y),
+                    Point::new(cx - rail_w * 0.5 - 2.0, tick_y),
                 );
                 frame.stroke(
                     &tick,
@@ -1531,22 +1673,16 @@ impl canvas::Program<Message> for FaderProgram<'_> {
                         .with_width(1.5),
                 );
 
-                // Tactile large M3 Expressive thumb
-                let thumb = Path::circle(Point::new(cx, thumb_y), self.thumb_d * 0.5);
-                frame.fill(
-                    &thumb,
-                    if self.muted {
-                        self.text_muted
-                    } else {
-                        self.accent
-                    },
+                // Signature M3 Expressive horizontal capsule handle (morphs wider while dragging)
+                let handle_w = if *dragging { 38.0 } else { 34.0 };
+                let handle_h = if *dragging { 6.0 } else { 5.0 };
+                let handle = Path::rounded_rectangle(
+                    Point::new(cx - handle_w * 0.5, handle_y - handle_h * 0.5),
+                    Size::new(handle_w, handle_h),
+                    (handle_h * 0.5).into(),
                 );
-                frame.stroke(
-                    &thumb,
-                    Stroke::default()
-                        .with_color(self.surface_bg)
-                        .with_width(3.0),
-                );
+                frame.fill(&handle, active_color);
+                let _ = self.surface_bg;
             });
         vec![geo]
     }
