@@ -1,0 +1,20 @@
+[package]
+name = "rustmix-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ultra-lightweight terminal UI for RustMix powered by ratatui + crossterm with full mouse slider support."
+
+[dependencies]
+rustmix-core.workspace = true
+rustmix-audio.workspace = true
+rustmix-dsp.workspace = true
+rustmix-virtual = { path = "../../crates/rustmix-virtual" }
+ratatui = "0.29"
+crossterm = "0.28"
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
