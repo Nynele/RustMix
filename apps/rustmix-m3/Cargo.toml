@@ -1,0 +1,18 @@
+[package]
+name = "rustmix-m3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure Rust Material 3 Expressive frontend for RustMix powered by Iced (zero WinUI)."
+
+[dependencies]
+rustmix-core.workspace = true
+rustmix-audio.workspace = true
+rustmix-dsp.workspace = true
+iced = { version = "0.13.1", default-features = false, features = ["wgpu", "tiny-skia", "fira-sans", "canvas", "tokio"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

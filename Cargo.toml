@@ -8,6 +8,7 @@ members = [
   "crates/rustmix-virtual",
   "apps/rustmix",
   "apps/rustmix-winui",
+  "apps/rustmix-m3",
 ]
 
 [workspace.package]
