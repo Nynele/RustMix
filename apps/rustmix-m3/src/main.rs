@@ -1899,7 +1899,6 @@ impl RustMixM3 {
         let t = &self.tokens;
         let text_primary = ic(t.text_primary);
         let text_muted = ic(t.text_muted);
-        let danger = ic(t.danger);
         let hover_bg = Color {
             a: 0.10,
             ..text_primary
@@ -1908,7 +1907,7 @@ impl RustMixM3 {
         let win_btn = |glyph: NavGlyph, is_close: bool, msg: Message| -> Element<'_, Message> {
             let icon = Canvas::new(NavIconProgram {
                 glyph,
-                color: text_muted,
+                color: text_primary,
             })
             .width(12)
             .height(12);
@@ -1919,15 +1918,19 @@ impl RustMixM3 {
                     .align_x(Horizontal::Center)
                     .align_y(Vertical::Center),
             )
-            .width(42)
-            .height(30)
+            .width(40)
+            .height(28)
             .style(move |_, status| button::Style {
                 background: if matches!(status, button::Status::Hovered) {
-                    Some(Background::Color(if is_close { danger } else { hover_bg }))
+                    Some(Background::Color(if is_close {
+                        Color::from_rgba8(0xC4, 0x2B, 0x1C, 0.90)
+                    } else {
+                        hover_bg
+                    }))
                 } else {
                     None
                 },
-                border: iced::border::rounded(999.0),
+                border: iced::border::rounded(8.0),
                 ..Default::default()
             })
             .on_press(msg)
@@ -2438,7 +2441,9 @@ impl RustMixM3 {
 
             let morph_t = self.mute_morph[idx].value;
             let color_t = self.mute_color[idx].value;
-            let mute_radius = lerp(32.0, 14.0, morph_t.clamp(0.0, 1.15)).clamp(12.0, 32.0);
+            let color_animating = self.mute_color[idx].is_active();
+            // Real visible pill height is ~40px (max radius 20px), so morph 20 -> 10 with zero dead zone.
+            let mute_radius = lerp(20.0, 10.0, morph_t);
             let mute_bg = lerp_color(pill_bg, danger, color_t);
             let mute_text = lerp_color(text_primary, Color::WHITE, color_t);
             let mute_btn = button(
@@ -2454,11 +2459,12 @@ impl RustMixM3 {
                 .color(mute_text),
             )
             .width(Length::Fill)
-            .padding(Padding::from([11, 14]))
+            .height(40)
+            .padding(Padding::from([0, 14]))
             .style(move |_, status| button::Style {
                 background: Some(Background::Color(
-                    if !muted && matches!(status, button::Status::Hovered) {
-                        Color { a: 0.9, ..high_bg }
+                    if !muted && !color_animating && matches!(status, button::Status::Hovered) {
+                        high_bg
                     } else {
                         mute_bg
                     },
@@ -3023,21 +3029,36 @@ impl canvas::Program<Message> for NavIconProgram {
                 frame.stroke(&Path::circle(Point::new(cx, cy), 2.3), st);
             }
             NavGlyph::WinMin => {
-                frame.stroke(&Path::line(Point::new(1.5, 6.0), Point::new(10.5, 6.0)), st);
+                let win_st = Stroke::default()
+                    .with_color(self.color)
+                    .with_width(1.25)
+                    .with_line_cap(canvas::LineCap::Round);
+                frame.stroke(
+                    &Path::line(Point::new(2.0, 6.0), Point::new(10.0, 6.0)),
+                    win_st,
+                );
             }
             NavGlyph::WinMax => {
+                let win_st = Stroke::default()
+                    .with_color(self.color)
+                    .with_width(1.2)
+                    .with_line_cap(canvas::LineCap::Round);
                 let box_p =
-                    Path::rounded_rectangle(Point::new(1.5, 1.5), Size::new(9.0, 9.0), 1.5.into());
-                frame.stroke(&box_p, st);
+                    Path::rounded_rectangle(Point::new(2.0, 2.0), Size::new(8.0, 8.0), 1.2.into());
+                frame.stroke(&box_p, win_st);
             }
             NavGlyph::WinClose => {
+                let win_st = Stroke::default()
+                    .with_color(self.color)
+                    .with_width(1.3)
+                    .with_line_cap(canvas::LineCap::Round);
                 frame.stroke(
-                    &Path::line(Point::new(2.0, 2.0), Point::new(10.0, 10.0)),
-                    st,
+                    &Path::line(Point::new(2.5, 2.5), Point::new(9.5, 9.5)),
+                    win_st,
                 );
                 frame.stroke(
-                    &Path::line(Point::new(10.0, 2.0), Point::new(2.0, 10.0)),
-                    st,
+                    &Path::line(Point::new(9.5, 2.5), Point::new(2.5, 9.5)),
+                    win_st,
                 );
             }
             NavGlyph::ChevronDown => {
