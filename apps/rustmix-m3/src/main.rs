@@ -378,7 +378,6 @@ enum Message {
     // Custom M3 titlebar window actions
     DragWindow,
     MinimizeWindow,
-    ToggleMaximizeWindow,
     CloseWindow,
     // EQ
     SelectEqNode(ChannelId, usize),
@@ -1331,9 +1330,6 @@ impl RustMixM3 {
             Message::MinimizeWindow => {
                 return iced::window::get_latest().and_then(|id| iced::window::minimize(id, true));
             }
-            Message::ToggleMaximizeWindow => {
-                return iced::window::get_latest().and_then(iced::window::toggle_maximize);
-            }
             Message::CloseWindow => {
                 // Gracefully detach virtual USB/IP ports before exit so usbaudio.sys never wedges.
                 if let Some(mut host) = self.virtual_host.take() {
@@ -1918,19 +1914,24 @@ impl RustMixM3 {
                     .align_x(Horizontal::Center)
                     .align_y(Vertical::Center),
             )
-            .width(40)
-            .height(28)
+            .width(30)
+            .height(30)
             .style(move |_, status| button::Style {
                 background: if matches!(status, button::Status::Hovered) {
                     Some(Background::Color(if is_close {
-                        Color::from_rgba8(0xC4, 0x2B, 0x1C, 0.90)
+                        Color::from_rgba8(0xC4, 0x2B, 0x1C, 0.92)
                     } else {
                         hover_bg
+                    }))
+                } else if is_close {
+                    Some(Background::Color(Color {
+                        a: 0.06,
+                        ..text_primary
                     }))
                 } else {
                     None
                 },
-                border: iced::border::rounded(8.0),
+                border: iced::border::rounded(999.0),
                 ..Default::default()
             })
             .on_press(msg)
@@ -1958,11 +1959,10 @@ impl RustMixM3 {
             row![
                 drag_area,
                 win_btn(NavGlyph::WinMin, false, Message::MinimizeWindow),
-                win_btn(NavGlyph::WinMax, false, Message::ToggleMaximizeWindow),
                 win_btn(NavGlyph::WinClose, true, Message::CloseWindow),
             ]
-            .spacing(4)
-            .padding(Padding::from([4, 8]))
+            .spacing(6)
+            .padding(Padding::from([4, 12]))
             .align_y(Vertical::Center),
         )
         .width(Length::Fill)
@@ -2196,18 +2196,28 @@ impl RustMixM3 {
         let card_radius = t.radius_card as f32;
 
         let lang = self.config.language;
+        let sec_container_hdr = if self.config.dark_mode {
+            Color::from_rgb8(0x52, 0x3A, 0x2A)
+        } else {
+            Color::from_rgb8(0xFF, 0xDC, 0xC6)
+        };
+        let on_sec_hdr = if self.config.dark_mode {
+            Color::from_rgb8(0xFF, 0xDF, 0xCC)
+        } else {
+            Color::from_rgb8(0x2F, 0x15, 0x00)
+        };
         let refresh_btn = button(
             text(lang.tr("Refresh", "Actualizar"))
-                .size(12.5)
-                .color(text_primary),
+                .size(13.0)
+                .color(on_sec_hdr),
         )
-        .padding(Padding::from([9, 18]))
+        .padding(Padding::from([10, 20]))
         .style(move |_, status| button::Style {
             background: Some(Background::Color(match status {
-                button::Status::Hovered => high_bg,
-                _ => pill_bg,
+                button::Status::Hovered => sec_container_hdr,
+                _ => high_bg,
             })),
-            text_color: text_primary,
+            text_color: on_sec_hdr,
             border: iced::border::rounded(999.0),
             ..Default::default()
         })
@@ -2215,7 +2225,7 @@ impl RustMixM3 {
 
         let header = row![
             text(lang.tr("Mixer", "Mezclador"))
-                .size(28)
+                .size(32)
                 .color(text_primary),
             Space::with_width(Length::Fill),
             refresh_btn,
@@ -2888,7 +2898,6 @@ enum NavGlyph {
     ChevronUp,
     Check,
     WinMin,
-    WinMax,
     WinClose,
 }
 
@@ -3039,15 +3048,6 @@ impl canvas::Program<Message> for NavIconProgram {
                     &Path::line(Point::new(2.0, 6.0), Point::new(10.0, 6.0)),
                     win_st,
                 );
-            }
-            NavGlyph::WinMax => {
-                let win_st = Stroke::default()
-                    .with_color(self.color)
-                    .with_width(1.2)
-                    .with_line_cap(canvas::LineCap::Round);
-                let box_p =
-                    Path::rounded_rectangle(Point::new(2.0, 2.0), Size::new(8.0, 8.0), 1.2.into());
-                frame.stroke(&box_p, win_st);
             }
             NavGlyph::WinClose => {
                 let win_st = Stroke::default()
@@ -3716,9 +3716,10 @@ fn main() -> iced::Result {
     )
     .theme(RustMixM3::theme)
     .subscription(RustMixM3::subscription)
-    .window_size(Size::new(1440.0, 800.0))
+    .window_size(Size::new(1080.0, 768.0))
     .window(iced::window::Settings {
-        min_size: Some(Size::new(1080.0, 640.0)),
+        size: Size::new(1080.0, 768.0),
+        resizable: false,
         decorations: false,
         transparent: false,
         icon: build_m3_window_icon(),
