@@ -7,6 +7,7 @@
 //!   clip/mute — zero dot-matrix / Nothing dots, zero decorative left vertical bars).
 //! - Built-in CSS-subset theme engine shared with `rustmix-winui/src/theme.rs`.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
 #![allow(
     clippy::assigning_clones,
     clippy::cast_possible_truncation,
@@ -32,6 +33,9 @@ mod system;
 #[path = "../../rustmix-winui/src/theme.rs"]
 mod theme;
 mod views;
+#[allow(dead_code, clippy::while_float, clippy::chunks_exact_to_as_chunks)]
+#[path = "../../rustmix/src/virtual_bridge.rs"]
+mod virtual_bridge;
 
 use std::collections::HashMap;
 use std::fs;
@@ -58,7 +62,9 @@ use rustmix_audio::{
 };
 use rustmix_core::{ChannelEffects, ChannelId, EqBand, FilterKind, ParametricEq, SpatialMode};
 use rustmix_dsp::{MicDspConfig, MicPreset, ParametricEqProcessor, log_frequency_axis};
+use rustmix_virtual::{BridgeControlsState, VirtualAudioHost};
 use serde::{Deserialize, Serialize};
+use virtual_bridge::{DspHookControls, start_virtual_host_deferred_with_controls};
 
 const APP_CHANNELS: [ChannelId; 6] = [
     ChannelId::Master,
@@ -468,6 +474,8 @@ struct RustMixM3 {
     mic_reactor: Option<MicReactorHandle>,
     mic_snapshot: MicReactorSnapshot,
     output_meter: OutputMeterHandle,
+    virtual_host: Option<VirtualAudioHost>,
+    dsp_controls: Option<DspHookControls>,
     audio: Option<WasapiThread>,
     devices: Vec<AudioDevice>,
     capture_devices: Vec<AudioDevice>,
@@ -529,6 +537,90 @@ impl Default for RustMixM3 {
         for sess in &sessions {
             let _ = app_icons::extract_exe_icon(&mut app_icon_cache, &sess.app_path);
         }
+
+        // Start the real virtual audio bridge (RustMix - Game/Chat/Media/Aux/Mic -> physical)
+        // with persisted gains/mutes/EQ/effects applied BEFORE the first sample mixes.
+        let pref_out = config
+            .selected_devices
+            .get(&ChannelId::Master)
+            .or_else(|| config.selected_devices.get(&ChannelId::Game))
+            .map(String::as_str);
+        let pref_mic = config
+            .selected_devices
+            .get(&ChannelId::Mic)
+            .map(String::as_str);
+        let bridge_ch_order = [
+            ChannelId::Game,
+            ChannelId::Chat,
+            ChannelId::Media,
+            ChannelId::Aux,
+            ChannelId::Mic,
+        ];
+        let initial_controls = BridgeControlsState {
+            channel_gains: std::array::from_fn(|i| {
+                config
+                    .channel_volumes
+                    .get(&bridge_ch_order[i])
+                    .copied()
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 2.0)
+            }),
+            channel_mutes: std::array::from_fn(|i| {
+                config
+                    .channel_mutes
+                    .get(&bridge_ch_order[i])
+                    .copied()
+                    .unwrap_or(false)
+            }),
+            master_gain: config
+                .channel_volumes
+                .get(&ChannelId::Master)
+                .copied()
+                .unwrap_or(1.0)
+                .clamp(0.0, 2.0),
+            master_muted: config
+                .channel_mutes
+                .get(&ChannelId::Master)
+                .copied()
+                .unwrap_or(false),
+            chatmix_balance: 0.0,
+            output_device_id: pref_out.map(str::to_string),
+            mic_device_id: pref_mic.map(str::to_string),
+        };
+        let init_mic_dsp = config.mic_dsp.clone();
+        let init_mic_muted = initial_controls.channel_mutes[4];
+        let init_fx: [ChannelEffects; 4] = std::array::from_fn(|i| {
+            config
+                .channel_effects
+                .get(&bridge_ch_order[i])
+                .copied()
+                .unwrap_or_default()
+        });
+        let (virtual_host, dsp_controls) = match start_virtual_host_deferred_with_controls(
+            &devices,
+            &capture_devices,
+            pref_out,
+            pref_mic,
+            initial_controls,
+            move |controls| {
+                if let Ok(mut fx) = controls.channel_effects.lock() {
+                    *fx = init_fx;
+                }
+                controls.mark_effects_dirty();
+                if let Ok(mut mcfg) = controls.mic_config.lock() {
+                    *mcfg = init_mic_dsp;
+                    mcfg.muted = init_mic_muted;
+                }
+                controls.mark_mic_dirty();
+            },
+        ) {
+            Ok((mut host, controls)) => {
+                host.attach_all_in_background(|_done, _total, _name| {});
+                (Some(host), Some(controls))
+            }
+            Err(_) => (None, None),
+        };
+
         Self {
             config,
             tokens,
@@ -561,6 +653,8 @@ impl Default for RustMixM3 {
             mic_reactor: None,
             mic_snapshot: MicReactorSnapshot::default(),
             output_meter: OutputMeterHandle::spawn(),
+            virtual_host,
+            dsp_controls,
             audio,
             devices,
             capture_devices,
@@ -719,6 +813,7 @@ impl RustMixM3 {
 
     fn reconcile_backup_devices(&mut self) {
         let lang = self.config.language;
+        let mut changed_ch: Vec<ChannelId> = Vec::new();
         for &ch in &APP_CHANNELS {
             let ordered = self.ordered_devices_for(ch);
             let available: Vec<&AudioDevice> = ordered
@@ -737,6 +832,7 @@ impl RustMixM3 {
                 let best_name = compact_device_name(&best.name);
                 self.config.selected_devices.insert(ch, best_id);
                 self.config.save();
+                changed_ch.push(ch);
                 let msg = format!(
                     "{} {} {best_name}",
                     channel_label(ch),
@@ -745,11 +841,65 @@ impl RustMixM3 {
                 self.toast = Some((msg, Instant::now() + Duration::from_secs(5)));
             }
         }
+        for ch in changed_ch {
+            self.sync_bridge_device(ch);
+        }
+    }
+
+    fn sync_bridge_controls(&self) {
+        let Some(host) = &self.virtual_host else {
+            return;
+        };
+        let bridge_ch_order = [
+            (ChannelId::Game, rustmix_virtual::RustMixChannel::Game),
+            (ChannelId::Chat, rustmix_virtual::RustMixChannel::Chat),
+            (ChannelId::Media, rustmix_virtual::RustMixChannel::Media),
+            (ChannelId::Aux, rustmix_virtual::RustMixChannel::Aux),
+            (ChannelId::Mic, rustmix_virtual::RustMixChannel::Mic),
+        ];
+        let controls = host.controls();
+        controls.set_master_gain(self.channel_volume(ChannelId::Master).clamp(0.0, 2.0));
+        controls.set_master_mute(self.channel_muted(ChannelId::Master));
+        for (cid, rch) in bridge_ch_order {
+            controls.set_channel_gain(rch, self.channel_volume(cid).clamp(0.0, 2.0));
+            controls.set_channel_mute(rch, self.channel_muted(cid));
+        }
+    }
+
+    fn sync_bridge_device(&self, ch: ChannelId) {
+        let Some(dsp) = &self.dsp_controls else {
+            return;
+        };
+        let Some(saved_id) = self.config.selected_devices.get(&ch) else {
+            return;
+        };
+        if ch == ChannelId::Mic {
+            if let Some(dev) = self.capture_devices.iter().find(|d| &d.id == saved_id) {
+                dsp.set_physical_mic(dev.id.clone(), dev.name.clone());
+                if let Some(host) = &self.virtual_host {
+                    host.controls().set_mic_device(Some(dev.id.clone()));
+                }
+            }
+        } else if (ch == ChannelId::Master || ch == ChannelId::Game)
+            && let Some(dev) = self.devices.iter().find(|d| &d.id == saved_id)
+        {
+            dsp.set_physical_output(dev.id.clone(), dev.name.clone());
+            if let Some(host) = &self.virtual_host {
+                host.controls().set_output_device(Some(dev.id.clone()));
+            }
+        }
     }
 
     fn sync_mic_dsp(&self) {
         if let Some(handle) = &self.mic_reactor {
             handle.update_config(self.config.mic_dsp.clone());
+        }
+        if let Some(dsp) = &self.dsp_controls {
+            if let Ok(mut mcfg) = dsp.mic_config.lock() {
+                *mcfg = self.config.mic_dsp.clone();
+                mcfg.muted = self.channel_muted(ChannelId::Mic);
+            }
+            dsp.mark_mic_dirty();
         }
         self.config.save();
     }
@@ -887,7 +1037,20 @@ impl RustMixM3 {
                     self.mic_snapshot = handle.snapshot();
                 }
 
-                let raw_peaks: [f32; 6] = self.output_meter.read_peaks();
+                // Read real live per-bus peaks directly from the virtual audio bridge when running.
+                let raw_peaks: [f32; 6] = if let Some(host) = &self.virtual_host {
+                    let bs = host.bridge_stats();
+                    [
+                        bs.master_peak,
+                        bs.channel_peaks[0],
+                        bs.channel_peaks[1],
+                        bs.channel_peaks[2],
+                        bs.channel_peaks[3],
+                        bs.channel_peaks[4],
+                    ]
+                } else {
+                    self.output_meter.read_peaks()
+                };
 
                 // Bidirectional sync: external Windows volume changes (keyboard / tray) move Master.
                 if let Some((win_vol, win_muted)) = self.output_meter.read_windows_master() {
@@ -968,6 +1131,7 @@ impl RustMixM3 {
                 if id == ChannelId::Master {
                     self.output_meter.set_windows_master_volume(clamped);
                 }
+                self.sync_bridge_controls();
                 self.fader_cache[channel_index(id)].clear();
                 self.config.save();
             }
@@ -977,6 +1141,7 @@ impl RustMixM3 {
                 if id == ChannelId::Master {
                     self.output_meter.set_windows_master_muted(next);
                 }
+                self.sync_bridge_controls();
                 let idx = channel_index(id);
                 let target = if next { 1.0 } else { 0.0 };
                 self.mute_morph[idx].set_target(target);
@@ -1005,6 +1170,7 @@ impl RustMixM3 {
                 {
                     let dev_id = dev.id.clone();
                     self.config.selected_devices.insert(id, dev_id);
+                    self.sync_bridge_device(id);
                     self.config.save();
                 }
             }
@@ -2304,18 +2470,18 @@ impl RustMixM3 {
 
             let card = container(
                 column![
-                    title_btn,
-                    picker,
+                    container(title_btn).height(28).width(Length::Fill),
+                    container(picker).height(34).width(Length::Fill),
                     container(fader_meter_row)
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .align_x(Horizontal::Center)
                         .align_y(Vertical::Center)
                         .padding(Padding::from([12, 0])),
-                    vol_row,
-                    Space::with_height(6),
-                    apps_label,
-                    container(apps_hint).height(52),
+                    container(vol_row).height(80).width(Length::Fill),
+                    Space::with_height(4),
+                    container(apps_label).height(16).width(Length::Fill),
+                    container(apps_hint).height(64).width(Length::Fill),
                 ]
                 .spacing(12)
                 .height(Length::Fill),
