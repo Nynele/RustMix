@@ -1895,9 +1895,10 @@ impl RustMixM3 {
         let t = &self.tokens;
         let text_primary = ic(t.text_primary);
         let text_muted = ic(t.text_muted);
-        let hover_bg = Color {
-            a: 0.10,
-            ..text_primary
+        let min_hover = if self.config.dark_mode {
+            Color::from_rgb8(0x2E, 0x26, 0x20)
+        } else {
+            Color::from_rgb8(0xE8, 0xDF, 0xD7)
         };
 
         let win_btn = |glyph: NavGlyph, is_close: bool, msg: Message| -> Element<'_, Message> {
@@ -1905,8 +1906,8 @@ impl RustMixM3 {
                 glyph,
                 color: text_primary,
             })
-            .width(12)
-            .height(12);
+            .width(14)
+            .height(14);
             button(
                 container(icon)
                     .width(Length::Fill)
@@ -1914,19 +1915,15 @@ impl RustMixM3 {
                     .align_x(Horizontal::Center)
                     .align_y(Vertical::Center),
             )
-            .width(30)
+            .width(34)
             .height(30)
+            .padding(0)
             .style(move |_, status| button::Style {
                 background: if matches!(status, button::Status::Hovered) {
                     Some(Background::Color(if is_close {
-                        Color::from_rgba8(0xC4, 0x2B, 0x1C, 0.92)
+                        Color::from_rgb8(0xC4, 0x2B, 0x1C)
                     } else {
-                        hover_bg
-                    }))
-                } else if is_close {
-                    Some(Background::Color(Color {
-                        a: 0.06,
-                        ..text_primary
+                        min_hover
                     }))
                 } else {
                     None
@@ -3040,28 +3037,32 @@ impl canvas::Program<Message> for NavIconProgram {
                 frame.stroke(&Path::circle(Point::new(cx, cy), 2.3), st);
             }
             NavGlyph::WinMin => {
-                let win_st = Stroke::default()
-                    .with_color(self.color)
-                    .with_width(1.25)
-                    .with_line_cap(canvas::LineCap::Round);
-                frame.stroke(
-                    &Path::line(Point::new(2.0, 6.0), Point::new(10.0, 6.0)),
-                    win_st,
+                let cx = bounds.width * 0.5;
+                let cy = bounds.height * 0.5;
+                let bar = Path::rounded_rectangle(
+                    Point::new(cx - 5.0, cy - 0.75),
+                    Size::new(10.0, 1.5),
+                    0.75.into(),
                 );
+                frame.fill(&bar, self.color);
             }
             NavGlyph::WinClose => {
-                let win_st = Stroke::default()
-                    .with_color(self.color)
-                    .with_width(1.3)
-                    .with_line_cap(canvas::LineCap::Round);
-                frame.stroke(
-                    &Path::line(Point::new(2.5, 2.5), Point::new(9.5, 9.5)),
-                    win_st,
+                let cx = bounds.width * 0.5;
+                let cy = bounds.height * 0.5;
+                let len = 11.0;
+                let thick = 1.5;
+                let arm = Path::rounded_rectangle(
+                    Point::new(-len * 0.5, -thick * 0.5),
+                    Size::new(len, thick),
+                    (thick * 0.5).into(),
                 );
-                frame.stroke(
-                    &Path::line(Point::new(9.5, 2.5), Point::new(2.5, 9.5)),
-                    win_st,
-                );
+                for angle in [std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4] {
+                    frame.with_save(|f| {
+                        f.translate(iced::Vector::new(cx, cy));
+                        f.rotate(angle);
+                        f.fill(&arm, self.color);
+                    });
+                }
             }
             NavGlyph::ChevronDown => {
                 let p = Path::new(|b| {
