@@ -46,6 +46,3 @@ module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
-
-[patch.crates-io]
-iced_tiny_skia = { path = "apps/rustmix-m3/vendor/iced_tiny_skia" }

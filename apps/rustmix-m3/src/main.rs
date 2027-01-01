@@ -2018,11 +2018,10 @@ impl RustMixM3 {
             .padding(Padding::from([10, 18]))
             .style(move |_| container::Style {
                 background: Some(Background::Color(snack_bg)),
-                border: iced::border::rounded(999.0),
-                shadow: iced::Shadow {
-                    color: Color::from_rgba8(0, 0, 0, 0.35),
-                    offset: iced::Vector::new(0.0, 6.0),
-                    blur_radius: 16.0,
+                border: iced::Border {
+                    radius: 999.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgb8(0x4D, 0x3E, 0x34),
                 },
                 ..Default::default()
             });
@@ -2765,11 +2764,10 @@ impl RustMixM3 {
             .padding(10)
             .style(move |_| container::Style {
                 background: Some(Background::Color(menu_bg)),
-                border: iced::border::rounded(18.0),
-                shadow: iced::Shadow {
-                    color: Color::from_rgba8(0, 0, 0, 0.45),
-                    offset: iced::Vector::new(0.0, 10.0),
-                    blur_radius: 26.0,
+                border: iced::Border {
+                    radius: 18.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgb8(0x4D, 0x3E, 0x34),
                 },
                 ..Default::default()
             });
@@ -2845,11 +2843,6 @@ impl RustMixM3 {
                     radius: 999.0.into(),
                     width: 1.5,
                     color: accent,
-                },
-                shadow: iced::Shadow {
-                    color: Color::from_rgba8(0, 0, 0, 0.45),
-                    offset: iced::Vector::new(0.0, 8.0),
-                    blur_radius: 20.0,
                 },
                 ..Default::default()
             });

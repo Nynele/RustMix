@@ -12,7 +12,7 @@ rustmix-audio.workspace = true
 rustmix-dsp.workspace = true
 rustmix-updater = { path = "../../crates/rustmix-updater" }
 rustmix-virtual = { path = "../../crates/rustmix-virtual" }
-iced = { version = "0.13.1", default-features = false, features = ["tiny-skia", "fira-sans", "canvas", "image", "smol"] }
+iced = { version = "0.13.1", default-features = false, features = ["wgpu", "fira-sans", "canvas", "image", "smol"] }
 serde.workspace = true
 serde_json.workspace = true
 
