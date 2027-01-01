@@ -978,7 +978,12 @@ impl RustMixM3 {
                 _ => None,
             })
         };
-        Subscription::batch([base_tick, pointer_sub])
+        let refresh_sub = if drag_active {
+            Subscription::none()
+        } else {
+            time::every(Duration::from_millis(1500)).map(|_| Message::RefreshAudio)
+        };
+        Subscription::batch([base_tick, pointer_sub, refresh_sub])
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
