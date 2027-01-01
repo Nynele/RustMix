@@ -22,9 +22,11 @@
     clippy::unused_self
 )]
 
+mod motion;
 #[allow(dead_code, clippy::many_single_char_names, clippy::doc_markdown)]
 #[path = "../../rustmix-winui/src/theme.rs"]
 mod theme;
+mod views;
 
 use std::collections::HashMap;
 use std::fs;
@@ -35,18 +37,18 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{
-    Column, Row, Space, button, column, container, pick_list, row, scrollable, slider, text,
-    text_editor, text_input, toggler,
+    Column, Row, Space, button, column, container, pick_list, row, stack, text, text_editor,
 };
 use iced::{
     Background, Color, Element, Length, Padding, Point, Rectangle, Size, Subscription, Task, Theme,
     time,
 };
+use motion::{Spring, lerp, lerp_color};
 use rustmix_audio::{
     AudioBackend, AudioDevice, AudioSession, WasapiThread, clean_display_name, is_system_session,
 };
-use rustmix_core::{ChannelId, EqBand, FilterKind, ParametricEq};
-use rustmix_dsp::{ParametricEqProcessor, log_frequency_axis};
+use rustmix_core::{ChannelEffects, ChannelId, EqBand, FilterKind, ParametricEq, SpatialMode};
+use rustmix_dsp::{MicDspConfig, MicPreset, ParametricEqProcessor, log_frequency_axis};
 use serde::{Deserialize, Serialize};
 
 const APP_CHANNELS: [ChannelId; 6] = [
@@ -89,11 +91,54 @@ const DEFAULT_EQ_6: [(FilterKind, f64, f64); 6] = [
     (FilterKind::HighShelf, 12_000.0, 0.71),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum SettingsCategory {
+    #[default]
+    Home,
+    Appearance,
+    Audio,
+    System,
+    About,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UpdateChannel {
+    Stable,
+    #[default]
+    Beta,
+    Development,
+}
+
+impl UpdateChannel {
+    const ALL: [Self; 3] = [Self::Stable, Self::Beta, Self::Development];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
+            Self::Development => "Development",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Mixer,
     Channel(ChannelId),
     Settings,
+}
+
+const fn nav_slot_index(page: Page) -> usize {
+    match page {
+        Page::Mixer => 0,
+        Page::Channel(ChannelId::Game) => 1,
+        Page::Channel(ChannelId::Chat) => 2,
+        Page::Channel(ChannelId::Media) => 3,
+        Page::Channel(ChannelId::Aux) => 4,
+        Page::Channel(ChannelId::Mic) => 5,
+        Page::Settings | Page::Channel(ChannelId::Master) => 6,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -160,6 +205,16 @@ struct M3Config {
     selected_devices: HashMap<ChannelId, String>,
     #[serde(default)]
     m3_eq: HashMap<ChannelId, ChannelEqState>,
+    #[serde(default)]
+    channel_effects: HashMap<ChannelId, ChannelEffects>,
+    #[serde(default)]
+    mic_dsp: MicDspConfig,
+    #[serde(default)]
+    launch_at_startup: bool,
+    #[serde(default = "default_true")]
+    minimize_to_tray: bool,
+    #[serde(default)]
+    update_channel: UpdateChannel,
     #[serde(flatten)]
     extra: HashMap<String, serde_json::Value>,
 }
@@ -186,6 +241,11 @@ impl Default for M3Config {
             channel_mutes: HashMap::new(),
             selected_devices: HashMap::new(),
             m3_eq: HashMap::new(),
+            channel_effects: HashMap::new(),
+            mic_dsp: MicDspConfig::default(),
+            launch_at_startup: false,
+            minimize_to_tray: true,
+            update_channel: UpdateChannel::Beta,
             extra: HashMap::new(),
         }
     }
@@ -237,8 +297,45 @@ enum Message {
     SetEqNodeFreq(ChannelId, usize, f64),
     SetEqNodeGain(ChannelId, usize, f64),
     SetEqNodeQ(ChannelId, usize, f64),
+    SetEqNodePos(ChannelId, usize, f64, f64),
     SetEqPreamp(ChannelId, f64),
+    SetEqNodeKind(ChannelId, usize, FilterKind),
+    AddEqNode(ChannelId),
+    DeleteEqNode(ChannelId, usize),
     ResetEq(ChannelId),
+    // Spatial Audio & Effects (playback channels)
+    ToggleSpatialEnabled(ChannelId, bool),
+    SetSpatialMode(ChannelId, SpatialMode),
+    SetSpatialTuning(ChannelId, f32),
+    SetSpatialDistance(ChannelId, f32),
+    ToggleVolumeBoost(ChannelId, bool),
+    SetVolumeBoostDb(ChannelId, f32),
+    ToggleSmartVolume(ChannelId, bool),
+    SetSmartVolumeAmount(ChannelId, f32),
+    SetSmartVolumeTarget(ChannelId, f32),
+    // Mic Voice & Noise Control (NO equalizer on Mic)
+    ApplyMicPreset(String),
+    SetMicInputGain(f32),
+    ToggleMicNoiseCancel(bool),
+    SetMicNoiseCancelIntensity(f32),
+    ToggleMicBgReduction(bool),
+    SetMicBgReductionAmount(f32),
+    ToggleMicImpactReduction(bool),
+    SetMicImpactReductionAmount(f32),
+    SetMicImpactSensitivity(f32),
+    ToggleMicGate(bool),
+    ToggleMicGateAuto(bool),
+    SetMicGateThreshold(f32),
+    SetMicGateRange(f32),
+    ToggleMicCompressor(bool),
+    SetMicCompThreshold(f32),
+    SetMicCompRatio(f32),
+    SetMicCompMakeup(f32),
+    // Settings categories & system
+    OpenSettingsCategory(SettingsCategory),
+    ToggleLaunchAtStartup(bool),
+    ToggleMinimizeToTray(bool),
+    SetUpdateChannel(UpdateChannel),
     // Themes / CSS editor
     SelectTheme(String),
     ToggleDarkMode(bool),
@@ -259,6 +356,10 @@ struct RustMixM3 {
     theme_name_input: String,
     css_editor: text_editor::Content,
     page: Page,
+    settings_category: SettingsCategory,
+    nav_pill_slot: Spring,
+    mute_morph: [Spring; 6],
+    mute_color: [Spring; 6],
     audio: Option<WasapiThread>,
     devices: Vec<AudioDevice>,
     capture_devices: Vec<AudioDevice>,
@@ -300,6 +401,22 @@ impl Default for RustMixM3 {
             },
         );
         let now = Instant::now();
+        let mute_morph = std::array::from_fn(|i| {
+            let muted = config
+                .channel_mutes
+                .get(&APP_CHANNELS[i])
+                .copied()
+                .unwrap_or(false);
+            Spring::spatial(if muted { 1.0 } else { 0.0 })
+        });
+        let mute_color = std::array::from_fn(|i| {
+            let muted = config
+                .channel_mutes
+                .get(&APP_CHANNELS[i])
+                .copied()
+                .unwrap_or(false);
+            Spring::effects(if muted { 1.0 } else { 0.0 })
+        });
         Self {
             config,
             tokens,
@@ -308,6 +425,10 @@ impl Default for RustMixM3 {
             theme_name_input: "my-m3-theme".to_string(),
             css_editor: text_editor::Content::with_text(&initial_css),
             page: Page::Mixer,
+            settings_category: SettingsCategory::Home,
+            nav_pill_slot: Spring::spatial(0.0),
+            mute_morph,
+            mute_color,
             audio,
             devices,
             capture_devices,
@@ -411,6 +532,14 @@ impl RustMixM3 {
         self.config.m3_eq.get(&id).cloned().unwrap_or_default()
     }
 
+    fn effects_state(&self, id: ChannelId) -> ChannelEffects {
+        self.config
+            .channel_effects
+            .get(&id)
+            .copied()
+            .unwrap_or_default()
+    }
+
     fn refresh_tokens(&mut self) {
         let (tokens, errors) = resolve_tokens(&self.config);
         self.tokens = tokens;
@@ -444,8 +573,11 @@ impl RustMixM3 {
             .iter()
             .chain(self.peak_holds.iter())
             .any(|&v| v > 0.002);
-        if meters_active {
-            time::every(Duration::from_millis(33)).map(|_| Message::Tick)
+        let springs_active = self.nav_pill_slot.is_active()
+            || self.mute_morph.iter().any(Spring::is_active)
+            || self.mute_color.iter().any(Spring::is_active);
+        if meters_active || springs_active {
+            time::every(Duration::from_millis(16)).map(|_| Message::Tick)
         } else {
             Subscription::none()
         }
@@ -455,6 +587,11 @@ impl RustMixM3 {
         match msg {
             Message::Navigate(page) => {
                 self.page = page;
+                self.nav_pill_slot.set_target(nav_slot_index(page) as f32);
+                self.last_meter_tick = Instant::now();
+                if page == Page::Settings {
+                    self.settings_category = SettingsCategory::Home;
+                }
                 self.eq_cache.clear();
             }
             Message::RefreshAudio => {
@@ -480,6 +617,13 @@ impl RustMixM3 {
                 let dt = now.duration_since(self.last_meter_tick).as_secs_f32();
                 self.last_meter_tick = now;
                 self.meter_phase += dt;
+
+                // Step M3 Expressive spring animations (spatial + effects)
+                self.nav_pill_slot.step(dt);
+                for i in 0..6 {
+                    self.mute_morph[i].step(dt);
+                    self.mute_color[i].step(dt);
+                }
 
                 let raw_peaks: [f32; 6] = [0.0; 6];
 
@@ -523,6 +667,10 @@ impl RustMixM3 {
                 let next = !self.channel_muted(id);
                 self.config.channel_mutes.insert(id, next);
                 let idx = channel_index(id);
+                let target = if next { 1.0 } else { 0.0 };
+                self.mute_morph[idx].set_target(target);
+                self.mute_color[idx].set_target(target);
+                self.last_meter_tick = Instant::now();
                 self.fader_cache[idx].clear();
                 self.meter_cache[idx].clear();
                 self.config.save();
@@ -582,14 +730,230 @@ impl RustMixM3 {
                     self.config.save();
                 }
             }
+            Message::SetEqNodePos(id, idx, f, db) => {
+                let eq = self.config.m3_eq.entry(id).or_default();
+                if let Some(n) = eq.nodes.get_mut(idx) {
+                    n.freq_hz = f.clamp(20.0, 20_000.0);
+                    n.gain_db = db.clamp(-12.0, 12.0);
+                    self.eq_cache.clear();
+                    self.config.save();
+                }
+            }
             Message::SetEqPreamp(id, db) => {
                 self.config.m3_eq.entry(id).or_default().preamp_db = db.clamp(-12.0, 12.0);
                 self.eq_cache.clear();
                 self.config.save();
             }
+            Message::SetEqNodeKind(id, idx, kind) => {
+                let eq = self.config.m3_eq.entry(id).or_default();
+                if let Some(n) = eq.nodes.get_mut(idx) {
+                    n.kind = kind;
+                    self.eq_cache.clear();
+                    self.config.save();
+                }
+            }
+            Message::AddEqNode(id) => {
+                let eq = self.config.m3_eq.entry(id).or_default();
+                if eq.nodes.len() < 12 {
+                    eq.nodes.push(EqNode {
+                        enabled: true,
+                        kind: FilterKind::Peaking,
+                        freq_hz: 1_000.0,
+                        gain_db: 0.0,
+                        q: 1.0,
+                    });
+                    let new_idx = eq.nodes.len() - 1;
+                    self.selected_eq_node.insert(id, new_idx);
+                    self.eq_cache.clear();
+                    self.config.save();
+                }
+            }
+            Message::DeleteEqNode(id, idx) => {
+                let eq = self.config.m3_eq.entry(id).or_default();
+                if eq.nodes.len() > 1 && idx < eq.nodes.len() {
+                    eq.nodes.remove(idx);
+                    let sel = idx.min(eq.nodes.len() - 1);
+                    self.selected_eq_node.insert(id, sel);
+                    self.eq_cache.clear();
+                    self.config.save();
+                }
+            }
             Message::ResetEq(id) => {
                 self.config.m3_eq.insert(id, ChannelEqState::default());
+                self.selected_eq_node.insert(id, 0);
                 self.eq_cache.clear();
+                self.config.save();
+            }
+            // Spatial Audio & Playback Effects
+            Message::ToggleSpatialEnabled(id, on) => {
+                self.config
+                    .channel_effects
+                    .entry(id)
+                    .or_default()
+                    .spatial
+                    .enabled = on;
+                self.config.save();
+            }
+            Message::SetSpatialMode(id, mode) => {
+                self.config
+                    .channel_effects
+                    .entry(id)
+                    .or_default()
+                    .spatial
+                    .mode = mode;
+                self.config.save();
+            }
+            Message::SetSpatialTuning(id, v) => {
+                self.config
+                    .channel_effects
+                    .entry(id)
+                    .or_default()
+                    .spatial
+                    .set_tuning(v);
+                self.config.save();
+            }
+            Message::SetSpatialDistance(id, v) => {
+                self.config
+                    .channel_effects
+                    .entry(id)
+                    .or_default()
+                    .spatial
+                    .set_distance(v);
+                self.config.save();
+            }
+            Message::ToggleVolumeBoost(id, on) => {
+                self.config
+                    .channel_effects
+                    .entry(id)
+                    .or_default()
+                    .volume_boost
+                    .enabled = on;
+                self.config.save();
+            }
+            Message::SetVolumeBoostDb(id, db) => {
+                self.config
+                    .channel_effects
+                    .entry(id)
+                    .or_default()
+                    .volume_boost
+                    .set_gain_db(db);
+                self.config.save();
+            }
+            Message::ToggleSmartVolume(id, on) => {
+                self.config
+                    .channel_effects
+                    .entry(id)
+                    .or_default()
+                    .smart_volume
+                    .enabled = on;
+                self.config.save();
+            }
+            Message::SetSmartVolumeAmount(id, v) => {
+                self.config
+                    .channel_effects
+                    .entry(id)
+                    .or_default()
+                    .smart_volume
+                    .set_amount(v);
+                self.config.save();
+            }
+            Message::SetSmartVolumeTarget(id, db) => {
+                self.config
+                    .channel_effects
+                    .entry(id)
+                    .or_default()
+                    .smart_volume
+                    .set_normalize_db(db);
+                self.config.save();
+            }
+            // Mic Voice & Noise Control
+            Message::ApplyMicPreset(preset_id) => {
+                if let Some(p) = MicPreset::builtins()
+                    .into_iter()
+                    .find(|p| p.id == preset_id)
+                {
+                    self.config.mic_dsp = p.config;
+                    self.config.save();
+                }
+            }
+            Message::SetMicInputGain(db) => {
+                self.config.mic_dsp.input_gain_db = db.clamp(-24.0, 24.0);
+                self.config.save();
+            }
+            Message::ToggleMicNoiseCancel(on) => {
+                self.config.mic_dsp.noise_cancellation.enabled = on;
+                self.config.save();
+            }
+            Message::SetMicNoiseCancelIntensity(v) => {
+                self.config.mic_dsp.noise_cancellation.intensity = v.clamp(0.0, 1.0);
+                self.config.save();
+            }
+            Message::ToggleMicBgReduction(on) => {
+                self.config.mic_dsp.background_reduction.enabled = on;
+                self.config.save();
+            }
+            Message::SetMicBgReductionAmount(v) => {
+                self.config.mic_dsp.background_reduction.amount = v.clamp(0.0, 1.0);
+                self.config.save();
+            }
+            Message::ToggleMicImpactReduction(on) => {
+                self.config.mic_dsp.impact_reduction.enabled = on;
+                self.config.save();
+            }
+            Message::SetMicImpactReductionAmount(v) => {
+                self.config.mic_dsp.impact_reduction.amount = v.clamp(0.0, 1.0);
+                self.config.save();
+            }
+            Message::SetMicImpactSensitivity(v) => {
+                self.config.mic_dsp.impact_reduction.sensitivity = v.clamp(0.0, 1.0);
+                self.config.save();
+            }
+            Message::ToggleMicGate(on) => {
+                self.config.mic_dsp.noise_gate.enabled = on;
+                self.config.save();
+            }
+            Message::ToggleMicGateAuto(on) => {
+                self.config.mic_dsp.noise_gate.auto_threshold = on;
+                self.config.save();
+            }
+            Message::SetMicGateThreshold(db) => {
+                self.config.mic_dsp.noise_gate.threshold_db = db.clamp(-80.0, 0.0);
+                self.config.save();
+            }
+            Message::SetMicGateRange(db) => {
+                self.config.mic_dsp.noise_gate.range_db = db.clamp(-96.0, 0.0);
+                self.config.save();
+            }
+            Message::ToggleMicCompressor(on) => {
+                self.config.mic_dsp.compressor.enabled = on;
+                self.config.save();
+            }
+            Message::SetMicCompThreshold(db) => {
+                self.config.mic_dsp.compressor.threshold_db = db.clamp(-60.0, 0.0);
+                self.config.save();
+            }
+            Message::SetMicCompRatio(r) => {
+                self.config.mic_dsp.compressor.ratio = r.clamp(1.0, 20.0);
+                self.config.save();
+            }
+            Message::SetMicCompMakeup(db) => {
+                self.config.mic_dsp.compressor.makeup_gain_db = db.clamp(-12.0, 24.0);
+                self.config.save();
+            }
+            // Settings Categories & System
+            Message::OpenSettingsCategory(cat) => {
+                self.settings_category = cat;
+            }
+            Message::ToggleLaunchAtStartup(on) => {
+                self.config.launch_at_startup = on;
+                self.config.save();
+            }
+            Message::ToggleMinimizeToTray(on) => {
+                self.config.minimize_to_tray = on;
+                self.config.save();
+            }
+            Message::SetUpdateChannel(ch) => {
+                self.config.update_channel = ch;
                 self.config.save();
             }
             Message::SelectTheme(id) => {
@@ -735,6 +1099,11 @@ impl RustMixM3 {
             Color::from_rgb8(0x2F, 0x15, 0x00)
         };
 
+        let nav_row_h = 46.0_f32;
+        let nav_gap = 4.0_f32;
+        let show_sliding_pill = self.nav_pill_slot.value < 5.5;
+        let pill_slot = self.nav_pill_slot.value.clamp(0.0, 5.0);
+
         let nav_btn =
             |label: &'static str, target: Page, glyph: NavGlyph| -> Element<'_, Message> {
                 let selected = self.page == target;
@@ -749,14 +1118,17 @@ impl RustMixM3 {
                 button(
                     row![icon, text(label).size(14).color(fg)]
                         .spacing(12)
+                        .height(Length::Fill)
                         .align_y(Vertical::Center),
                 )
                 .width(Length::Fill)
-                .padding(Padding::from([14, 18]))
+                .height(nav_row_h)
+                .padding(Padding::from([0, 18]))
                 .style(move |_, status| {
-                    let bg = if selected {
+                    let is_settings = target == Page::Settings;
+                    let bg = if is_settings && selected {
                         Some(Background::Color(sec_container))
-                    } else if matches!(status, button::Status::Hovered) {
+                    } else if !selected && matches!(status, button::Status::Hovered) {
                         Some(Background::Color(Color {
                             a: 0.08,
                             ..text_primary
@@ -789,15 +1161,32 @@ impl RustMixM3 {
         .spacing(12)
         .align_y(Vertical::Center);
 
-        let top = column![
-            container(brand).padding(Padding::from([10, 14])),
-            Space::with_height(16),
+        let nav_items = column![
             nav_btn("Mixer", Page::Mixer, NavGlyph::Mixer),
             nav_btn("Game", Page::Channel(ChannelId::Game), NavGlyph::Game),
             nav_btn("Chat", Page::Channel(ChannelId::Chat), NavGlyph::Chat),
             nav_btn("Media", Page::Channel(ChannelId::Media), NavGlyph::Media),
             nav_btn("Aux", Page::Channel(ChannelId::Aux), NavGlyph::Aux),
             nav_btn("Mic", Page::Channel(ChannelId::Mic), NavGlyph::Mic),
+        ]
+        .spacing(nav_gap);
+
+        let nav_stack_h = nav_row_h * 6.0 + nav_gap * 5.0;
+        let nav_backdrop = Canvas::new(NavPillBackdrop {
+            visible: show_sliding_pill,
+            slot_y: pill_slot * (nav_row_h + nav_gap),
+            pill_h: nav_row_h,
+            color: sec_container,
+        })
+        .width(Length::Fill)
+        .height(nav_stack_h);
+
+        let top = column![
+            container(brand).padding(Padding::from([10, 14])),
+            Space::with_height(16),
+            stack![nav_backdrop, nav_items]
+                .width(Length::Fill)
+                .height(nav_stack_h),
         ]
         .spacing(4);
 
@@ -973,27 +1362,31 @@ impl RustMixM3 {
                     text_primary
                 });
 
+            let morph_t = self.mute_morph[idx].value;
+            let color_t = self.mute_color[idx].value;
+            let mute_radius = lerp(32.0, 14.0, morph_t.clamp(0.0, 1.15)).clamp(12.0, 32.0);
+            let mute_bg = lerp_color(pill_bg, danger, color_t);
+            let mute_text = lerp_color(text_primary, Color::WHITE, color_t);
             let mute_btn = button(
                 text(if muted { "Muted" } else { "Mute" })
                     .size(13.0)
                     .wrapping(text::Wrapping::None)
                     .align_x(Horizontal::Center)
                     .width(Length::Fill)
-                    .color(if muted { Color::WHITE } else { text_primary }),
+                    .color(mute_text),
             )
             .width(Length::Fill)
             .padding(Padding::from([11, 14]))
             .style(move |_, status| button::Style {
-                background: Some(Background::Color(if muted {
-                    danger
-                } else if matches!(status, button::Status::Hovered) {
-                    Color { a: 0.9, ..high_bg }
-                } else {
-                    pill_bg
-                })),
-                text_color: if muted { Color::WHITE } else { text_primary },
-                // M3 Expressive shape morph: full-round at rest, squarer (14px) when toggled muted
-                border: iced::border::rounded(if muted { 14.0 } else { 999.0 }),
+                background: Some(Background::Color(
+                    if !muted && matches!(status, button::Status::Hovered) {
+                        Color { a: 0.9, ..high_bg }
+                    } else {
+                        mute_bg
+                    },
+                )),
+                text_color: mute_text,
+                border: iced::border::rounded(mute_radius),
                 ..Default::default()
             })
             .on_press(Message::ToggleMute(ch_id));
@@ -1066,370 +1459,6 @@ impl RustMixM3 {
             .height(Length::Fill)
             .into()
     }
-
-    fn view_channel(&self, id: ChannelId) -> Element<'_, Message> {
-        let t = &self.tokens;
-        let text_primary = ic(t.text_primary);
-        let text_muted = ic(t.text_muted);
-        let card_bg = ic(t.bg_card);
-        let pill_bg = ic(t.bg_subtle);
-        let accent = ic(t.accent);
-        let card_radius = t.radius_card as f32;
-
-        let eq = self.eq_state(id);
-        let sel_idx = self
-            .selected_eq_node
-            .get(&id)
-            .copied()
-            .unwrap_or(0)
-            .min(eq.nodes.len().saturating_sub(1));
-        let sel_node = &eq.nodes[sel_idx];
-
-        let eq_canvas = Canvas::new(EqCurveProgram {
-            eq: eq.clone(),
-            selected: sel_idx,
-            accent,
-            text_muted,
-            grid_color: Color {
-                a: 0.14,
-                ..text_primary
-            },
-            cache: &self.eq_cache,
-        })
-        .width(Length::Fill)
-        .height(230);
-
-        let mut pills = Row::new().spacing(8);
-        for (i, node) in eq.nodes.iter().enumerate() {
-            let is_sel = i == sel_idx;
-            let lbl = format!("{} · {}", i + 1, filter_short_label(node.kind));
-            pills = pills.push(
-                button(
-                    text(lbl)
-                        .size(12)
-                        .color(if is_sel { Color::BLACK } else { text_primary }),
-                )
-                .width(Length::FillPortion(1))
-                .padding(Padding::from([8, 6]))
-                .style(move |_, _| button::Style {
-                    background: Some(Background::Color(if is_sel { accent } else { pill_bg })),
-                    border: iced::border::rounded(999.0),
-                    ..Default::default()
-                })
-                .on_press(Message::SelectEqNode(id, i)),
-            );
-        }
-
-        let inspector = row![
-            column![
-                text(format!("Node {} · {:.0} Hz", sel_idx + 1, sel_node.freq_hz))
-                    .size(13)
-                    .color(accent),
-                toggler(sel_node.enabled)
-                    .label("Enabled")
-                    .on_toggle(move |on| Message::ToggleEqNodeEnabled(id, sel_idx, on)),
-            ]
-            .spacing(8)
-            .width(Length::FillPortion(1)),
-            column![
-                text(format!("Frequency · {:.0} Hz", sel_node.freq_hz))
-                    .size(12)
-                    .color(text_muted),
-                slider(
-                    20.0_f64.ln()..=20_000.0_f64.ln(),
-                    sel_node.freq_hz.ln(),
-                    move |v| Message::SetEqNodeFreq(id, sel_idx, v.exp()),
-                )
-                .step(0.01),
-            ]
-            .spacing(6)
-            .width(Length::FillPortion(1)),
-            column![
-                text(format!("Gain · {:+.1} dB", sel_node.gain_db))
-                    .size(12)
-                    .color(text_muted),
-                slider(-12.0..=12.0, sel_node.gain_db, move |v| {
-                    Message::SetEqNodeGain(id, sel_idx, v)
-                })
-                .step(0.5),
-            ]
-            .spacing(6)
-            .width(Length::FillPortion(1)),
-            column![
-                text(format!("Q · {:.2}", sel_node.q))
-                    .size(12)
-                    .color(text_muted),
-                slider(0.1_f64.ln()..=18.0_f64.ln(), sel_node.q.ln(), move |v| {
-                    Message::SetEqNodeQ(id, sel_idx, v.exp())
-                })
-                .step(0.02),
-            ]
-            .spacing(6)
-            .width(Length::FillPortion(1)),
-            column![
-                text(format!("Preamp · {:+.1} dB", eq.preamp_db))
-                    .size(12)
-                    .color(text_muted),
-                slider(-12.0..=12.0, eq.preamp_db, move |v| {
-                    Message::SetEqPreamp(id, v)
-                })
-                .step(0.5),
-            ]
-            .spacing(6)
-            .width(Length::FillPortion(1)),
-        ]
-        .spacing(16)
-        .align_y(Vertical::Center);
-
-        let eq_card = container(
-            column![
-                row![
-                    text("Parametric EQ").size(18).color(text_primary),
-                    Space::with_width(Length::Fill),
-                    toggler(eq.enabled)
-                        .label(if eq.enabled { "On" } else { "Off" })
-                        .on_toggle(move |on| Message::ToggleEqEnabled(id, on)),
-                    button(text("Reset").size(12.5).color(text_primary))
-                        .padding(Padding::from([8, 16]))
-                        .style(move |_, _| button::Style {
-                            background: Some(Background::Color(pill_bg)),
-                            border: iced::border::rounded(999.0),
-                            ..Default::default()
-                        })
-                        .on_press(Message::ResetEq(id)),
-                ]
-                .spacing(12)
-                .align_y(Vertical::Center),
-                eq_canvas,
-                pills,
-                inspector,
-            ]
-            .spacing(18),
-        )
-        .width(Length::Fill)
-        .padding(22)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(card_bg)),
-            border: iced::border::rounded(card_radius),
-            ..Default::default()
-        });
-
-        column![
-            text(channel_label(id))
-                .size(t.font_size_title as f32)
-                .color(text_primary),
-            Space::with_height(18),
-            eq_card,
-        ]
-        .padding(24)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    }
-
-    fn view_settings(&self) -> Element<'_, Message> {
-        let t = &self.tokens;
-        let text_primary = ic(t.text_primary);
-        let text_muted = ic(t.text_muted);
-        let card_bg = ic(t.bg_card);
-        let pill_bg = ic(t.bg_subtle);
-        let accent = ic(t.accent);
-        let danger = ic(t.danger);
-        let card_radius = t.radius_card as f32;
-
-        let theme_pill = |label: &'static str, id: &'static str| -> Element<'_, Message> {
-            let active = self.config.theme_id == id;
-            button(
-                text(label)
-                    .size(13)
-                    .color(if active { Color::BLACK } else { text_primary }),
-            )
-            .padding(Padding::from([10, 20]))
-            .style(move |_, _| button::Style {
-                background: Some(Background::Color(if active { accent } else { pill_bg })),
-                border: iced::border::rounded(999.0),
-                ..Default::default()
-            })
-            .on_press(Message::SelectTheme(id.to_string()))
-            .into()
-        };
-
-        let custom_list = {
-            let names = theme::list_custom_themes();
-            let mut r = Row::new().spacing(8);
-            if names.is_empty() {
-                r = r.push(
-                    text("No saved custom .css themes yet")
-                        .size(12.5)
-                        .color(text_muted),
-                );
-            } else {
-                for name in names {
-                    let active = self.config.theme_id == name;
-                    let apply_name = name.clone();
-                    let del_name = name.clone();
-                    r = r.push(
-                        row![
-                            button(text(format!("{name}.css")).size(12.5).color(if active {
-                                Color::BLACK
-                            } else {
-                                text_primary
-                            }))
-                            .padding(Padding::from([7, 14]))
-                            .style(move |_, _| button::Style {
-                                background: Some(Background::Color(if active {
-                                    accent
-                                } else {
-                                    pill_bg
-                                })),
-                                border: iced::border::rounded(999.0),
-                                ..Default::default()
-                            })
-                            .on_press(Message::SelectTheme(apply_name)),
-                            button(text("Delete").size(12).color(danger))
-                                .padding(Padding::from([7, 10]))
-                                .style(move |_, _| button::Style {
-                                    background: Some(Background::Color(pill_bg)),
-                                    border: iced::border::rounded(999.0),
-                                    ..Default::default()
-                                })
-                                .on_press(Message::DeleteCssTheme(del_name)),
-                        ]
-                        .spacing(4),
-                    );
-                }
-            }
-            r
-        };
-
-        let errors_block: Element<'_, Message> = if self.theme_errors.is_empty() {
-            Space::with_height(0).into()
-        } else {
-            let msg = self
-                .theme_errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n");
-            container(text(msg).size(12).color(danger))
-                .width(Length::Fill)
-                .padding(12)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(Color { a: 0.16, ..danger })),
-                    border: iced::border::rounded(14.0),
-                    ..Default::default()
-                })
-                .into()
-        };
-
-        let status_block: Element<'_, Message> = match &self.theme_status {
-            Some(s) => text(s.clone())
-                .size(12.5)
-                .color(if self.theme_errors.is_empty() {
-                    accent
-                } else {
-                    danger
-                })
-                .into(),
-            None => Space::with_height(0).into(),
-        };
-
-        let editor_card = container(
-            column![
-                row![
-                    text("Themes & CSS Tokens").size(18).color(text_primary),
-                    Space::with_width(Length::Fill),
-                    toggler(self.config.dark_mode)
-                        .label(if self.config.dark_mode {
-                            "Dark"
-                        } else {
-                            "Light"
-                        })
-                        .on_toggle(Message::ToggleDarkMode),
-                ]
-                .align_y(Vertical::Center),
-                row![
-                    theme_pill("Material 3 Expressive", "material3-expressive"),
-                    theme_pill("Fluent (fallback)", "fluent"),
-                    Space::with_width(Length::Fill),
-                    button(text("Open themes folder").size(12.5).color(text_primary))
-                        .padding(Padding::from([9, 16]))
-                        .style(move |_, _| button::Style {
-                            background: Some(Background::Color(pill_bg)),
-                            border: iced::border::rounded(999.0),
-                            ..Default::default()
-                        })
-                        .on_press(Message::OpenThemesFolder),
-                ]
-                .spacing(10)
-                .align_y(Vertical::Center),
-                custom_list,
-                row![
-                    text_input("theme-name", &self.theme_name_input)
-                        .on_input(Message::SetThemeName)
-                        .padding(10)
-                        .width(220),
-                    button(text("Preview").size(12.5).color(text_primary))
-                        .padding(Padding::from([9, 16]))
-                        .style(move |_, _| button::Style {
-                            background: Some(Background::Color(pill_bg)),
-                            border: iced::border::rounded(999.0),
-                            ..Default::default()
-                        })
-                        .on_press(Message::PreviewCss),
-                    button(text("Save theme").size(12.5).color(Color::BLACK))
-                        .padding(Padding::from([9, 18]))
-                        .style(move |_, _| button::Style {
-                            background: Some(Background::Color(accent)),
-                            border: iced::border::rounded(999.0),
-                            ..Default::default()
-                        })
-                        .on_press(Message::SaveCssTheme),
-                    button(text("Reset to M3").size(12.5).color(text_primary))
-                        .padding(Padding::from([9, 16]))
-                        .style(move |_, _| button::Style {
-                            background: Some(Background::Color(pill_bg)),
-                            border: iced::border::rounded(999.0),
-                            ..Default::default()
-                        })
-                        .on_press(Message::ResetCssToM3),
-                ]
-                .spacing(10)
-                .align_y(Vertical::Center),
-                text("CSS-subset editor (:root --rmx-* tokens + .rmx-card, .rmx-control, .rmx-slider, .rmx-meter)")
-                    .size(12)
-                    .color(text_muted),
-                text_editor(&self.css_editor)
-                    .on_action(Message::CssEditorAction)
-                    .height(290),
-                status_block,
-                errors_block,
-            ]
-            .spacing(14),
-        )
-        .width(Length::Fill)
-        .padding(22)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(card_bg)),
-            border: iced::border::rounded(card_radius),
-            ..Default::default()
-        });
-
-        scrollable(
-            column![
-                text("Settings")
-                    .size(t.font_size_title as f32)
-                    .color(text_primary),
-                Space::with_height(18),
-                editor_card,
-            ]
-            .padding(24)
-            .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1441,6 +1470,41 @@ enum NavGlyph {
     Aux,
     Mic,
     Settings,
+}
+
+struct NavPillBackdrop {
+    visible: bool,
+    slot_y: f32,
+    pill_h: f32,
+    color: Color,
+}
+
+impl canvas::Program<Message> for NavPillBackdrop {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        if self.visible {
+            let pill = Path::rounded_rectangle(
+                Point::new(
+                    0.0,
+                    self.slot_y
+                        .clamp(0.0, (bounds.height - self.pill_h).max(0.0)),
+                ),
+                Size::new(bounds.width.max(1.0), self.pill_h),
+                (self.pill_h * 0.5).into(),
+            );
+            frame.fill(&pill, self.color);
+        }
+        vec![frame.into_geometry()]
+    }
 }
 
 struct NavIconProgram {
@@ -1762,6 +1826,7 @@ impl canvas::Program<Message> for MeterProgram<'_> {
 }
 
 struct EqCurveProgram<'a> {
+    channel_id: ChannelId,
     eq: ChannelEqState,
     selected: usize,
     accent: Color,
@@ -1771,7 +1836,87 @@ struct EqCurveProgram<'a> {
 }
 
 impl canvas::Program<Message> for EqCurveProgram<'_> {
-    type State = ();
+    type State = Option<usize>;
+
+    fn update(
+        &self,
+        dragging: &mut Self::State,
+        event: canvas::Event,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> (canvas::event::Status, Option<Message>) {
+        let w = bounds.width.max(1.0);
+        let h = bounds.height.max(1.0);
+        let pad_x = 18.0_f32;
+        let pad_y = 18.0_f32;
+        let plot_w = (w - pad_x * 2.0).max(1.0);
+        let plot_h = (h - pad_y * 2.0).max(1.0);
+        let min_log = 20.0_f64.ln();
+        let max_log = 20_000.0_f64.ln();
+
+        let freq_to_x = |f: f64| -> f32 {
+            let t = ((f.clamp(20.0, 20_000.0).ln() - min_log) / (max_log - min_log)) as f32;
+            pad_x + t * plot_w
+        };
+        let db_to_y = |db: f64| -> f32 {
+            let norm = (db / 12.0).clamp(-1.0, 1.0) as f32;
+            pad_y + (1.0 - norm) * 0.5 * plot_h
+        };
+        let x_to_freq = |x: f32| -> f64 {
+            let t = f64::from(((x - pad_x) / plot_w).clamp(0.0, 1.0));
+            (min_log + t * (max_log - min_log)).exp()
+        };
+        let y_to_db = |y: f32| -> f64 {
+            let norm = 1.0 - ((y - pad_y) / plot_h).clamp(0.0, 1.0) * 2.0;
+            f64::from(norm * 12.0)
+        };
+
+        match event {
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position_in(bounds) {
+                    let mut best: Option<(usize, f32)> = None;
+                    for (i, n) in self.eq.nodes.iter().enumerate() {
+                        let nx = freq_to_x(n.freq_hz);
+                        let ny = db_to_y(n.gain_db);
+                        let dist = (pos.x - nx).hypot(pos.y - ny);
+                        if dist <= 18.0 && best.is_none_or(|(_, bd)| dist < bd) {
+                            best = Some((i, dist));
+                        }
+                    }
+                    if let Some((idx, _)) = best {
+                        *dragging = Some(idx);
+                        return (
+                            canvas::event::Status::Captured,
+                            Some(Message::SelectEqNode(self.channel_id, idx)),
+                        );
+                    }
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if let Some(idx) = *dragging
+                    && let Some(pos) = cursor.position_from(bounds.position())
+                {
+                    return (
+                        canvas::event::Status::Captured,
+                        Some(Message::SetEqNodePos(
+                            self.channel_id,
+                            idx,
+                            x_to_freq(pos.x),
+                            y_to_db(pos.y),
+                        )),
+                    );
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if dragging.is_some() =>
+            {
+                *dragging = None;
+                return (canvas::event::Status::Captured, None);
+            }
+            _ => {}
+        }
+        (canvas::event::Status::Ignored, None)
+    }
 
     fn draw(
         &self,
