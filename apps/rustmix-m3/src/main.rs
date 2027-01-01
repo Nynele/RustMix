@@ -38,7 +38,8 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{
-    Column, Row, Space, button, column, container, pick_list, row, stack, text, text_editor,
+    Column, Row, Space, button, column, container, mouse_area, row, scrollable, stack, text,
+    text_editor,
 };
 use iced::{
     Background, Color, Element, Length, Padding, Point, Rectangle, Size, Subscription, Task, Theme,
@@ -78,6 +79,19 @@ fn compact_device_name(raw: &str) -> String {
         return inner.chars().take(18).collect();
     }
     trimmed.chars().take(18).collect()
+}
+
+fn compact_trigger_name(raw: &str) -> String {
+    let short = compact_device_name(raw);
+    let word = short.split_whitespace().next().unwrap_or(short.as_str());
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() > 8 {
+        let mut s: String = chars[..7].iter().collect();
+        s.push('…');
+        s
+    } else {
+        word.to_string()
+    }
 }
 
 fn filter_short_label(kind: FilterKind) -> &'static str {
@@ -310,6 +324,8 @@ enum Message {
     SetVolume(ChannelId, f32),
     ToggleMute(ChannelId),
     SelectDevice(ChannelId, String),
+    ToggleDeviceMenu(ChannelId),
+    CloseDeviceMenu,
     // EQ
     SelectEqNode(ChannelId, usize),
     ToggleEqEnabled(ChannelId, bool),
@@ -390,6 +406,7 @@ struct RustMixM3 {
     show_eq_advanced: bool,
     show_fx_advanced: bool,
     show_mic_advanced: bool,
+    open_device_menu: Option<ChannelId>,
     mic_reactor: Option<MicReactorHandle>,
     mic_snapshot: MicReactorSnapshot,
     audio: Option<WasapiThread>,
@@ -464,6 +481,7 @@ impl Default for RustMixM3 {
             show_eq_advanced: false,
             show_fx_advanced: false,
             show_mic_advanced: false,
+            open_device_menu: None,
             mic_reactor: None,
             mic_snapshot: MicReactorSnapshot::default(),
             audio,
@@ -667,6 +685,7 @@ impl RustMixM3 {
         match msg {
             Message::Navigate(page) => {
                 self.page = page;
+                self.open_device_menu = None;
                 self.nav_pill_slot.set_target(nav_slot_index(page) as f32);
                 self.last_meter_tick = Instant::now();
                 if page == Page::Settings {
@@ -771,6 +790,7 @@ impl RustMixM3 {
                 self.config.save();
             }
             Message::SelectDevice(id, name) => {
+                self.open_device_menu = None;
                 if name == CONFIGURE_DEVICES_LABEL {
                     self.page = Page::Settings;
                     self.settings_category = SettingsCategory::Audio;
@@ -790,6 +810,16 @@ impl RustMixM3 {
                     self.config.selected_devices.insert(id, dev_id);
                     self.config.save();
                 }
+            }
+            Message::ToggleDeviceMenu(id) => {
+                self.open_device_menu = if self.open_device_menu == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                };
+            }
+            Message::CloseDeviceMenu => {
+                self.open_device_menu = None;
             }
             Message::SelectEqNode(id, idx) => {
                 self.selected_eq_node.insert(id, idx);
@@ -1428,19 +1458,15 @@ impl RustMixM3 {
                 .into_iter()
                 .filter(|d| !self.is_device_excluded(is_capture, &d.id))
                 .collect();
-            let mut options: Vec<String> = visible
-                .iter()
-                .map(|d| compact_device_name(&d.name))
-                .collect();
-            options.push(CONFIGURE_DEVICES_LABEL.to_string());
-
             let selected_name = self
                 .config
                 .selected_devices
                 .get(&ch_id)
                 .and_then(|saved_id| visible.iter().find(|d| &d.id == saved_id))
-                .map(|d| compact_device_name(&d.name))
-                .or_else(|| visible.first().map(|d| compact_device_name(&d.name)));
+                .map(|d| compact_trigger_name(&d.name))
+                .or_else(|| visible.first().map(|d| compact_trigger_name(&d.name)))
+                .unwrap_or_else(|| "Select".to_string());
+            let menu_open = self.open_device_menu == Some(ch_id);
 
             let sec_container = if self.config.dark_mode {
                 Color::from_rgb8(0x52, 0x3A, 0x2A)
@@ -1453,32 +1479,53 @@ impl RustMixM3 {
                 Color::from_rgb8(0x2F, 0x15, 0x00)
             };
 
-            let picker = pick_list(options, selected_name, move |name| {
-                Message::SelectDevice(ch_id, name)
+            let chevron = Canvas::new(NavIconProgram {
+                glyph: if menu_open {
+                    NavGlyph::ChevronUp
+                } else {
+                    NavGlyph::ChevronDown
+                },
+                color: if menu_open {
+                    on_sec_container
+                } else {
+                    text_muted
+                },
             })
-            .placeholder("Select device")
-            .text_size(11.5)
+            .width(12)
+            .height(12);
+
+            let picker = button(
+                row![
+                    text(selected_name)
+                        .size(11.5)
+                        .wrapping(text::Wrapping::None)
+                        .color(if menu_open {
+                            on_sec_container
+                        } else {
+                            text_primary
+                        }),
+                    Space::with_width(Length::Fill),
+                    chevron,
+                ]
+                .height(Length::Fill)
+                .align_y(Vertical::Center),
+            )
             .width(Length::Fill)
-            .padding(Padding {
-                top: 9.0,
-                right: 24.0,
-                bottom: 9.0,
-                left: 12.0,
-            })
-            .style(move |_, _| pick_list::Style {
+            .height(34)
+            .padding(Padding::from([0, 12]))
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(if menu_open {
+                    sec_container
+                } else if matches!(status, button::Status::Hovered) {
+                    high_bg
+                } else {
+                    pill_bg
+                })),
                 text_color: text_primary,
-                placeholder_color: text_muted,
-                handle_color: text_muted,
-                background: Background::Color(pill_bg),
                 border: iced::border::rounded(999.0),
+                ..Default::default()
             })
-            .menu_style(move |_| iced::widget::overlay::menu::Style {
-                text_color: text_primary,
-                background: Background::Color(high_bg),
-                border: iced::border::rounded(16.0),
-                selected_text_color: on_sec_container,
-                selected_background: Background::Color(sec_container),
-            });
+            .on_press(Message::ToggleDeviceMenu(ch_id));
 
             let fader = Canvas::new(FaderProgram {
                 id: ch_id,
@@ -1619,11 +1666,181 @@ impl RustMixM3 {
             cols = cols.push(card);
         }
 
-        column![header, Space::with_height(20), cols]
+        let base = column![header, Space::with_height(20), cols]
             .padding(24)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+
+        if let Some(open_ch) = self.open_device_menu {
+            let is_capture = open_ch == ChannelId::Mic;
+            let ordered = self.ordered_devices(is_capture);
+            let visible: Vec<&AudioDevice> = ordered
+                .into_iter()
+                .filter(|d| !self.is_device_excluded(is_capture, &d.id))
+                .collect();
+            let active_id = self
+                .config
+                .selected_devices
+                .get(&open_ch)
+                .map(String::as_str)
+                .or_else(|| visible.first().map(|d| d.id.as_str()));
+            let sec_container = if self.config.dark_mode {
+                Color::from_rgb8(0x52, 0x3A, 0x2A)
+            } else {
+                Color::from_rgb8(0xFF, 0xDC, 0xC6)
+            };
+            let on_sec_container = if self.config.dark_mode {
+                Color::from_rgb8(0xFF, 0xDF, 0xCC)
+            } else {
+                Color::from_rgb8(0x2F, 0x15, 0x00)
+            };
+            let menu_bg = if self.config.dark_mode {
+                Color::from_rgb8(0x2B, 0x23, 0x1D)
+            } else {
+                Color::from_rgb8(0xF6, 0xEE, 0xE7)
+            };
+
+            let mut menu_col = Column::new().spacing(4);
+            for dev in visible {
+                let is_sel = active_id == Some(dev.id.as_str());
+                let full_name = dev.name.clone();
+                let fg = if is_sel {
+                    on_sec_container
+                } else {
+                    text_primary
+                };
+                let check_mark: Element<'_, Message> = if is_sel {
+                    Canvas::new(NavIconProgram {
+                        glyph: NavGlyph::Check,
+                        color: accent,
+                    })
+                    .width(14)
+                    .height(14)
+                    .into()
+                } else {
+                    Space::with_width(14).into()
+                };
+                menu_col = menu_col.push(
+                    button(
+                        row![
+                            text(dev.name.clone()).size(12.5).color(fg),
+                            Space::with_width(Length::Fill),
+                            check_mark,
+                        ]
+                        .spacing(8)
+                        .align_y(Vertical::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding(Padding::from([10, 14]))
+                    .style(move |_, status| button::Style {
+                        background: Some(Background::Color(if is_sel {
+                            sec_container
+                        } else if matches!(status, button::Status::Hovered) {
+                            Color {
+                                a: 0.08,
+                                ..text_primary
+                            }
+                        } else {
+                            Color::TRANSPARENT
+                        })),
+                        border: iced::border::rounded(12.0),
+                        ..Default::default()
+                    })
+                    .on_press(Message::SelectDevice(open_ch, full_name)),
+                );
+            }
+
+            // Subtle spacing + Configure devices… row with vector icon
+            menu_col = menu_col.push(Space::with_height(6));
+            let gear = Canvas::new(NavIconProgram {
+                glyph: NavGlyph::Settings,
+                color: accent,
+            })
+            .width(16)
+            .height(16);
+            menu_col = menu_col.push(
+                button(
+                    row![
+                        gear,
+                        text(CONFIGURE_DEVICES_LABEL).size(12.5).color(text_primary),
+                    ]
+                    .spacing(10)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([10, 14]))
+                .style(move |_, status| button::Style {
+                    background: Some(Background::Color(
+                        if matches!(status, button::Status::Hovered) {
+                            sec_container
+                        } else {
+                            pill_bg
+                        },
+                    )),
+                    border: iced::border::rounded(12.0),
+                    ..Default::default()
+                })
+                .on_press(Message::SelectDevice(
+                    open_ch,
+                    CONFIGURE_DEVICES_LABEL.to_string(),
+                )),
+            );
+
+            let popup = container(scrollable(menu_col).height(Length::Shrink))
+                .width(310)
+                .padding(10)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(menu_bg)),
+                    border: iced::border::rounded(18.0),
+                    shadow: iced::Shadow {
+                        color: Color::from_rgba8(0, 0, 0, 0.45),
+                        offset: iced::Vector::new(0.0, 10.0),
+                        blur_radius: 26.0,
+                    },
+                    ..Default::default()
+                });
+
+            // Position popup cleanly below the active column trigger without clipping
+            let ch_idx = channel_index(open_ch);
+            let col_right = ch_idx >= 3;
+            let align_x = if col_right {
+                Horizontal::Right
+            } else {
+                Horizontal::Left
+            };
+            let left_pad = match ch_idx {
+                1 => 160.0,
+                2 => 300.0,
+                _ => 24.0,
+            };
+            let right_pad = match ch_idx {
+                3 => 300.0,
+                4 => 160.0,
+                _ => 24.0,
+            };
+
+            let backdrop = mouse_area(container(
+                Space::with_width(Length::Fill).height(Length::Fill),
+            ))
+            .on_press(Message::CloseDeviceMenu);
+            let positioned = container(popup)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(align_x)
+                .padding(Padding {
+                    top: 170.0,
+                    right: right_pad,
+                    bottom: 24.0,
+                    left: left_pad,
+                });
+
+            stack![base, backdrop, positioned]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            base.into()
+        }
     }
 }
 
@@ -1636,6 +1853,9 @@ enum NavGlyph {
     Aux,
     Mic,
     Settings,
+    ChevronDown,
+    ChevronUp,
+    Check,
 }
 
 struct NavPillBackdrop {
@@ -1753,6 +1973,30 @@ impl canvas::Program<Message> for NavIconProgram {
                         self.color,
                     );
                 }
+            }
+            NavGlyph::ChevronDown => {
+                let p = Path::new(|b| {
+                    b.move_to(Point::new(2.5, 4.5));
+                    b.line_to(Point::new(6.0, 8.0));
+                    b.line_to(Point::new(9.5, 4.5));
+                });
+                frame.stroke(&p, st);
+            }
+            NavGlyph::ChevronUp => {
+                let p = Path::new(|b| {
+                    b.move_to(Point::new(2.5, 8.0));
+                    b.line_to(Point::new(6.0, 4.5));
+                    b.line_to(Point::new(9.5, 8.0));
+                });
+                frame.stroke(&p, st);
+            }
+            NavGlyph::Check => {
+                let p = Path::new(|b| {
+                    b.move_to(Point::new(2.5, 7.5));
+                    b.line_to(Point::new(5.5, 10.5));
+                    b.line_to(Point::new(11.5, 3.5));
+                });
+                frame.stroke(&p, st);
             }
         }
         vec![frame.into_geometry()]
