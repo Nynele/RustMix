@@ -2455,7 +2455,9 @@ impl RustMixM3 {
                 .size(13.0)
                 .wrapping(text::Wrapping::None)
                 .align_x(Horizontal::Center)
+                .align_y(Vertical::Center)
                 .width(Length::Fill)
+                .height(Length::Fill)
                 .color(mute_text),
             )
             .width(Length::Fill)
