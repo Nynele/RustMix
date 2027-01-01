@@ -339,7 +339,16 @@ struct AppDragState {
     source_ch: ChannelId,
     icon: Option<image::Handle>,
     cursor: Point,
+    grab_offset: Point,
+    ghost_w: f32,
+    ghost_h: f32,
     hovered_ch: Option<ChannelId>,
+}
+
+fn estimate_drag_ghost_width(display_name: &str, has_icon: bool) -> f32 {
+    let icon_w = if has_icon { 18.0 + 8.0 } else { 0.0 };
+    let text_w = display_name.chars().count() as f32 * 7.6 + 8.0;
+    (28.0 + icon_w + text_w).clamp(88.0, 220.0)
 }
 
 fn app_key_for_session(sess: &AudioSession) -> String {
@@ -364,6 +373,8 @@ enum Message {
     // Assigned apps drag-and-drop between channels
     StartAppDrag(String, String, ChannelId),
     DragEvent(Event),
+    PointerMoved(Point),
+    WindowResized(Size),
     // Custom M3 titlebar window actions
     DragWindow,
     MinimizeWindow,
@@ -471,6 +482,7 @@ struct RustMixM3 {
     dragging_app: Option<AppDragState>,
     app_icon_cache: HashMap<String, Option<image::Handle>>,
     window_size: Size,
+    last_cursor: Point,
     mic_reactor: Option<MicReactorHandle>,
     mic_snapshot: MicReactorSnapshot,
     output_meter: OutputMeterHandle,
@@ -650,6 +662,7 @@ impl Default for RustMixM3 {
             dragging_app: None,
             app_icon_cache,
             window_size: Size::new(1080.0, 768.0),
+            last_cursor: Point::new(0.0, 0.0),
             mic_reactor: None,
             mic_snapshot: MicReactorSnapshot::default(),
             output_meter: OutputMeterHandle::spawn(),
@@ -954,11 +967,18 @@ impl RustMixM3 {
         } else {
             Subscription::none()
         };
-        if drag_active {
-            Subscription::batch([base_tick, event::listen().map(Message::DragEvent)])
+        let pointer_sub = if drag_active {
+            event::listen().map(Message::DragEvent)
         } else {
-            base_tick
-        }
+            event::listen_with(|ev, _status, _id| match ev {
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::PointerMoved(position))
+                }
+                Event::Window(iced::window::Event::Resized(sz)) => Some(Message::WindowResized(sz)),
+                _ => None,
+            })
+        };
+        Subscription::batch([base_tick, pointer_sub])
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
@@ -1184,6 +1204,12 @@ impl RustMixM3 {
             Message::CloseDeviceMenu => {
                 self.open_device_menu = None;
             }
+            Message::PointerMoved(position) => {
+                self.last_cursor = position;
+            }
+            Message::WindowResized(sz) => {
+                self.window_size = sz;
+            }
             Message::StartAppDrag(app_key, display_name, source_ch) => {
                 let icon = self
                     .sessions
@@ -1192,12 +1218,25 @@ impl RustMixM3 {
                     .and_then(|s| {
                         app_icons::extract_exe_icon(&mut self.app_icon_cache, &s.app_path)
                     });
+                let ghost_w = estimate_drag_ghost_width(&display_name, icon.is_some());
+                let ghost_h = 36.0;
+                // Compute grab offset inside the source column chip so the pill never jumps.
+                let col_idx = channel_index(source_ch) as f32;
+                let content_left = 216.0 + 24.0;
+                let content_w = (self.window_size.width - content_left - 24.0).max(1.0);
+                let col_w = content_w / 6.0;
+                let chip_left = content_left + col_idx * col_w + 16.0;
+                let ox = (self.last_cursor.x - chip_left).clamp(10.0, (ghost_w - 10.0).max(10.0));
+                let oy = ghost_h * 0.5;
                 self.dragging_app = Some(AppDragState {
                     app_key,
                     display_name,
                     source_ch,
                     icon,
-                    cursor: Point::new(0.0, 0.0),
+                    cursor: self.last_cursor,
+                    grab_offset: Point::new(ox, oy),
+                    ghost_w,
+                    ghost_h,
                     hovered_ch: Some(source_ch),
                 });
             }
@@ -1207,6 +1246,7 @@ impl RustMixM3 {
                 };
                 match ev {
                     Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                        self.last_cursor = position;
                         drag.cursor = position;
                         // Map cursor X across the 6 equal Mixer columns inside the content area.
                         let content_left = 216.0 + 24.0;
@@ -2715,12 +2755,17 @@ impl RustMixM3 {
                     ghost_icon,
                     text(drag.display_name.clone())
                         .size(12.5)
+                        .wrapping(text::Wrapping::None)
                         .color(text_primary),
                 ]
                 .spacing(8)
                 .align_y(Vertical::Center),
             )
-            .padding(Padding::from([8, 14]))
+            .width(Length::Fixed(drag.ghost_w))
+            .height(Length::Fixed(drag.ghost_h))
+            .align_y(Vertical::Center)
+            .padding(Padding::from([0, 14]))
+            .clip(true)
             .style(move |_| container::Style {
                 background: Some(Background::Color(ghost_bg)),
                 border: iced::Border {
@@ -2735,12 +2780,19 @@ impl RustMixM3 {
                 },
                 ..Default::default()
             });
-            // Subtract sidebar (216) and titlebar (38) for exact cursor placement inside Mixer area.
-            let gx = (drag.cursor.x - 216.0 - 40.0).max(8.0);
-            let gy = (drag.cursor.y - 38.0 - 18.0).max(8.0);
+            // Subtract sidebar (216) and titlebar (38), preserve grab offset, and clamp inside Mixer bounds
+            // so the pill never deforms, wraps vertically, or clips at the window edges.
+            let area_w = (self.window_size.width - 216.0).max(drag.ghost_w + 16.0);
+            let area_h = (self.window_size.height - 38.0).max(drag.ghost_h + 16.0);
+            let max_x = (area_w - drag.ghost_w - 8.0).max(8.0);
+            let max_y = (area_h - drag.ghost_h - 8.0).max(8.0);
+            let gx = (drag.cursor.x - 216.0 - drag.grab_offset.x).clamp(8.0, max_x);
+            let gy = (drag.cursor.y - 38.0 - drag.grab_offset.y).clamp(8.0, max_y);
             let floating = container(ghost)
                 .width(Length::Fill)
                 .height(Length::Fill)
+                .align_x(Horizontal::Left)
+                .align_y(Vertical::Top)
                 .padding(Padding {
                     top: gy,
                     left: gx,
