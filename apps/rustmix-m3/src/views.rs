@@ -31,6 +31,20 @@ const FILTER_KINDS: [(FilterKind, &str); 5] = [
     (FilterKind::LowPass, "Low Pass"),
 ];
 
+/// Invisible scrollbar helper: mouse-wheel & trackpad scroll smoothly, zero bar ever renders.
+fn m3_hidden_scroll<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    scrollable(content)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(0)
+                .scroller_width(0)
+                .margin(0),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
 /// Material 3 Expressive horizontal slider style with crisp thick active/inactive
 /// track lines and authentic disabled visuals when gated off.
 fn m3_slider_style(
@@ -296,7 +310,8 @@ impl RustMixM3 {
         ]
         .spacing(24);
 
-        let advanced_eq_block: Element<'_, Message> = if self.show_eq_advanced {
+        let eq_t = self.eq_adv_anim.value.clamp(0.0, 1.0);
+        let advanced_eq_block: Element<'_, Message> = if eq_t > 0.01 {
             let mut kind_row = Row::new().spacing(6);
             for (kind, label) in FILTER_KINDS {
                 let active = sel_node.kind == kind;
@@ -450,7 +465,13 @@ impl RustMixM3 {
                 eq_canvas,
                 pills,
                 basic_sliders,
-                advanced_eq_block,
+                container(advanced_eq_block)
+                    .height(if eq_t > 0.01 {
+                        Length::Fixed(118.0 * eq_t)
+                    } else {
+                        Length::Fixed(0.0)
+                    })
+                    .clip(true),
             ]
             .spacing(16),
         )
@@ -485,7 +506,20 @@ impl RustMixM3 {
                 .padding(Padding::from([8, 16]))
                 .style(move |_, _| button::Style {
                     background: Some(Background::Color(if !spatial_on {
-                        Color::from_rgba8(255, 255, 255, if active { 0.08 } else { 0.04 })
+                        // Explicit sRGB dark recessed tone (avoids wgpu linear-alpha brightening)
+                        if self.config.dark_mode {
+                            Color::from_rgb8(
+                                if active { 0x2E } else { 0x23 },
+                                if active { 0x26 } else { 0x1D },
+                                if active { 0x20 } else { 0x19 },
+                            )
+                        } else {
+                            Color::from_rgb8(
+                                if active { 0xDF } else { 0xEC },
+                                if active { 0xD5 } else { 0xE3 },
+                                if active { 0xCE } else { 0xDC },
+                            )
+                        }
                     } else if active {
                         sec_container
                     } else {
@@ -554,7 +588,8 @@ impl RustMixM3 {
             }
         };
 
-        let advanced_fx_block: Element<'_, Message> = if self.show_fx_advanced {
+        let fx_t = self.fx_adv_anim.value.clamp(0.0, 1.0);
+        let advanced_fx_block: Element<'_, Message> = if fx_t > 0.01 {
             column![
                 column![
                     text(format!("Distance · {:.0}%", sp.distance * 100.0))
@@ -681,7 +716,13 @@ impl RustMixM3 {
                     .step(0.05),
                 ]
                 .spacing(6),
-                advanced_fx_block,
+                container(advanced_fx_block)
+                    .height(if fx_t > 0.01 {
+                        Length::Fixed(188.0 * fx_t)
+                    } else {
+                        Length::Fixed(0.0)
+                    })
+                    .clip(true),
             ]
             .spacing(16),
         )
@@ -707,7 +748,7 @@ impl RustMixM3 {
         .spacing(12)
         .align_y(Vertical::Center);
 
-        scrollable(
+        m3_hidden_scroll(
             column![
                 header,
                 Space::with_height(16),
@@ -718,9 +759,6 @@ impl RustMixM3 {
             .padding(24)
             .width(Length::Fill),
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
     }
 
     /// Dedicated Microphone screen with **LIVE Audio Reactor** and clean noise controls (NO EQ).
@@ -872,7 +910,8 @@ impl RustMixM3 {
             ..text_muted
         };
 
-        let advanced_mic_block: Element<'_, Message> = if self.show_mic_advanced {
+        let mic_t = self.mic_adv_anim.value.clamp(0.0, 1.0);
+        let advanced_mic_block: Element<'_, Message> = if mic_t > 0.01 {
             column![
                 row![
                     column![
@@ -1088,7 +1127,13 @@ impl RustMixM3 {
                         .step(0.5),
                 ]
                 .spacing(6),
-                advanced_mic_block,
+                container(advanced_mic_block)
+                    .height(if mic_t > 0.01 {
+                        Length::Fixed(242.0 * mic_t)
+                    } else {
+                        Length::Fixed(0.0)
+                    })
+                    .clip(true),
             ]
             .spacing(18),
         )
@@ -1114,7 +1159,7 @@ impl RustMixM3 {
         .spacing(12)
         .align_y(Vertical::Center);
 
-        scrollable(
+        m3_hidden_scroll(
             column![
                 header,
                 Space::with_height(14),
@@ -1127,9 +1172,6 @@ impl RustMixM3 {
             .padding(24)
             .width(Length::Fill),
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
     }
 
     pub(super) fn view_settings(&self) -> Element<'_, Message> {
@@ -1786,7 +1828,8 @@ impl RustMixM3 {
                         |s| text(s.clone()).size(12.5).color(accent).into(),
                     );
 
-                let whats_new_block: Element<'_, Message> = if self.show_whats_new {
+                let wn_t = self.whats_new_anim.value.clamp(0.0, 1.0);
+                let whats_new_block: Element<'_, Message> = if wn_t > 0.01 {
                     container(
                         column![
                             text(format!(
@@ -1977,9 +2020,6 @@ impl RustMixM3 {
             }
         };
 
-        scrollable(container(content).padding(24).width(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        m3_hidden_scroll(container(content).padding(24).width(Length::Fill))
     }
 }

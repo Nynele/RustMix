@@ -428,6 +428,11 @@ struct RustMixM3 {
     show_fx_advanced: bool,
     show_mic_advanced: bool,
     show_whats_new: bool,
+    eq_adv_anim: Spring,
+    fx_adv_anim: Spring,
+    mic_adv_anim: Spring,
+    whats_new_anim: Spring,
+    dwm_applied: bool,
     defaults_status: Option<String>,
     update_status: Option<String>,
     toast: Option<(String, Instant)>,
@@ -509,6 +514,11 @@ impl Default for RustMixM3 {
             show_fx_advanced: false,
             show_mic_advanced: false,
             show_whats_new: false,
+            eq_adv_anim: Spring::spatial(0.0),
+            fx_adv_anim: Spring::spatial(0.0),
+            mic_adv_anim: Spring::spatial(0.0),
+            whats_new_anim: Spring::spatial(0.0),
+            dwm_applied: false,
             defaults_status: None,
             update_status: None,
             toast: None,
@@ -744,7 +754,11 @@ impl RustMixM3 {
             .any(|&v| v > 0.002);
         let springs_active = self.nav_pill_slot.is_active()
             || self.mute_morph.iter().any(Spring::is_active)
-            || self.mute_color.iter().any(Spring::is_active);
+            || self.mute_color.iter().any(Spring::is_active)
+            || self.eq_adv_anim.is_active()
+            || self.fx_adv_anim.is_active()
+            || self.mic_adv_anim.is_active()
+            || self.whats_new_anim.is_active();
         let mic_active = self.page == Page::Channel(ChannelId::Mic);
         let mixer_active = self.page == Page::Mixer;
         if springs_active {
@@ -804,8 +818,18 @@ impl RustMixM3 {
                 self.last_meter_tick = now;
                 self.meter_phase += dt;
 
+                // Apply native Windows 11 DWM rounded corners once the window is visible.
+                if !self.dwm_applied {
+                    system::apply_native_rounded_corners(self.config.dark_mode);
+                    self.dwm_applied = true;
+                }
+
                 // Step M3 Expressive spring animations (spatial + effects)
                 self.nav_pill_slot.step(dt);
+                self.eq_adv_anim.step(dt);
+                self.fx_adv_anim.step(dt);
+                self.mic_adv_anim.step(dt);
+                self.whats_new_anim.step(dt);
                 for i in 0..6 {
                     self.mute_morph[i].step(dt);
                     self.mute_color[i].step(dt);
@@ -1212,12 +1236,21 @@ impl RustMixM3 {
             }
             Message::ToggleEqAdvanced => {
                 self.show_eq_advanced = !self.show_eq_advanced;
+                self.eq_adv_anim
+                    .set_target(if self.show_eq_advanced { 1.0 } else { 0.0 });
+                self.last_meter_tick = Instant::now();
             }
             Message::ToggleFxAdvanced => {
                 self.show_fx_advanced = !self.show_fx_advanced;
+                self.fx_adv_anim
+                    .set_target(if self.show_fx_advanced { 1.0 } else { 0.0 });
+                self.last_meter_tick = Instant::now();
             }
             Message::ToggleMicAdvanced => {
                 self.show_mic_advanced = !self.show_mic_advanced;
+                self.mic_adv_anim
+                    .set_target(if self.show_mic_advanced { 1.0 } else { 0.0 });
+                self.last_meter_tick = Instant::now();
             }
             // Settings Categories & System
             Message::OpenSettingsCategory(cat) => {
@@ -1301,6 +1334,9 @@ impl RustMixM3 {
             }
             Message::ToggleWhatsNew => {
                 self.show_whats_new = !self.show_whats_new;
+                self.whats_new_anim
+                    .set_target(if self.show_whats_new { 1.0 } else { 0.0 });
+                self.last_meter_tick = Instant::now();
             }
             Message::SelectDeviceManagerChannel(ch) => {
                 self.device_manager_channel = ch;
@@ -1355,6 +1391,7 @@ impl RustMixM3 {
             Message::ToggleDarkMode(on) => {
                 self.config.dark_mode = on;
                 self.refresh_tokens();
+                system::apply_native_rounded_corners(on);
                 self.css_editor = text_editor::Content::with_text(&self.tokens.to_css());
                 self.config.save();
             }
@@ -1533,11 +1570,7 @@ impl RustMixM3 {
         };
 
         let bg_surface = ic(self.tokens.bg_surface);
-        let win_radius = (self.tokens.radius_card as f32).clamp(0.0, 32.0);
-        let outline_edge = Color {
-            a: 0.16,
-            ..ic(self.tokens.text_muted)
-        };
+        // Real native Windows 11 DWM rounded corners & shadow — zero fake inner arc stroke!
         let app_shell: Element<'_, Message> = container(
             column![
                 titlebar,
@@ -1550,11 +1583,6 @@ impl RustMixM3 {
         .height(Length::Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(bg_surface)),
-            border: iced::Border {
-                radius: win_radius.into(),
-                width: 1.0,
-                color: outline_edge,
-            },
             ..Default::default()
         })
         .into();
@@ -2237,19 +2265,28 @@ impl RustMixM3 {
                 )),
             );
 
-            let popup = container(scrollable(menu_col).height(Length::Shrink))
-                .width(310)
-                .padding(10)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(menu_bg)),
-                    border: iced::border::rounded(18.0),
-                    shadow: iced::Shadow {
-                        color: Color::from_rgba8(0, 0, 0, 0.45),
-                        offset: iced::Vector::new(0.0, 10.0),
-                        blur_radius: 26.0,
-                    },
-                    ..Default::default()
-                });
+            let popup = container(
+                scrollable(menu_col).height(Length::Shrink).direction(
+                    scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(0)
+                            .scroller_width(0)
+                            .margin(0),
+                    ),
+                ),
+            )
+            .width(310)
+            .padding(10)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(menu_bg)),
+                border: iced::border::rounded(18.0),
+                shadow: iced::Shadow {
+                    color: Color::from_rgba8(0, 0, 0, 0.45),
+                    offset: iced::Vector::new(0.0, 10.0),
+                    blur_radius: 26.0,
+                },
+                ..Default::default()
+            });
 
             // Position popup cleanly below the active column trigger without clipping
             let ch_idx = channel_index(open_ch);
@@ -3125,7 +3162,7 @@ fn main() -> iced::Result {
     .window(iced::window::Settings {
         min_size: Some(Size::new(1080.0, 640.0)),
         decorations: false,
-        transparent: true,
+        transparent: false,
         icon: build_m3_window_icon(),
         ..Default::default()
     })
