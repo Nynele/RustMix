@@ -11,7 +11,7 @@ rustmix-core.workspace = true
 rustmix-audio.workspace = true
 rustmix-dsp.workspace = true
 rustmix-updater = { path = "../../crates/rustmix-updater" }
-iced = { version = "0.13.1", default-features = false, features = ["wgpu", "tiny-skia", "fira-sans", "canvas", "tokio"] }
+iced = { version = "0.13.1", default-features = false, features = ["wgpu", "tiny-skia", "fira-sans", "canvas", "image", "tokio"] }
 serde.workspace = true
 serde_json.workspace = true
 

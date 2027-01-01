@@ -22,6 +22,7 @@
     clippy::unused_self
 )]
 
+mod app_icons;
 mod i18n;
 mod mic_reactor;
 mod motion;
@@ -42,12 +43,12 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{
-    Column, Row, Space, button, column, container, mouse_area, row, scrollable, stack, text,
+    Column, Row, Space, button, column, container, image, mouse_area, row, scrollable, stack, text,
     text_editor,
 };
 use iced::{
-    Background, Color, Element, Length, Padding, Point, Rectangle, Size, Subscription, Task, Theme,
-    time,
+    Background, Color, Element, Event, Length, Padding, Point, Rectangle, Size, Subscription, Task,
+    Theme, event, keyboard, time,
 };
 use mic_reactor::{MicReactorHandle, MicReactorSnapshot};
 use motion::{Spring, lerp, lerp_color};
@@ -248,6 +249,8 @@ struct M3Config {
     channel_device_priority: HashMap<ChannelId, Vec<String>>,
     #[serde(default)]
     channel_excluded_devices: HashMap<ChannelId, Vec<String>>,
+    #[serde(default)]
+    app_assignments: HashMap<String, ChannelId>,
     #[serde(flatten)]
     extra: HashMap<String, serde_json::Value>,
 }
@@ -286,6 +289,7 @@ impl Default for M3Config {
             excluded_capture_devices: Vec::new(),
             channel_device_priority: HashMap::new(),
             channel_excluded_devices: HashMap::new(),
+            app_assignments: HashMap::new(),
             extra: HashMap::new(),
         }
     }
@@ -323,6 +327,24 @@ impl M3Config {
 }
 
 #[derive(Clone, Debug)]
+struct AppDragState {
+    app_key: String,
+    display_name: String,
+    source_ch: ChannelId,
+    icon: Option<image::Handle>,
+    cursor: Point,
+    hovered_ch: Option<ChannelId>,
+}
+
+fn app_key_for_session(sess: &AudioSession) -> String {
+    if !sess.app_path.trim().is_empty() {
+        sess.app_path.trim().to_ascii_lowercase()
+    } else {
+        sess.display_name.trim().to_ascii_lowercase()
+    }
+}
+
+#[derive(Clone, Debug)]
 enum Message {
     Noop,
     Navigate(Page),
@@ -333,6 +355,9 @@ enum Message {
     SelectDevice(ChannelId, String),
     ToggleDeviceMenu(ChannelId),
     CloseDeviceMenu,
+    // Assigned apps drag-and-drop between channels
+    StartAppDrag(String, String, ChannelId),
+    DragEvent(Event),
     // Custom M3 titlebar window actions
     DragWindow,
     MinimizeWindow,
@@ -437,6 +462,9 @@ struct RustMixM3 {
     update_status: Option<String>,
     toast: Option<(String, Instant)>,
     open_device_menu: Option<ChannelId>,
+    dragging_app: Option<AppDragState>,
+    app_icon_cache: HashMap<String, Option<image::Handle>>,
+    window_size: Size,
     mic_reactor: Option<MicReactorHandle>,
     mic_snapshot: MicReactorSnapshot,
     output_meter: OutputMeterHandle,
@@ -497,6 +525,10 @@ impl Default for RustMixM3 {
                 .unwrap_or(false);
             Spring::effects(if muted { 1.0 } else { 0.0 })
         });
+        let mut app_icon_cache = HashMap::new();
+        for sess in &sessions {
+            let _ = app_icons::extract_exe_icon(&mut app_icon_cache, &sess.app_path);
+        }
         Self {
             config,
             tokens,
@@ -523,6 +555,9 @@ impl Default for RustMixM3 {
             update_status: None,
             toast: None,
             open_device_menu: None,
+            dragging_app: None,
+            app_icon_cache,
+            window_size: Size::new(1080.0, 768.0),
             mic_reactor: None,
             mic_snapshot: MicReactorSnapshot::default(),
             output_meter: OutputMeterHandle::spawn(),
@@ -761,12 +796,18 @@ impl RustMixM3 {
             || self.whats_new_anim.is_active();
         let mic_active = self.page == Page::Channel(ChannelId::Mic);
         let mixer_active = self.page == Page::Mixer;
-        if springs_active {
+        let drag_active = self.dragging_app.is_some();
+        let base_tick = if springs_active {
             time::every(Duration::from_millis(16)).map(|_| Message::Tick)
         } else if meters_active || mic_active || mixer_active {
             time::every(Duration::from_millis(33)).map(|_| Message::Tick)
         } else {
             Subscription::none()
+        };
+        if drag_active {
+            Subscription::batch([base_tick, event::listen().map(Message::DragEvent)])
+        } else {
+            base_tick
         }
     }
 
@@ -808,6 +849,12 @@ impl RustMixM3 {
                                 !is_system_session(sess.pid, &sess.app_path, &sess.display_name)
                             })
                             .collect();
+                        for sess in &self.sessions {
+                            let _ = app_icons::extract_exe_icon(
+                                &mut self.app_icon_cache,
+                                &sess.app_path,
+                            );
+                        }
                     }
                     self.reconcile_backup_devices();
                 }
@@ -970,6 +1017,102 @@ impl RustMixM3 {
             }
             Message::CloseDeviceMenu => {
                 self.open_device_menu = None;
+            }
+            Message::StartAppDrag(app_key, display_name, source_ch) => {
+                let icon = self
+                    .sessions
+                    .iter()
+                    .find(|s| app_key_for_session(s) == app_key)
+                    .and_then(|s| {
+                        app_icons::extract_exe_icon(&mut self.app_icon_cache, &s.app_path)
+                    });
+                self.dragging_app = Some(AppDragState {
+                    app_key,
+                    display_name,
+                    source_ch,
+                    icon,
+                    cursor: Point::new(0.0, 0.0),
+                    hovered_ch: Some(source_ch),
+                });
+            }
+            Message::DragEvent(ev) => {
+                let Some(mut drag) = self.dragging_app.take() else {
+                    return Task::none();
+                };
+                match ev {
+                    Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                        drag.cursor = position;
+                        // Map cursor X across the 6 equal Mixer columns inside the content area.
+                        let content_left = 216.0 + 24.0;
+                        let content_w = (self.window_size.width - content_left - 24.0).max(1.0);
+                        if position.x >= content_left
+                            && position.x <= self.window_size.width - 24.0
+                            && position.y >= 70.0
+                            && position.y <= self.window_size.height - 16.0
+                        {
+                            let idx = (((position.x - content_left) / content_w) * 6.0)
+                                .floor()
+                                .clamp(0.0, 5.0) as usize;
+                            let ch = APP_CHANNELS[idx];
+                            // Playback apps drop only onto Game/Chat/Media/Aux.
+                            drag.hovered_ch = match ch {
+                                ChannelId::Game
+                                | ChannelId::Chat
+                                | ChannelId::Media
+                                | ChannelId::Aux => Some(ch),
+                                _ => None,
+                            };
+                        } else {
+                            drag.hovered_ch = None;
+                        }
+                        self.dragging_app = Some(drag);
+                    }
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                        if let Some(target_ch) = drag.hovered_ch
+                            && target_ch != drag.source_ch
+                        {
+                            self.config
+                                .app_assignments
+                                .insert(drag.app_key.clone(), target_ch);
+                            self.config.save();
+                            // Attempt live endpoint routing if a virtual RustMix target exists.
+                            let target_kw = channel_label(target_ch).to_ascii_lowercase();
+                            if let Some(ep) = self.devices.iter().find(|d| {
+                                let lower = d.name.to_ascii_lowercase();
+                                lower.contains("rustmix") && lower.contains(&target_kw)
+                            }) {
+                                for sess in self
+                                    .sessions
+                                    .iter()
+                                    .filter(|s| app_key_for_session(s) == drag.app_key)
+                                {
+                                    let _ =
+                                        rustmix_audio::set_app_render_endpoint(sess.pid, &ep.id);
+                                }
+                            }
+                            let msg = format!(
+                                "{} {} {}",
+                                drag.display_name,
+                                self.config.language.tr("moved to", "movido a"),
+                                channel_label(target_ch)
+                            );
+                            self.toast = Some((msg, Instant::now() + Duration::from_secs(3)));
+                        }
+                    }
+                    Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                        ..
+                    }) => {
+                        // Cancel drag cleanly without changing assignments.
+                    }
+                    Event::Window(iced::window::Event::Resized(sz)) => {
+                        self.window_size = sz;
+                        self.dragging_app = Some(drag);
+                    }
+                    _ => {
+                        self.dragging_app = Some(drag);
+                    }
+                }
             }
             Message::DragWindow => {
                 return iced::window::get_latest().and_then(iced::window::drag);
@@ -2087,21 +2230,77 @@ impl RustMixM3 {
                     .color(text_muted)
                     .into()
             } else {
-                let matching: Vec<_> = self.sessions.iter().take(2).collect();
+                // Deduplicate active sessions by app key and assign each to ONE channel.
+                let mut seen: Vec<String> = Vec::new();
+                let mut matching: Vec<&AudioSession> = Vec::new();
+                for sess in &self.sessions {
+                    let key = app_key_for_session(sess);
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    let assigned = self
+                        .config
+                        .app_assignments
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(ChannelId::Game);
+                    if assigned == ch_id {
+                        seen.push(key);
+                        matching.push(sess);
+                    }
+                }
                 if matching.is_empty() {
                     text(lang.tr("No active apps", "Sin apps activas"))
                         .size(12)
                         .color(text_muted)
                         .into()
                 } else {
-                    let mut col = Column::new().spacing(4);
-                    for sess in matching {
+                    let mut col = Column::new().spacing(6);
+                    for sess in matching.into_iter().take(4) {
+                        let key = app_key_for_session(sess);
                         let name = clean_display_name(&sess.display_name);
-                        col = col.push(text(name).size(12).color(text_primary));
+                        let icon_handle = self
+                            .app_icon_cache
+                            .get(&sess.app_path.trim().to_ascii_lowercase())
+                            .and_then(Clone::clone);
+                        let icon_el: Element<'_, Message> = if let Some(h) = icon_handle {
+                            image(h).width(18).height(18).into()
+                        } else {
+                            let initial = name.chars().next().unwrap_or('•').to_ascii_uppercase();
+                            container(text(initial.to_string()).size(10).color(text_primary))
+                                .width(18)
+                                .height(18)
+                                .align_x(Horizontal::Center)
+                                .align_y(Vertical::Center)
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(pill_bg)),
+                                    border: iced::border::rounded(5.0),
+                                    ..Default::default()
+                                })
+                                .into()
+                        };
+                        let chip = mouse_area(
+                            row![
+                                icon_el,
+                                text(name.clone())
+                                    .size(12)
+                                    .wrapping(text::Wrapping::None)
+                                    .color(text_primary),
+                            ]
+                            .spacing(7)
+                            .align_y(Vertical::Center),
+                        )
+                        .on_press(Message::StartAppDrag(key, name, ch_id));
+                        col = col.push(chip);
                     }
                     col.into()
                 }
             };
+
+            let is_drop_target = self
+                .dragging_app
+                .as_ref()
+                .is_some_and(|d| d.hovered_ch == Some(ch_id) && d.source_ch != ch_id);
 
             let card = container(
                 column![
@@ -2116,7 +2315,7 @@ impl RustMixM3 {
                     vol_row,
                     Space::with_height(6),
                     apps_label,
-                    container(apps_hint).height(44),
+                    container(apps_hint).height(52),
                 ]
                 .spacing(12)
                 .height(Length::Fill),
@@ -2126,7 +2325,15 @@ impl RustMixM3 {
             .padding(16)
             .style(move |_| container::Style {
                 background: Some(Background::Color(card_bg)),
-                border: iced::border::rounded(card_radius),
+                border: iced::Border {
+                    radius: card_radius.into(),
+                    width: if is_drop_target { 2.0 } else { 0.0 },
+                    color: if is_drop_target {
+                        accent
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                },
                 ..Default::default()
             });
 
@@ -2323,6 +2530,58 @@ impl RustMixM3 {
                 });
 
             stack![base, backdrop, positioned]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else if let Some(drag) = &self.dragging_app {
+            let ghost_icon: Element<'_, Message> = if let Some(h) = &drag.icon {
+                image(h.clone()).width(18).height(18).into()
+            } else {
+                Space::with_width(0).into()
+            };
+            let ghost_bg = if self.config.dark_mode {
+                Color::from_rgb8(0x36, 0x29, 0x20)
+            } else {
+                Color::from_rgb8(0xFF, 0xEB, 0xDD)
+            };
+            let ghost = container(
+                row![
+                    ghost_icon,
+                    text(drag.display_name.clone())
+                        .size(12.5)
+                        .color(text_primary),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+            )
+            .padding(Padding::from([8, 14]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(ghost_bg)),
+                border: iced::Border {
+                    radius: 999.0.into(),
+                    width: 1.5,
+                    color: accent,
+                },
+                shadow: iced::Shadow {
+                    color: Color::from_rgba8(0, 0, 0, 0.45),
+                    offset: iced::Vector::new(0.0, 8.0),
+                    blur_radius: 20.0,
+                },
+                ..Default::default()
+            });
+            // Subtract sidebar (216) and titlebar (38) for exact cursor placement inside Mixer area.
+            let gx = (drag.cursor.x - 216.0 - 40.0).max(8.0);
+            let gy = (drag.cursor.y - 38.0 - 18.0).max(8.0);
+            let floating = container(ghost)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: gy,
+                    left: gx,
+                    right: 0.0,
+                    bottom: 0.0,
+                });
+            stack![base, floating]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
