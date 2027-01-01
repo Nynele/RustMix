@@ -41,6 +41,7 @@
 
 mod dev_bar;
 mod device_manager;
+mod theme;
 mod updater;
 #[path = "../../rustmix/src/virtual_bridge.rs"]
 mod virtual_bridge;
@@ -248,6 +249,12 @@ struct WinUiConfig {
     show_debug_status: bool,
     #[serde(default)]
     device_manager: device_manager::DeviceManagerState,
+    /// Active built-in theme id (`""` / `"fluent"` = default, `"material3-expressive"`, or custom `.css` stem).
+    #[serde(default)]
+    theme_id: String,
+    /// Preserve unknown config keys across builds/updates.
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +332,8 @@ impl Default for WinUiConfig {
             language: AppLanguage::System,
             show_debug_status: false,
             device_manager: device_manager::DeviceManagerState::default(),
+            theme_id: String::new(),
+            extra: HashMap::new(),
         }
     }
 }
@@ -1166,6 +1175,16 @@ enum Msg {
     SetChatMix(f64),
     ToggleDarkMode(bool),
     SetThemeMode(ThemeMode),
+    SelectTheme(String),
+    SetThemeEditorName(String),
+    SetThemeEditorCss(String),
+    PreviewThemeCss,
+    SaveCustomTheme,
+    DeleteCustomTheme(String),
+    ResetThemeEditorToBuiltin(theme::BuiltinTheme),
+    ImportThemeFile,
+    ExportThemeFile,
+    OpenThemesFolder,
     SetBackdrop(BackdropKind),
     SetAccent([u8; 3]),
     SetAccentChannel {
@@ -1276,6 +1295,7 @@ enum DropdownId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsCategory {
     Application,
+    Themes,
     System,
     Devices,
 }
@@ -1367,6 +1387,11 @@ struct RustMixWinUi {
     hovered_copy_logs: bool,
     config: WinUiConfig,
     updater_state: std::sync::Arc<std::sync::Mutex<UpdaterUiState>>,
+    active_tokens: theme::ThemeTokens,
+    theme_errors: Vec<theme::ThemeParseError>,
+    theme_editor_name: String,
+    theme_editor_css: String,
+    theme_status_msg: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1401,10 +1426,49 @@ fn current_time_label() -> String {
     format!("{hh:02}:{mm:02} UTC")
 }
 
+const fn to_winui_color(c: theme::ThemeColor) -> Color {
+    Color {
+        a: c.a,
+        r: c.r,
+        g: c.g,
+        b: c.b,
+    }
+}
+
+fn resolve_active_theme(config: &WinUiConfig) -> (theme::ThemeTokens, Vec<theme::ThemeParseError>) {
+    let is_dark = config.effective_theme() != ThemeMode::Light;
+    if let Some(builtin) = theme::BuiltinTheme::from_id(&config.theme_id) {
+        return (
+            theme::ThemeTokens::builtin(builtin, is_dark, config.accent_rgb),
+            Vec::new(),
+        );
+    }
+    let fallback =
+        theme::ThemeTokens::builtin(theme::BuiltinTheme::Fluent, is_dark, config.accent_rgb);
+    match theme::load_custom_theme_css(&config.theme_id) {
+        Ok(css) => {
+            let parsed = theme::parse_theme_css(&fallback, &css);
+            (parsed.tokens, parsed.errors)
+        }
+        Err(err) => (
+            fallback,
+            vec![theme::ThemeParseError {
+                line: 1,
+                message: format!("Could not load custom theme '{}': {err}", config.theme_id),
+            }],
+        ),
+    }
+}
+
 impl RustMixWinUi {
     const fn accent_color(&self) -> Color {
-        let [r, g, b] = self.config.accent_rgb;
-        Color { a: 255, r, g, b }
+        to_winui_color(self.active_tokens.accent)
+    }
+
+    fn refresh_theme_tokens(&mut self) {
+        let (tokens, errors) = resolve_active_theme(&self.config);
+        self.active_tokens = tokens;
+        self.theme_errors = errors;
     }
 
     fn spawn_update_check(&self) {
@@ -2105,75 +2169,19 @@ impl RustMixWinUi {
     }
 
     fn card_bg(&self) -> Color {
-        if self.config.dark_mode {
-            Color {
-                a: 26,
-                r: 255,
-                g: 255,
-                b: 255,
-            }
-        } else {
-            Color {
-                a: 185,
-                r: 255,
-                g: 255,
-                b: 255,
-            }
-        }
+        to_winui_color(self.active_tokens.bg_card)
     }
 
     fn card_border(&self) -> Color {
-        if self.config.dark_mode {
-            Color {
-                a: 30,
-                r: 255,
-                g: 255,
-                b: 255,
-            }
-        } else {
-            Color {
-                a: 34,
-                r: 0,
-                g: 0,
-                b: 0,
-            }
-        }
+        to_winui_color(self.active_tokens.border)
     }
 
     fn subtle_surface(&self) -> Color {
-        if self.config.dark_mode {
-            Color {
-                a: 16,
-                r: 255,
-                g: 255,
-                b: 255,
-            }
-        } else {
-            Color {
-                a: 14,
-                r: 0,
-                g: 0,
-                b: 0,
-            }
-        }
+        to_winui_color(self.active_tokens.bg_subtle)
     }
 
     fn muted_text(&self) -> Color {
-        if self.config.dark_mode {
-            Color {
-                a: 185,
-                r: 210,
-                g: 214,
-                b: 222,
-            }
-        } else {
-            Color {
-                a: 190,
-                r: 68,
-                g: 74,
-                b: 84,
-            }
-        }
+        to_winui_color(self.active_tokens.text_muted)
     }
 
     fn settings_card(&self, content: View) -> Border {
@@ -2181,8 +2189,8 @@ impl RustMixWinUi {
             .background(self.card_bg())
             .border_brush(self.card_border())
             .border_thickness(1.0)
-            .corner_radius(8.0)
-            .padding(16.0)
+            .corner_radius(self.active_tokens.radius_card)
+            .padding(self.active_tokens.card_padding)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .content(content)
     }
@@ -2593,45 +2601,91 @@ impl RustMixWinUi {
                 let meter_h = self.current_mixer_fader_height();
                 let tick_y = fader_y_from_pct_with_height(100.0, meter_h);
                 let meter_color = if meter_peak > 0.88 {
-                    Color {
-                        a: 255,
-                        r: 236,
-                        g: 83,
-                        b: 86,
-                    }
+                    to_winui_color(self.active_tokens.meter_clip)
                 } else if meter_peak > 0.65 {
-                    Color {
-                        a: 255,
-                        r: 245,
-                        g: 184,
-                        b: 65,
-                    }
+                    to_winui_color(self.active_tokens.meter_tertiary)
+                } else if self.active_tokens.meter_style == theme::MeterStyle::Expressive {
+                    to_winui_color(self.active_tokens.meter_active)
                 } else {
                     ch_dot_color
                 };
-                // Shared rounded capsule geometry matching the fader line exactly in width, radius & colors.
-                let mut meter_children = build_mixer_rail_base(0.0, meter_h, tick_y);
-                meter_children.push(build_mixer_rail_tick(
-                    (MIXER_METER_WIDTH - MIXER_METER_TICK_WIDTH) * 0.5,
-                    MIXER_METER_TICK_WIDTH,
-                    tick_y,
-                ));
-                if let Some(seg) = compute_meter_fill_geometry(meter_peak, meter_h) {
-                    meter_children.push(render_capsule_segment(seg, meter_color));
-                }
-                if let Some(seg) = compute_meter_peak_hold_geometry(hold_peak, meter_h) {
-                    meter_children.push(render_capsule_segment(
-                        seg,
-                        Color {
-                            a: 235,
-                            r: 245,
-                            g: 247,
-                            b: 252,
-                        },
+                let m_w = self.active_tokens.meter_width;
+                let mut meter_children = if self.active_tokens.meter_style
+                    == theme::MeterStyle::Expressive
+                {
+                    let mut v = vec![
+                        Rectangle::new()
+                            .width(m_w)
+                            .height(meter_h)
+                            .radius_x(m_w * 0.5)
+                            .radius_y(m_w * 0.5)
+                            .fill(to_winui_color(self.active_tokens.meter_inactive))
+                            .canvas_left(0.0)
+                            .canvas_top(0.0)
+                            .into(),
+                    ];
+                    v.push(build_mixer_rail_tick(
+                        (m_w - MIXER_METER_TICK_WIDTH) * 0.5,
+                        MIXER_METER_TICK_WIDTH,
+                        tick_y,
                     ));
-                }
+                    if meter_peak > 0.01 {
+                        let fh = (f64::from(meter_peak) * meter_h).clamp(m_w * 0.75, meter_h);
+                        let r = (m_w * 0.5).min(fh * 0.5);
+                        v.push(
+                            Rectangle::new()
+                                .width(m_w)
+                                .height(fh)
+                                .radius_x(r)
+                                .radius_y(r)
+                                .fill(meter_color)
+                                .canvas_left(0.0)
+                                .canvas_top(meter_h - fh)
+                                .into(),
+                        );
+                    }
+                    if hold_peak > 0.02 {
+                        let hy = ((1.0 - f64::from(hold_peak)) * meter_h).clamp(0.0, meter_h - 3.0);
+                        v.push(
+                            Rectangle::new()
+                                .width(m_w)
+                                .height(3.0)
+                                .radius_x(1.5)
+                                .radius_y(1.5)
+                                .fill(to_winui_color(self.active_tokens.text_primary))
+                                .canvas_left(0.0)
+                                .canvas_top(hy)
+                                .into(),
+                        );
+                    }
+                    v
+                } else {
+                    // Shared rounded capsule geometry matching the Fluent fader line exactly.
+                    let mut v = build_mixer_rail_base(0.0, meter_h, tick_y);
+                    v.push(build_mixer_rail_tick(
+                        (MIXER_METER_WIDTH - MIXER_METER_TICK_WIDTH) * 0.5,
+                        MIXER_METER_TICK_WIDTH,
+                        tick_y,
+                    ));
+                    if let Some(seg) = compute_meter_fill_geometry(meter_peak, meter_h) {
+                        v.push(render_capsule_segment(seg, meter_color));
+                    }
+                    if let Some(seg) = compute_meter_peak_hold_geometry(hold_peak, meter_h) {
+                        v.push(render_capsule_segment(
+                            seg,
+                            Color {
+                                a: 235,
+                                r: 245,
+                                g: 247,
+                                b: 252,
+                            },
+                        ));
+                    }
+                    v
+                };
+                let _ = &mut meter_children;
                 let meter_bar = Canvas::new()
-                    .width(MIXER_METER_WIDTH)
+                    .width(m_w)
                     .height(meter_h)
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_column(1)
@@ -2822,7 +2876,7 @@ impl RustMixWinUi {
                 let fader_row = Grid::new()
                     .columns([
                         GridLength::Pixel(fader_w),
-                        GridLength::Pixel(MIXER_METER_WIDTH),
+                        GridLength::Pixel(self.active_tokens.meter_width),
                     ])
                     .column_spacing(10.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
@@ -2838,8 +2892,8 @@ impl RustMixWinUi {
                         self.card_border()
                     })
                     .border_thickness(if is_drop_target { 2.0 } else { 1.0 })
-                    .corner_radius(8.0)
-                    .padding(10.0)
+                    .corner_radius(self.active_tokens.radius_card)
+                    .padding(self.active_tokens.card_padding.min(18.0))
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .vertical_alignment(VerticalAlignment::Stretch)
                     .grid_column(i32::try_from(idx).unwrap_or(0))
@@ -3066,7 +3120,7 @@ impl RustMixWinUi {
                                     .grid_row(5),
                                 Border::new()
                                     .background(self.subtle_surface())
-                                    .corner_radius(6.0)
+                                    .corner_radius(self.active_tokens.radius_control.min(18.0))
                                     .padding(6.0)
                                     .horizontal_alignment(HorizontalAlignment::Stretch)
                                     .vertical_alignment(VerticalAlignment::Stretch)
@@ -4396,9 +4450,16 @@ impl RustMixWinUi {
             }
         };
 
+        let sl_track_h = self.active_tokens.slider_track_height;
+        let sl_thumb_d = self.active_tokens.slider_thumb_size;
+        let sl_bar_h = sl_thumb_d.max(22.0) + 2.0;
+        let sl_track_top = (sl_bar_h - sl_track_h) * 0.5;
+        let sl_thumb_top = (sl_bar_h - sl_thumb_d) * 0.5;
+        let sl_track_r = sl_track_h * 0.5;
+        let sl_thumb_r = sl_thumb_d * 0.5;
         let left_w = (t * track_w).clamp(0.0, track_w);
         let right_w = (track_w - left_w).max(0.0);
-        let thumb_x = (left_w - 8.0).clamp(0.0, (track_w - 16.0).max(0.0));
+        let thumb_x = (left_w - sl_thumb_r).clamp(0.0, (track_w - sl_thumb_d).max(0.0));
         let header_text = header.into();
         let slider_id = slider_drag_id(&header_text, min, max, track_w);
 
@@ -4515,34 +4576,34 @@ impl RustMixWinUi {
         let bar = bar.content(
             Canvas::new()
                 .width(track_w)
-                .height(22.0)
+                .height(sl_bar_h)
                 .is_hit_test_visible(false)
                 .children((
                     Rectangle::new()
                         .width(left_w)
-                        .height(4.0)
-                        .radius_x(2.0)
-                        .radius_y(2.0)
+                        .height(sl_track_h)
+                        .radius_x(sl_track_r)
+                        .radius_y(sl_track_r)
                         .fill(fill_col)
                         .canvas_left(0.0)
-                        .canvas_top(9.0),
+                        .canvas_top(sl_track_top),
                     Rectangle::new()
                         .width(right_w)
-                        .height(4.0)
-                        .radius_x(2.0)
-                        .radius_y(2.0)
+                        .height(sl_track_h)
+                        .radius_x(sl_track_r)
+                        .radius_y(sl_track_r)
                         .fill(track_col)
                         .canvas_left(left_w)
-                        .canvas_top(9.0),
+                        .canvas_top(sl_track_top),
                     Border::new()
-                        .width(16.0)
-                        .height(16.0)
-                        .corner_radius(8.0)
+                        .width(sl_thumb_d)
+                        .height(sl_thumb_d)
+                        .corner_radius(sl_thumb_r)
                         .background(thumb_bg)
                         .border_brush(thumb_border)
                         .border_thickness(2.0)
                         .canvas_left(thumb_x)
-                        .canvas_top(3.0),
+                        .canvas_top(sl_thumb_top),
                 )),
         );
 
@@ -6417,6 +6478,289 @@ impl RustMixWinUi {
     }
 
     #[allow(clippy::too_many_lines)]
+    fn build_themes_body(&self, ctx: &ViewContext<Self>) -> View {
+        let lang = self.config.language;
+        let accent = self.accent_color();
+        let active_id = if self.config.theme_id.is_empty() {
+            theme::BuiltinTheme::Fluent.id()
+        } else {
+            self.config.theme_id.as_str()
+        };
+
+        let builtin_cards: Vec<View> = theme::BuiltinTheme::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(idx, builtin)| {
+                let is_active = theme::BuiltinTheme::from_id(active_id) == Some(builtin);
+                let id_str = builtin.id().to_string();
+                let desc = match builtin {
+                    theme::BuiltinTheme::Fluent => lang.tr(
+                        "Default WinUI 3 look with crisp 8px cards and standard capsule meters",
+                        "Aspecto WinUI 3 predeterminado con tarjetas de 8px y medidores estándar",
+                    ),
+                    theme::BuiltinTheme::Material3Expressive => lang.tr(
+                        "Orange-seeded (#ff7a1a) tonal surfaces, 26px cards, thick sliders & expressive tonal meters",
+                        "Superficies tonales naranjas (#ff7a1a), tarjetas de 26px, sliders gruesos y medidores expresivos",
+                    ),
+                };
+                Border::new()
+                    .corner_radius(self.active_tokens.radius_control.min(20.0))
+                    .padding(14.0)
+                    .background(if is_active {
+                        Color {
+                            a: 42,
+                            r: accent.r,
+                            g: accent.g,
+                            b: accent.b,
+                        }
+                    } else {
+                        self.subtle_surface()
+                    })
+                    .border_brush(if is_active {
+                        accent
+                    } else {
+                        self.card_border()
+                    })
+                    .border_thickness(if is_active { 1.5 } else { 1.0 })
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .on_pointer_pressed(
+                        ctx.callback(move |_: PointerEventInfo| Msg::SelectTheme(id_str.clone())),
+                    )
+                    .content(
+                        StackPanel::new().spacing(4.0).children((
+                            TextBlock::new()
+                                .text(if is_active {
+                                    format!("{}  ·  {}", builtin.label(), lang.tr("Active", "Activo"))
+                                } else {
+                                    builtin.label().to_string()
+                                })
+                                .font_size(14.0)
+                                .foreground(if is_active {
+                                    accent
+                                } else {
+                                    to_winui_color(self.active_tokens.text_primary)
+                                }),
+                            TextBlock::new()
+                                .text(desc)
+                                .font_size(11.5)
+                                .text_wrapping(TextWrapping::Wrap)
+                                .foreground(self.muted_text()),
+                        )),
+                    )
+                    .grid_column(i32::try_from(idx).unwrap_or(0))
+                    .into()
+            })
+            .collect();
+
+        let custom_names = theme::list_custom_themes();
+        let custom_section: View = if custom_names.is_empty() {
+            TextBlock::new()
+                .text(lang.tr(
+                    "No custom .css themes saved yet. Use the editor below to create or import one.",
+                    "Aún no hay temas .css guardados. Usa el editor de abajo para crear o importar uno.",
+                ))
+                .font_size(12.0)
+                .foreground(self.muted_text())
+                .into()
+        } else {
+            let rows: Vec<View> = custom_names
+                .into_iter()
+                .map(|name| {
+                    let is_active = active_id == name;
+                    let sel_name = name.clone();
+                    let del_name = name.clone();
+                    Border::new()
+                        .corner_radius(self.active_tokens.radius_control.min(16.0))
+                        .padding(10.0)
+                        .background(if is_active {
+                            Color {
+                                a: 36,
+                                r: accent.r,
+                                g: accent.g,
+                                b: accent.b,
+                            }
+                        } else {
+                            self.subtle_surface()
+                        })
+                        .border_brush(if is_active {
+                            accent
+                        } else {
+                            self.card_border()
+                        })
+                        .border_thickness(1.0)
+                        .content(
+                            Grid::new()
+                                .columns([
+                                    GridLength::Star(1.0),
+                                    GridLength::Auto,
+                                    GridLength::Auto,
+                                ])
+                                .column_spacing(8.0)
+                                .children((
+                                    TextBlock::new()
+                                        .text(format!("{name}.css"))
+                                        .font_size(13.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .foreground(if is_active {
+                                            accent
+                                        } else {
+                                            to_winui_color(self.active_tokens.text_primary)
+                                        })
+                                        .grid_column(0),
+                                    Button::new()
+                                        .content(if is_active {
+                                            lang.tr("Active", "Activo")
+                                        } else {
+                                            lang.tr("Apply", "Aplicar")
+                                        })
+                                        .on_click(ctx.message(Msg::SelectTheme(sel_name)))
+                                        .grid_column(1),
+                                    Button::new()
+                                        .content(lang.tr("Delete", "Eliminar"))
+                                        .on_click(ctx.message(Msg::DeleteCustomTheme(del_name)))
+                                        .grid_column(2),
+                                )),
+                        )
+                        .into()
+                })
+                .collect();
+            StackPanel::new().spacing(6.0).children(rows).into()
+        };
+
+        let status_view: View = if let Some(msg) = &self.theme_status_msg {
+            TextBlock::new()
+                .text(msg.clone())
+                .font_size(12.0)
+                .foreground(if self.theme_errors.is_empty() {
+                    accent
+                } else {
+                    to_winui_color(self.active_tokens.danger)
+                })
+                .into()
+        } else {
+            Rectangle::new().width(0.0).height(0.0).into()
+        };
+
+        // Plain validation errors banner (no left vertical accent bars).
+        let errors_view: View = if self.theme_errors.is_empty() {
+            Rectangle::new().width(0.0).height(0.0).into()
+        } else {
+            let err_lines: String = self
+                .theme_errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let danger = to_winui_color(self.active_tokens.danger);
+            Border::new()
+                .background(Color {
+                    a: 32,
+                    r: danger.r,
+                    g: danger.g,
+                    b: danger.b,
+                })
+                .border_brush(danger)
+                .border_thickness(1.0)
+                .corner_radius(self.active_tokens.radius_control.min(16.0))
+                .padding(12.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content(
+                    TextBlock::new()
+                        .text(err_lines)
+                        .font_size(12.0)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .foreground(danger),
+                )
+                .into()
+        };
+
+        StackPanel::new()
+            .spacing(16.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .children((
+                TextBlock::new()
+                    .text(lang.tr("Built-in themes", "Temas integrados"))
+                    .font_size(14.0),
+                Grid::new()
+                    .columns([GridLength::Star(1.0), GridLength::Star(1.0)])
+                    .column_spacing(12.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .children(builtin_cards),
+                Rectangle::new()
+                    .height(1.0)
+                    .fill(self.card_border())
+                    .horizontal_alignment(HorizontalAlignment::Stretch),
+                Grid::new()
+                    .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto, GridLength::Auto])
+                    .column_spacing(8.0)
+                    .children((
+                        TextBlock::new()
+                            .text(lang.tr("Custom CSS themes", "Temas CSS personalizados"))
+                            .font_size(14.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(0),
+                        Button::new()
+                            .content(lang.tr("Import .css", "Importar .css"))
+                            .on_click(ctx.message(Msg::ImportThemeFile))
+                            .grid_column(1),
+                        Button::new()
+                            .content(lang.tr("Export .css", "Exportar .css"))
+                            .on_click(ctx.message(Msg::ExportThemeFile))
+                            .grid_column(2),
+                        Button::new()
+                            .content(lang.tr("Open folder", "Abrir carpeta"))
+                            .on_click(ctx.message(Msg::OpenThemesFolder))
+                            .grid_column(3),
+                    )),
+                custom_section,
+                Rectangle::new()
+                    .height(1.0)
+                    .fill(self.card_border())
+                    .horizontal_alignment(HorizontalAlignment::Stretch),
+                TextBlock::new()
+                    .text(lang.tr(
+                        "CSS-subset editor (supports :root --rmx-* tokens + .rmx-card, .rmx-control, .rmx-slider, .rmx-meter)",
+                        "Editor de subconjunto CSS (soporta tokens :root --rmx-* + .rmx-card, .rmx-control, .rmx-slider, .rmx-meter)",
+                    ))
+                    .font_size(12.0)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .foreground(self.muted_text()),
+                Grid::new()
+                    .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto, GridLength::Auto])
+                    .column_spacing(8.0)
+                    .children((
+                        TextBox::new()
+                            .text(self.theme_editor_name.clone())
+                            .placeholder_text("theme-name")
+                            .on_text_changed(ctx.callback(|s: Rc<str>| Msg::SetThemeEditorName(s.to_string())))
+                            .grid_column(0),
+                        Button::new()
+                            .content(lang.tr("Preview", "Vista previa"))
+                            .on_click(ctx.message(Msg::PreviewThemeCss))
+                            .grid_column(1),
+                        Button::new()
+                            .content(lang.tr("Save theme", "Guardar tema"))
+                            .on_click(ctx.message(Msg::SaveCustomTheme))
+                            .grid_column(2),
+                        Button::new()
+                            .content(lang.tr("Reset to Fluent", "Restablecer a Fluent"))
+                            .on_click(ctx.message(Msg::ResetThemeEditorToBuiltin(
+                                theme::BuiltinTheme::Fluent,
+                            )))
+                            .grid_column(3),
+                    )),
+                TextBox::new()
+                    .text(self.theme_editor_css.clone())
+                    .accepts_return(true)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .min_height(210.0)
+                    .on_text_changed(ctx.callback(|s: Rc<str>| Msg::SetThemeEditorCss(s.to_string()))),
+                status_view,
+                errors_view,
+            ))
+            .into()
+    }
+
     fn build_settings_page(&self, ctx: &ViewContext<Self>) -> View {
         let lang = self.config.language;
         let cur_theme = self.config.effective_theme();
@@ -6829,6 +7173,15 @@ impl RustMixWinUi {
                             ))
                             .into(),
                     ),
+                    SettingsCategory::Themes => (
+                        "\u{E771}",
+                        lang.tr("Themes", "Temas"),
+                        lang.tr(
+                            "Built-in themes (Fluent / Material 3 Expressive) and custom CSS-subset user themes",
+                            "Temas integrados (Fluent / Material 3 Expressive) y temas personalizados con CSS",
+                        ),
+                        self.build_themes_body(ctx),
+                    ),
                     SettingsCategory::System => (
                         "\u{E7E8}",
                         lang.tr("System", "Sistema"),
@@ -6974,7 +7327,7 @@ impl RustMixWinUi {
                 ))
                 .into()
         } else {
-            let categories: [(SettingsCategory, &'static str, &str, &str); 3] = [
+            let categories: [(SettingsCategory, &'static str, &str, &str); 4] = [
                 (
                     SettingsCategory::Application,
                     "\u{E790}",
@@ -6982,6 +7335,15 @@ impl RustMixWinUi {
                     lang.tr(
                         "Appearance, window material, accent colour, language, and debug status",
                         "Apariencia, material de ventana, color de acento, idioma y depuración",
+                    ),
+                ),
+                (
+                    SettingsCategory::Themes,
+                    "\u{E771}",
+                    lang.tr("Themes", "Temas"),
+                    lang.tr(
+                        "Fluent (default), Material 3 Expressive, and custom CSS-subset themes",
+                        "Fluent (predeterminado), Material 3 Expressive y temas CSS personalizados",
                     ),
                 ),
                 (
@@ -7450,6 +7812,8 @@ impl Component for RustMixWinUi {
             ),
         };
 
+        let (active_tokens, theme_errors) = resolve_active_theme(&config);
+        let initial_css = active_tokens.to_css();
         let mut app = Self {
             shared: Rc::clone(&input.shared),
             app_sender: input.app_sender.clone(),
@@ -7527,6 +7891,11 @@ impl Component for RustMixWinUi {
             hovered_copy_logs: false,
             config,
             updater_state: std::sync::Arc::new(std::sync::Mutex::new(UpdaterUiState::default())),
+            active_tokens,
+            theme_errors,
+            theme_editor_name: "my-theme".to_string(),
+            theme_editor_css: initial_css,
+            theme_status_msg: None,
         };
         if app.config.check_updates_on_startup {
             app.spawn_update_check();
@@ -8438,6 +8807,7 @@ impl Component for RustMixWinUi {
                 } else {
                     ThemeMode::Light
                 });
+                self.refresh_theme_tokens();
                 save_config = true;
                 sync_app = true;
             }
@@ -8446,8 +8816,152 @@ impl Component for RustMixWinUi {
                 if mode != ThemeMode::System {
                     self.config.dark_mode = mode == ThemeMode::Dark;
                 }
+                self.refresh_theme_tokens();
                 save_config = true;
                 sync_app = true;
+            }
+            Msg::SelectTheme(theme_id) => {
+                self.config.theme_id = theme_id;
+                self.refresh_theme_tokens();
+                self.theme_editor_css = self.active_tokens.to_css();
+                self.theme_status_msg = Some(if self.theme_errors.is_empty() {
+                    format!(
+                        "Active theme: {}",
+                        if self.config.theme_id.is_empty() {
+                            "fluent"
+                        } else {
+                            &self.config.theme_id
+                        }
+                    )
+                } else {
+                    "Theme failed validation — fell back to built-in Fluent theme.".to_string()
+                });
+                save_config = true;
+                sync_app = true;
+            }
+            Msg::SetThemeEditorName(name) => {
+                self.theme_editor_name = name;
+            }
+            Msg::SetThemeEditorCss(css) => {
+                self.theme_editor_css = css;
+            }
+            Msg::PreviewThemeCss => {
+                let is_dark = self.config.effective_theme() != ThemeMode::Light;
+                let base = theme::ThemeTokens::builtin(
+                    theme::BuiltinTheme::from_id(&self.config.theme_id)
+                        .unwrap_or(theme::BuiltinTheme::Material3Expressive),
+                    is_dark,
+                    self.config.accent_rgb,
+                );
+                let res = theme::parse_theme_css(&base, &self.theme_editor_css);
+                self.theme_errors = res.errors;
+                if self.theme_errors.is_empty() {
+                    self.active_tokens = res.tokens;
+                    self.theme_status_msg =
+                        Some("Preview applied (click Save to keep).".to_string());
+                } else {
+                    self.active_tokens = base;
+                    self.theme_status_msg =
+                        Some("CSS validation errors — using built-in fallback.".to_string());
+                }
+            }
+            Msg::SaveCustomTheme => {
+                let is_dark = self.config.effective_theme() != ThemeMode::Light;
+                let base = theme::ThemeTokens::builtin(
+                    theme::BuiltinTheme::Fluent,
+                    is_dark,
+                    self.config.accent_rgb,
+                );
+                let res = theme::parse_theme_css(&base, &self.theme_editor_css);
+                if !res.errors.is_empty() {
+                    self.theme_errors = res.errors;
+                    self.theme_status_msg = Some("Fix CSS errors before saving.".to_string());
+                } else {
+                    match theme::save_custom_theme_css(
+                        &self.theme_editor_name,
+                        &self.theme_editor_css,
+                    ) {
+                        Ok(path) => {
+                            let stem = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("custom")
+                                .to_string();
+                            self.config.theme_id = stem.clone();
+                            self.theme_errors.clear();
+                            self.active_tokens = res.tokens;
+                            self.theme_status_msg = Some(format!("Saved & activated '{stem}'."));
+                            save_config = true;
+                            sync_app = true;
+                        }
+                        Err(err) => {
+                            self.theme_status_msg = Some(format!("Save failed: {err}"));
+                        }
+                    }
+                }
+            }
+            Msg::DeleteCustomTheme(name) => {
+                if let Err(err) = theme::delete_custom_theme(&name) {
+                    self.theme_status_msg = Some(format!("Delete failed: {err}"));
+                } else {
+                    if self.config.theme_id == name {
+                        self.config.theme_id = theme::BuiltinTheme::Fluent.id().to_string();
+                        save_config = true;
+                        sync_app = true;
+                    }
+                    self.refresh_theme_tokens();
+                    self.theme_status_msg = Some(format!("Deleted theme '{name}'."));
+                }
+            }
+            Msg::ResetThemeEditorToBuiltin(builtin) => {
+                let is_dark = self.config.effective_theme() != ThemeMode::Light;
+                let tokens = theme::ThemeTokens::builtin(builtin, is_dark, self.config.accent_rgb);
+                self.config.theme_id = builtin.id().to_string();
+                self.active_tokens = tokens.clone();
+                self.theme_errors.clear();
+                self.theme_editor_css = tokens.to_css();
+                self.theme_status_msg = Some(format!("Reset to {}.", builtin.label()));
+                save_config = true;
+                sync_app = true;
+            }
+            Msg::ImportThemeFile =>
+            {
+                #[cfg(target_os = "windows")]
+                if let Some(path) = theme_file_dialog::open_css() {
+                    match theme::import_theme_from_path(&path) {
+                        Ok((name, css)) => {
+                            self.theme_editor_name = name;
+                            self.theme_editor_css = css;
+                            self.theme_status_msg = Some(format!(
+                                "Imported '{}' — click Preview or Save.",
+                                path.display()
+                            ));
+                        }
+                        Err(err) => {
+                            self.theme_status_msg = Some(format!("Import failed: {err}"));
+                        }
+                    }
+                }
+            }
+            Msg::ExportThemeFile => {
+                #[cfg(target_os = "windows")]
+                if let Some(path) = theme_file_dialog::save_css(&self.theme_editor_name) {
+                    match theme::export_theme_to_path(&self.theme_editor_css, &path) {
+                        Ok(()) => {
+                            self.theme_status_msg =
+                                Some(format!("Exported to '{}'.", path.display()));
+                        }
+                        Err(err) => {
+                            self.theme_status_msg = Some(format!("Export failed: {err}"));
+                        }
+                    }
+                }
+            }
+            Msg::OpenThemesFolder => {
+                let dir = theme::themes_dir();
+                let _ = fs::create_dir_all(&dir);
+                #[cfg(target_os = "windows")]
+                let _ = Command::new("explorer.exe").arg(&dir).spawn();
             }
             Msg::SetBackdrop(kind) => {
                 self.config.backdrop = kind;
@@ -8456,6 +8970,7 @@ impl Component for RustMixWinUi {
             }
             Msg::SetAccent(rgb) => {
                 self.config.accent_rgb = rgb;
+                self.refresh_theme_tokens();
                 save_config = true;
                 sync_app = true;
             }
@@ -16449,5 +16964,141 @@ mod device_notification_tests {
         assert!(t_es.contains("Micrófono"));
         assert!(b_es.contains("Headset"));
         assert!(b_es.contains("USB"));
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod theme_file_dialog {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::ptr;
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *const c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+        fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn css_filter() -> Vec<u16> {
+        "RustMix CSS Theme (*.css)\0*.css\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect()
+    }
+
+    pub fn open_css() -> Option<PathBuf> {
+        let mut buf = vec![0u16; 1024];
+        let filter = css_filter();
+        let title = wide_z("Import RustMix Theme (.css)");
+        let def_ext = wide_z("css");
+        let mut ofn = OpenFileNameW {
+            l_struct_size: u32::try_from(std::mem::size_of::<OpenFileNameW>()).unwrap_or(0),
+            hwnd_owner: ptr::null_mut(),
+            h_instance: ptr::null_mut(),
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: buf.as_mut_ptr(),
+            n_max_file: u32::try_from(buf.len()).unwrap_or(1024),
+            lpstr_file_title: ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext.as_ptr(),
+            l_cust_data: 0,
+            lpfn_hook: ptr::null(),
+            lp_template_name: ptr::null(),
+            pv_reserved: ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+        } else {
+            None
+        }
+    }
+
+    pub fn save_css(default_name: &str) -> Option<PathBuf> {
+        let mut buf = vec![0u16; 1024];
+        let initial = format!("{}.css", default_name.trim().trim_end_matches(".css"));
+        for (dst, u) in buf.iter_mut().take(1023).zip(initial.encode_utf16()) {
+            *dst = u;
+        }
+        let filter = css_filter();
+        let title = wide_z("Export RustMix Theme (.css)");
+        let def_ext = wide_z("css");
+        let mut ofn = OpenFileNameW {
+            l_struct_size: u32::try_from(std::mem::size_of::<OpenFileNameW>()).unwrap_or(0),
+            hwnd_owner: ptr::null_mut(),
+            h_instance: ptr::null_mut(),
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: buf.as_mut_ptr(),
+            n_max_file: u32::try_from(buf.len()).unwrap_or(1024),
+            lpstr_file_title: ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext.as_ptr(),
+            l_cust_data: 0,
+            lpfn_hook: ptr::null(),
+            lp_template_name: ptr::null(),
+            pv_reserved: ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        if unsafe { GetSaveFileNameW(&mut ofn) } != 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+        } else {
+            None
+        }
     }
 }
