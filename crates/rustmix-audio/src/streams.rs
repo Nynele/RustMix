@@ -354,6 +354,37 @@ fn is_fatal_wasapi_error(err: &windows::core::Error) -> bool {
     code == AUDCLNT_E_DEVICE_INVALIDATED || code == AUDCLNT_E_SERVICE_NOT_RUNNING
 }
 
+/// Returns `true` when `hr` indicates a wedged/invalidated audio endpoint
+/// (`AUDCLNT_E_DEVICE_INVALIDATED = 0x88890004` or `AUDCLNT_E_SERVICE_NOT_RUNNING = 0x88890010`).
+pub const fn is_invalidated_hresult(hr: i32) -> bool {
+    hr == AUDCLNT_E_DEVICE_INVALIDATED.0 || hr == AUDCLNT_E_SERVICE_NOT_RUNNING.0
+}
+
+/// Lightweight shared-mode WASAPI health probe for a render endpoint.
+///
+/// Calls `IAudioClient::Initialize` with the endpoint's mix format and immediately
+/// releases the client. Detects wedged virtual `usbip-win2` / `usbaudio.sys`
+/// endpoints that still report `Status=OK` in `PnP` but reject every app with
+/// `0x88890004` (`AUDCLNT_E_DEVICE_INVALIDATED`).
+pub fn probe_render_endpoint_hresult(device_id: &str) -> Result<(), i32> {
+    struct MixGuard(*mut WAVEFORMATEX);
+    impl Drop for MixGuard {
+        fn drop(&mut self) {
+            unsafe { CoTaskMemFree(Some(self.0.cast())) };
+        }
+    }
+
+    let _com = ComGuard::init_mta().map_err(|_| -1_i32)?;
+    let (device, _) = open_endpoint(Some(device_id), eRender, eConsole).map_err(|_| -1_i32)?;
+    let client: IAudioClient =
+        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| e.code().0)?;
+    let mix_ptr = unsafe { client.GetMixFormat() }.map_err(|e| e.code().0)?;
+    let _mix = MixGuard(mix_ptr);
+    let init_res =
+        unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 500_000, 0, mix_ptr, None) };
+    init_res.map_err(|e| e.code().0)
+}
+
 struct ClientGuard {
     client: IAudioClient,
 }

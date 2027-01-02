@@ -251,7 +251,9 @@ mod wasapi;
 #[cfg(windows)]
 pub use policy_config::set_app_render_endpoint;
 #[cfg(windows)]
-pub use streams::{AudioCaptureStream, AudioRenderStream};
+pub use streams::{
+    AudioCaptureStream, AudioRenderStream, is_invalidated_hresult, probe_render_endpoint_hresult,
+};
 #[cfg(windows)]
 pub use wasapi::{WasapiBackend, enumerate_all_endpoint_names, enumerate_all_endpoints_with_bus};
 
@@ -261,6 +263,16 @@ pub use worker::WasapiThread;
 #[cfg(not(windows))]
 mod stub {
     use super::*;
+
+    /// Returns `false` on non-Windows targets.
+    pub const fn is_invalidated_hresult(_hr: i32) -> bool {
+        false
+    }
+
+    /// Always returns `Ok(())` on non-Windows targets.
+    pub fn probe_render_endpoint_hresult(_device_id: &str) -> Result<(), i32> {
+        Ok(())
+    }
 
     #[derive(Debug, Default)]
     pub struct WasapiBackend;
