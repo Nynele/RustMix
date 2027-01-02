@@ -355,9 +355,9 @@ fn is_fatal_wasapi_error(err: &windows::core::Error) -> bool {
 }
 
 /// Returns `true` when `hr` indicates a wedged/invalidated audio endpoint
-/// (`AUDCLNT_E_DEVICE_INVALIDATED = 0x88890004` or `AUDCLNT_E_SERVICE_NOT_RUNNING = 0x88890010`).
+/// (`AUDCLNT_E_DEVICE_INVALIDATED = 0x88890004`).
 pub const fn is_invalidated_hresult(hr: i32) -> bool {
-    hr == AUDCLNT_E_DEVICE_INVALIDATED.0 || hr == AUDCLNT_E_SERVICE_NOT_RUNNING.0
+    hr == AUDCLNT_E_DEVICE_INVALIDATED.0
 }
 
 /// Lightweight shared-mode WASAPI health probe for a render endpoint.

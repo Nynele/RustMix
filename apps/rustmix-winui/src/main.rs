@@ -11806,13 +11806,29 @@ fn format_virtual_invalidated_notification(
     }
 }
 
+static VIRTUAL_HEALTH_PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
+static PENDING_VIRTUAL_HEALTH_NOTIFY: std::sync::OnceLock<
+    std::sync::Mutex<Option<(String, String)>>,
+> = std::sync::OnceLock::new();
+
 /// Non-blocking health check for virtual `RustMix - *` render endpoints after attach.
 /// Prevents silent `No active apps` failures when `usbip-win2` / `usbaudio.sys` leaves
 /// endpoints returning `0x88890004` (`AUDCLNT_E_DEVICE_INVALIDATED`).
 fn spawn_virtual_endpoint_health_probe(language: AppLanguage) {
-    let _ = std::thread::Builder::new()
+    if VIRTUAL_HEALTH_PROBE_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
         .name("rustmix-virtual-probe".to_owned())
         .spawn(move || {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    VIRTUAL_HEALTH_PROBE_RUNNING.store(false, Ordering::Release);
+                }
+            }
+            let _guard = Guard;
+
             std::thread::sleep(Duration::from_millis(800));
             let Ok(wasapi) = rustmix_audio::WasapiThread::spawn() else {
                 return;
@@ -11841,8 +11857,12 @@ fn spawn_virtual_endpoint_health_probe(language: AppLanguage) {
                     invalidated.len(),
                     invalidated.join(", ")
                 ));
-                let (title, body) = format_virtual_invalidated_notification(language, &invalidated);
-                native_tray::notify(&title, &body);
+                let note = format_virtual_invalidated_notification(language, &invalidated);
+                let slot =
+                    PENDING_VIRTUAL_HEALTH_NOTIFY.get_or_init(|| std::sync::Mutex::new(None));
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(note);
+                }
             } else if !results.is_empty() {
                 log_line(&format!(
                     "[virtual-health] all {} virtual playback endpoint(s) healthy (HR=0x00000000)",
@@ -11850,6 +11870,9 @@ fn spawn_virtual_endpoint_health_probe(language: AppLanguage) {
                 ));
             }
         });
+    if spawned.is_err() {
+        VIRTUAL_HEALTH_PROBE_RUNNING.store(false, Ordering::Release);
+    }
 }
 
 /// Handles `AppMsg::AttachComplete` (and headless `ready_runtime` arrival).
@@ -15205,6 +15228,12 @@ fn register_app_poll_timer(sender: LocalSender<AppMsg>) {
                 }
             });
         }
+        if let Some(slot) = PENDING_VIRTUAL_HEALTH_NOTIFY.get()
+            && let Ok(mut guard) = slot.try_lock()
+            && let Some((title, body)) = guard.take()
+        {
+            native_tray::notify(&title, &body);
+        }
         if CONFIG_DIRTY.load(Ordering::Acquire) {
             let ready = CONFIG_DIRTY_AT.with(|slot| {
                 slot.borrow()
@@ -16531,6 +16560,7 @@ mod device_notification_tests {
         assert!(b_es.contains("USB"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn summarizes_and_formats_invalidated_virtual_endpoints() {
         let invalidated_hr = 0x8889_0004_u32 as i32;

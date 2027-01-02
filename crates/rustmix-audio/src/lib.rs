@@ -261,6 +261,9 @@ mod worker;
 pub use worker::WasapiThread;
 
 #[cfg(not(windows))]
+pub use stub::{is_invalidated_hresult, probe_render_endpoint_hresult};
+
+#[cfg(not(windows))]
 mod stub {
     use super::*;
 
