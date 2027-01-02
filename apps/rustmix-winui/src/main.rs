@@ -1589,7 +1589,7 @@ impl RustMixWinUi {
                     }
                 } else if idx_changed {
                     log_line(&format!(
-                        "[device-manager] auto-switched {ch:?} -> \"{}\"",
+                        "[device-manager] synced {ch:?} -> \"{}\" (shared bridge output follows Master)",
                         dev.name
                     ));
                 }
@@ -11773,6 +11773,108 @@ fn replay_channels_to_controls(
     }
 }
 
+/// Collect names of `RustMix - *` virtual render endpoints that returned a fatal
+/// invalidated/stopped HRESULT (e.g. `0x88890004` `AUDCLNT_E_DEVICE_INVALIDATED`).
+fn summarize_invalidated_virtual_endpoints(results: &[(String, Result<(), i32>)]) -> Vec<String> {
+    results
+        .iter()
+        .filter_map(|(name, res)| match res {
+            Err(hr) if rustmix_audio::is_invalidated_hresult(*hr) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn format_virtual_invalidated_notification(
+    language: AppLanguage,
+    invalidated: &[String],
+) -> (String, String) {
+    let list = invalidated.join(", ");
+    match language.resolve() {
+        AppLanguage::Spanish => (
+            "RustMix: audio virtual bloqueado".to_owned(),
+            format!(
+                "Windows invalidó ({list}). Reinicia el PC para recuperar el enrutamiento de audio."
+            ),
+        ),
+        _ => (
+            "RustMix: virtual audio unavailable".to_owned(),
+            format!(
+                "Windows invalidated ({list}). Restart your PC to restore virtual audio routing."
+            ),
+        ),
+    }
+}
+
+static VIRTUAL_HEALTH_PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
+static PENDING_VIRTUAL_HEALTH_NOTIFY: std::sync::OnceLock<
+    std::sync::Mutex<Option<(String, String)>>,
+> = std::sync::OnceLock::new();
+
+/// Non-blocking health check for virtual `RustMix - *` render endpoints after attach.
+/// Prevents silent `No active apps` failures when `usbip-win2` / `usbaudio.sys` leaves
+/// endpoints returning `0x88890004` (`AUDCLNT_E_DEVICE_INVALIDATED`).
+fn spawn_virtual_endpoint_health_probe(language: AppLanguage) {
+    if VIRTUAL_HEALTH_PROBE_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("rustmix-virtual-probe".to_owned())
+        .spawn(move || {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    VIRTUAL_HEALTH_PROBE_RUNNING.store(false, Ordering::Release);
+                }
+            }
+            let _guard = Guard;
+
+            std::thread::sleep(Duration::from_millis(800));
+            let Ok(wasapi) = rustmix_audio::WasapiThread::spawn() else {
+                return;
+            };
+            let Ok(devices) = wasapi.list_devices() else {
+                return;
+            };
+            let mut results = Vec::new();
+            for dev in devices {
+                if !dev.name.to_ascii_lowercase().contains("rustmix - ") {
+                    continue;
+                }
+                let res = rustmix_audio::probe_render_endpoint_hresult(&dev.id);
+                if let Err(hr) = res {
+                    log_line(&format!(
+                        "[virtual-health] \"{}\" failed Initialize HR=0x{:08X}",
+                        dev.name, hr as u32
+                    ));
+                }
+                results.push((dev.name, res));
+            }
+            let invalidated = summarize_invalidated_virtual_endpoints(&results);
+            if !invalidated.is_empty() {
+                log_line(&format!(
+                    "[virtual-health] {} virtual playback endpoint(s) invalidated: {}",
+                    invalidated.len(),
+                    invalidated.join(", ")
+                ));
+                let note = format_virtual_invalidated_notification(language, &invalidated);
+                let slot =
+                    PENDING_VIRTUAL_HEALTH_NOTIFY.get_or_init(|| std::sync::Mutex::new(None));
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(note);
+                }
+            } else if !results.is_empty() {
+                log_line(&format!(
+                    "[virtual-health] all {} virtual playback endpoint(s) healthy (HR=0x00000000)",
+                    results.len()
+                ));
+            }
+        });
+    if spawned.is_err() {
+        VIRTUAL_HEALTH_PROBE_RUNNING.store(false, Ordering::Release);
+    }
+}
+
 /// Handles `AppMsg::AttachComplete` (and headless `ready_runtime` arrival).
 /// Returns `(wake_window, applied_master)`.
 fn handle_headless_attach_complete(
@@ -14220,6 +14322,7 @@ impl Application for RustMixApp {
                         m_vol * 100.0
                     ));
                 }
+                spawn_virtual_endpoint_health_probe(self.shared.borrow().config.language);
                 if wake_window {
                     self.rev = self.rev.wrapping_add(1);
                 }
@@ -15130,6 +15233,12 @@ fn register_app_poll_timer(sender: LocalSender<AppMsg>) {
                     let _ = tx.send(AppMsg::AttachComplete);
                 }
             });
+        }
+        if let Some(slot) = PENDING_VIRTUAL_HEALTH_NOTIFY.get()
+            && let Ok(mut guard) = slot.try_lock()
+            && let Some((title, body)) = guard.take()
+        {
+            native_tray::notify(&title, &body);
         }
         if CONFIG_DIRTY.load(Ordering::Acquire) {
             let ready = CONFIG_DIRTY_AT.with(|slot| {
@@ -16455,5 +16564,34 @@ mod device_notification_tests {
         assert!(t_es.contains("Micrófono"));
         assert!(b_es.contains("Headset"));
         assert!(b_es.contains("USB"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn summarizes_and_formats_invalidated_virtual_endpoints() {
+        let invalidated_hr = 0x8889_0004_u32 as i32;
+        let sample = vec![
+            ("Speakers (RustMix - Game)".to_owned(), Err(invalidated_hr)),
+            ("Speakers (RustMix - Chat)".to_owned(), Ok(())),
+            ("Speakers (RustMix - Aux)".to_owned(), Err(-1)),
+            ("Speakers (RustMix - Media)".to_owned(), Err(invalidated_hr)),
+        ];
+        let bad = summarize_invalidated_virtual_endpoints(&sample);
+        assert_eq!(
+            bad,
+            vec![
+                "Speakers (RustMix - Game)".to_owned(),
+                "Speakers (RustMix - Media)".to_owned()
+            ]
+        );
+        let (title_es, body_es) =
+            format_virtual_invalidated_notification(AppLanguage::Spanish, &bad);
+        assert!(title_es.contains("bloqueado"));
+        assert!(body_es.contains("RustMix - Game"));
+        assert!(body_es.contains("Reinicia el PC"));
+        let (title_en, body_en) =
+            format_virtual_invalidated_notification(AppLanguage::English, &bad);
+        assert!(title_en.contains("unavailable"));
+        assert!(body_en.contains("Restart your PC"));
     }
 }
